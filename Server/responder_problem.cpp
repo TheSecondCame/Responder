@@ -601,19 +601,42 @@ bool backup_problem_bank(const std::string& src_dir, const std::string& dst_dir,
 		return false;
 	}
 
-	if (!fs::exists(src, ec) || !fs::is_directory(src, ec))
+	const bool src_exists = fs::exists(src, ec);
+	if (ec || !src_exists)
 	{
 		log << "Backup failed: source directory does not exist: " << src_dir << std::endl;
+		return false;
+	}
+	const bool src_is_dir = fs::is_directory(src, ec);
+	if (ec || !src_is_dir)
+	{
+		log << "Backup failed: source directory is not a directory: " << src_dir << std::endl;
 		return false;
 	}
 
 	const fs::path parent = dst.parent_path();
 	const std::wstring base_name = dst.filename().wstring();
+	if (base_name.empty())
+	{
+		log << "Backup failed: invalid destination directory path: " << dst_dir << std::endl;
+		return false;
+	}
 	const fs::path tmp = parent.empty() ? fs::path(base_name + L"_tmp") : (parent / (base_name + L"_tmp"));
 	const fs::path old = parent.empty() ? fs::path(base_name + L"_old") : (parent / (base_name + L"_old"));
 
+	auto cleanup_tmp = [&](fs::recursive_directory_iterator* active_it = nullptr) {
+		if (active_it)
+			*active_it = fs::recursive_directory_iterator();
+		std::error_code rm_ec;
+		fs::remove_all(tmp, rm_ec);
+	};
+
 	fs::remove_all(tmp, ec);
-	ec.clear();
+	if (ec)
+	{
+		log << "Backup failed: cannot remove stale temporary directory: " << ec.message() << std::endl;
+		return false;
+	}
 
 	if (!parent.empty())
 	{
@@ -634,76 +657,145 @@ bool backup_problem_bank(const std::string& src_dir, const std::string& dst_dir,
 
 	size_t src_file_count = 0;
 	size_t copied_file_count = 0;
-	for (fs::recursive_directory_iterator it(src, ec), end; it != end; it.increment(ec))
 	{
+		fs::recursive_directory_iterator it(src, ec);
 		if (ec)
 		{
-			log << "Backup failed while enumerating source directory: " << ec.message() << std::endl;
-			fs::remove_all(tmp, ec);
+			log << "Backup failed while opening source directory: " << ec.message() << std::endl;
+			cleanup_tmp(&it);
 			return false;
 		}
-		fs::path rel = fs::relative(it->path(), src, ec);
-		if (ec)
+		for (fs::recursive_directory_iterator end; it != end; )
 		{
-			log << "Backup failed computing relative path: " << ec.message() << std::endl;
-			fs::remove_all(tmp, ec);
-			return false;
-		}
-		fs::path target = tmp / rel;
-		if (it->is_directory(ec))
-		{
-			fs::create_directories(target, ec);
+			const fs::path entry_path = it->path();
+			const fs::file_status st = it->status(ec);
 			if (ec)
 			{
-				log << "Backup failed creating subdirectory: " << ec.message() << std::endl;
-				fs::remove_all(tmp, ec);
+				log << "Backup failed inspecting source entry: " << ec.message() << std::endl;
+				cleanup_tmp(&it);
 				return false;
 			}
-		}
-		else if (it->is_regular_file(ec))
-		{
-			++src_file_count;
-			if (!fs::copy_file(it->path(), target, fs::copy_options::overwrite_existing, ec) || ec)
+			if (st.type() == fs::file_type::none || st.type() == fs::file_type::not_found)
 			{
-				log << "Backup failed copying file (" << ec.message() << ")" << std::endl;
-				fs::remove_all(tmp, ec);
+				log << "Backup failed: source entry missing or inaccessible." << std::endl;
+				cleanup_tmp(&it);
 				return false;
 			}
-			++copied_file_count;
+
+			fs::path rel = fs::relative(entry_path, src, ec);
+			if (ec)
+			{
+				log << "Backup failed computing relative path: " << ec.message() << std::endl;
+				cleanup_tmp(&it);
+				return false;
+			}
+			fs::path target = tmp / rel;
+			if (fs::is_directory(st))
+			{
+				fs::create_directories(target, ec);
+				if (ec)
+				{
+					log << "Backup failed creating subdirectory: " << ec.message() << std::endl;
+					cleanup_tmp(&it);
+					return false;
+				}
+			}
+			else if (fs::is_regular_file(st))
+			{
+				++src_file_count;
+				if (!fs::copy_file(entry_path, target, fs::copy_options::overwrite_existing, ec) || ec)
+				{
+					log << "Backup failed copying file (" << ec.message() << ")" << std::endl;
+					cleanup_tmp(&it);
+					return false;
+				}
+				++copied_file_count;
+			}
+			else
+			{
+				log << "Backup failed: unsupported file type encountered in source directory." << std::endl;
+				cleanup_tmp(&it);
+				return false;
+			}
+
+			it.increment(ec);
+			if (ec)
+			{
+				log << "Backup failed while enumerating source directory: " << ec.message() << std::endl;
+				cleanup_tmp(&it);
+				return false;
+			}
 		}
 	}
 
 	// Verify file count inside temporary backup directory
 	size_t verified_file_count = 0;
-	for (fs::recursive_directory_iterator it(tmp, ec), end; it != end; it.increment(ec))
 	{
+		fs::recursive_directory_iterator it(tmp, ec);
 		if (ec)
 		{
-			log << "Backup verification failed: " << ec.message() << std::endl;
-			fs::remove_all(tmp, ec);
+			log << "Backup verification failed opening backup directory: " << ec.message() << std::endl;
+			cleanup_tmp(&it);
 			return false;
 		}
-		if (it->is_regular_file(ec))
-			++verified_file_count;
+		for (fs::recursive_directory_iterator end; it != end; )
+		{
+			const fs::file_status st = it->status(ec);
+			if (ec)
+			{
+				log << "Backup verification failed inspecting backup entry: " << ec.message() << std::endl;
+				cleanup_tmp(&it);
+				return false;
+			}
+			if (st.type() == fs::file_type::none || st.type() == fs::file_type::not_found)
+			{
+				log << "Backup verification failed: backup entry missing or inaccessible." << std::endl;
+				cleanup_tmp(&it);
+				return false;
+			}
+			if (fs::is_regular_file(st))
+				++verified_file_count;
+			else if (!fs::is_directory(st))
+			{
+				log << "Backup verification failed: unexpected file type in backup directory." << std::endl;
+				cleanup_tmp(&it);
+				return false;
+			}
+
+			it.increment(ec);
+			if (ec)
+			{
+				log << "Backup verification failed while enumerating backup directory: " << ec.message() << std::endl;
+				cleanup_tmp(&it);
+				return false;
+			}
+		}
 	}
 
 	if (copied_file_count != src_file_count || verified_file_count != src_file_count)
 	{
 		log << "Backup verification failed: file count mismatch (src=" << src_file_count
 			<< ", copied=" << copied_file_count << ", verified=" << verified_file_count << ")" << std::endl;
-		fs::remove_all(tmp, ec);
+		cleanup_tmp();
 		return false;
 	}
 
 	const fs::path src_index = src / "problem_list.json";
-	if (fs::exists(src_index, ec))
+	const bool has_src_index = fs::exists(src_index, ec);
+	if (ec)
+	{
+		log << "Backup verification failed checking source problem_list.json: " << ec.message() << std::endl;
+		cleanup_tmp();
+		return false;
+	}
+	if (has_src_index)
 	{
 		const fs::path tmp_index = tmp / "problem_list.json";
 		std::ifstream idx_in(tmp_index);
 		if (idx_in.fail())
 		{
 			log << "Backup verification failed: missing problem_list.json in backup." << std::endl;
-			fs::remove_all(tmp, ec);
+			cleanup_tmp();
 			return false;
 		}
 		json parsed = json::parse(idx_in, nullptr, false);
@@ -711,21 +803,33 @@ bool backup_problem_bank(const std::string& src_dir, const std::string& dst_dir,
 		if (!parsed.is_object())
 		{
 			log << "Backup verification failed: invalid problem_list.json in backup." << std::endl;
-			fs::remove_all(tmp, ec);
+			cleanup_tmp();
 			return false;
 		}
 	}
 
 	fs::remove_all(old, ec);
-	ec.clear();
+	if (ec)
+	{
+		log << "Backup failed: cannot remove stale previous backup directory: " << ec.message() << std::endl;
+		cleanup_tmp();
+		return false;
+	}
 
 	bool moved_old = false;
-	if (fs::exists(dst, ec))
+	const bool dst_exists = fs::exists(dst, ec);
+	if (ec)
+	{
+		log << "Backup failed checking destination directory: " << ec.message() << std::endl;
+		cleanup_tmp();
+		return false;
+	}
+	if (dst_exists)
 	{
 		if (!MoveFileExW(dst.c_str(), old.c_str(), 0))
 		{
 			log << "Backup failed: cannot move previous backup aside (err=" << GetLastError() << ")" << std::endl;
-			fs::remove_all(tmp, ec);
+			cleanup_tmp();
 			return false;
 		}
 		moved_old = true;
@@ -736,13 +840,16 @@ bool backup_problem_bank(const std::string& src_dir, const std::string& dst_dir,
 		DWORD err = GetLastError();
 		if (moved_old)
 			MoveFileExW(old.c_str(), dst.c_str(), 0);
-		fs::remove_all(tmp, ec);
+		cleanup_tmp();
 		log << "Backup failed: cannot promote temporary backup (err=" << err << ")" << std::endl;
 		return false;
 	}
 
 	if (moved_old)
-		fs::remove_all(old, ec);
+	{
+		std::error_code rm_old_ec;
+		fs::remove_all(old, rm_old_ec);
+	}
 
 	return true;
 }

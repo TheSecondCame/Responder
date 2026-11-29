@@ -11,6 +11,7 @@
 #include "build.h"
 #include <algorithm>
 #include <ctime>
+#include <utility>
 
 extern problem_list pl;
 extern problem_list pl_unused;
@@ -176,15 +177,18 @@ namespace
 	// Must be called while holding problem_bank_mutex.
 	size_t return_problems_to_bank_unlocked(const problem_list& used_problems)
 	{
+		problem_list next_pl = pl;
 		size_t restored = 0;
-		restored += restore_problem_group(pl.choice_problems, used_problems.choice_problems);
-		restored += restore_problem_group(pl.completion_problems, used_problems.completion_problems);
-		restored += restore_problem_group(pl.info_problems, used_problems.info_problems);
+		restored += restore_problem_group(next_pl.choice_problems, used_problems.choice_problems);
+		restored += restore_problem_group(next_pl.completion_problems, used_problems.completion_problems);
+		restored += restore_problem_group(next_pl.info_problems, used_problems.info_problems);
 		if (restored > 0)
 		{
-			pl_unused = pl;
-			pl_unused.remove_used();
-			pl.save("data/problems/problem_list.json");
+			problem_list next_unused = next_pl;
+			next_unused.remove_used();
+			next_pl.save("data/problems/problem_list.json");
+			std::swap(pl, next_pl);
+			std::swap(pl_unused, next_unused);
 		}
 		return restored;
 	}

@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include <Windows.h>
+#include <aclapi.h>
 #include <atomic>
 #include <cassert>
 #include <filesystem>
@@ -9,6 +10,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#pragma comment(lib, "advapi32.lib")
 
 #include "encoding.h"
 #include "responder_request.h"
@@ -966,6 +969,289 @@ static void TestCompetitionStateMachineAndErrorPages(const fs::path& workdir)
     assert(logs.find("Deleted competition:") != std::string::npos);
 }
 
+class DirectoryListDenyGuard
+{
+public:
+    explicit DirectoryListDenyGuard(const fs::path& dir)
+        : path_buf_(dir.wstring())
+    {
+        SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+        const BOOL sid_ok = AllocateAndInitializeSid(&world_auth, 1, SECURITY_WORLD_RID,
+            0, 0, 0, 0, 0, 0, 0, &everyone_sid_);
+        assert(sid_ok);
+
+        DWORD rc = GetNamedSecurityInfoW(
+            path_buf_.data(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &orig_dacl_, nullptr, &orig_sd_);
+        assert(rc == ERROR_SUCCESS);
+
+        EXPLICIT_ACCESS_W ea{};
+        ea.grfAccessPermissions = FILE_LIST_DIRECTORY;
+        ea.grfAccessMode = DENY_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea.Trustee.ptstrName = static_cast<LPWSTR>(everyone_sid_);
+
+        rc = SetEntriesInAclW(1, &ea, orig_dacl_, &new_dacl_);
+        assert(rc == ERROR_SUCCESS);
+
+        rc = SetNamedSecurityInfoW(
+            path_buf_.data(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, new_dacl_, nullptr);
+        assert(rc == ERROR_SUCCESS);
+        applied_ = true;
+    }
+
+    ~DirectoryListDenyGuard()
+    {
+        restore();
+    }
+
+    DirectoryListDenyGuard(const DirectoryListDenyGuard&) = delete;
+    DirectoryListDenyGuard& operator=(const DirectoryListDenyGuard&) = delete;
+
+    void restore()
+    {
+        if (applied_)
+        {
+            SetNamedSecurityInfoW(
+                path_buf_.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, orig_dacl_, nullptr);
+            applied_ = false;
+        }
+        if (new_dacl_)
+        {
+            LocalFree(new_dacl_);
+            new_dacl_ = nullptr;
+        }
+        if (orig_sd_)
+        {
+            LocalFree(orig_sd_);
+            orig_sd_ = nullptr;
+            orig_dacl_ = nullptr;
+        }
+        if (everyone_sid_)
+        {
+            FreeSid(everyone_sid_);
+            everyone_sid_ = nullptr;
+        }
+    }
+
+private:
+    std::wstring path_buf_;
+    PSID everyone_sid_ = nullptr;
+    PSECURITY_DESCRIPTOR orig_sd_ = nullptr;
+    PACL orig_dacl_ = nullptr;
+    PACL new_dacl_ = nullptr;
+    bool applied_ = false;
+};
+
+static void TestBackupMidTraversalFailurePreservesPrevious(const fs::path& workdir)
+{
+    const fs::path bank_dir = workdir / "traversal_bank";
+    const fs::path locked_subdir = bank_dir / "z_locked_subdir";
+    const fs::path backup_dir = workdir / "traversal_backup";
+    fs::create_directories(locked_subdir);
+
+    WriteText(bank_dir / "choice_1.json",
+        R"({"id":1,"content":"OLD_Q1","answer":"A","options":["A","B","C","D"],"complexity":1})");
+    WriteText(bank_dir / "problem_list.json",
+        R"({"choice_problems":[[1,0],[2,0]],"completion_problems":[],"info_problems":[]})");
+    WriteText(locked_subdir / "choice_2.json",
+        R"({"id":2,"content":"OLD_Q2","answer":"B","options":["A","B","C","D"],"complexity":2})");
+
+    std::ostringstream log;
+    const bool initial_ok = backup_problem_bank(bank_dir.string(), backup_dir.string(), log);
+    assert(initial_ok);
+    assert(ReadAllText(backup_dir / "choice_1.json").find("\"OLD_Q1\"") != std::string::npos);
+    assert(ReadAllText(backup_dir / "z_locked_subdir" / "choice_2.json").find("\"OLD_Q2\"") != std::string::npos);
+
+    // Update source files and deny directory listing on z_locked_subdir so copy succeeds
+    // on top-level files (including problem_list.json) before increment() fails mid-traversal.
+    WriteText(bank_dir / "choice_1.json",
+        R"({"id":1,"content":"NEW_Q1","answer":"A","options":["A","B","C","D"],"complexity":1})");
+    WriteText(locked_subdir / "choice_2.json",
+        R"({"id":2,"content":"NEW_Q2","answer":"B","options":["A","B","C","D"],"complexity":2})");
+
+    {
+        DirectoryListDenyGuard sub_deny(locked_subdir);
+        std::error_code probe_ec;
+        fs::recursive_directory_iterator probe_it(locked_subdir, probe_ec);
+        assert(probe_ec);
+
+        const bool mid_fail_ok = backup_problem_bank(bank_dir.string(), backup_dir.string(), log);
+        assert(!mid_fail_ok);
+        assert(!fs::exists(workdir / "traversal_backup_tmp"));
+        assert(!fs::exists(workdir / "traversal_backup_old"));
+        assert(ReadAllText(backup_dir / "choice_1.json").find("\"OLD_Q1\"") != std::string::npos);
+        assert(ReadAllText(backup_dir / "z_locked_subdir" / "choice_2.json").find("\"OLD_Q2\"") != std::string::npos);
+    }
+
+    // Constructor failure when source root itself cannot be enumerated must also preserve old backup.
+    {
+        DirectoryListDenyGuard root_deny(bank_dir);
+        std::error_code probe_ec;
+        fs::recursive_directory_iterator probe_it(bank_dir, probe_ec);
+        assert(probe_ec);
+
+        const bool root_fail_ok = backup_problem_bank(bank_dir.string(), backup_dir.string(), log);
+        assert(!root_fail_ok);
+        assert(!fs::exists(workdir / "traversal_backup_tmp"));
+        assert(!fs::exists(workdir / "traversal_backup_old"));
+        assert(ReadAllText(backup_dir / "choice_1.json").find("\"OLD_Q1\"") != std::string::npos);
+        assert(ReadAllText(backup_dir / "z_locked_subdir" / "choice_2.json").find("\"OLD_Q2\"") != std::string::npos);
+    }
+
+    // Retry after restoring permissions succeeds and promotes the updated backup.
+    const bool retry_ok = backup_problem_bank(bank_dir.string(), backup_dir.string(), log);
+    assert(retry_ok);
+    assert(ReadAllText(backup_dir / "choice_1.json").find("\"NEW_Q1\"") != std::string::npos);
+    assert(ReadAllText(backup_dir / "z_locked_subdir" / "choice_2.json").find("\"NEW_Q2\"") != std::string::npos);
+}
+
+static void TestDeleteReturnProblemsWriteFailureAndRetry(const fs::path& workdir)
+{
+    const fs::path case_dir = workdir / "delete_return_fail";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+
+    struct CwdGuard {
+        fs::path prev;
+        ~CwdGuard() {
+            std::error_code ec;
+            fs::current_path(prev, ec);
+        }
+    } cwd_guard{ fs::current_path() };
+    fs::current_path(case_dir);
+
+    const std::string bankTxt =
+        "1 0\nReturn Test 1\nA\nB\nC\nD\nA\n\n"
+        "1 0\nReturn Test 2\nA\nB\nC\nD\nB\n";
+    WriteText(case_dir / "bank.txt", bankTxt);
+    problem_list::convert((case_dir / "bank.txt").string(), "data/problems/");
+
+    pl.choice_problems.clear();
+    pl.completion_problems.clear();
+    pl.info_problems.clear();
+    pl.load("data/problems/problem_list.json");
+    pl_unused = pl;
+    pl_unused.remove_used();
+    assert(problem_list::count_unused(pl.choice_problems) == 2);
+
+    new_competition_handler nch;
+    competition_start_handler csh;
+    competition_display_problem_handler cdph;
+    competition_finish_handler cfh;
+    competition_delete_handler cdh;
+
+    httplib::Server svr;
+    nch.set_handler(svr);
+    csh.set_handler(svr);
+    cdph.set_handler(svr);
+    cfh.set_handler(svr);
+    cdh.set_handler(svr);
+
+    int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+
+    std::ostringstream log_capture;
+    std::streambuf* prev_cout = std::cout.rdbuf(log_capture.rdbuf());
+    struct CoutRestorer {
+        std::streambuf* prev;
+        ~CoutRestorer() { std::cout.rdbuf(prev); }
+    } cout_restorer{ prev_cout };
+
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+
+    auto rCreate = cli.Post("/main/competition/new", hdrs,
+        "name=ReturnFailTest&description=Desc&choiceCount=2&completionCount=0&infoCount=0&teamName1=Alpha&teamName2=Beta",
+        "application/x-www-form-urlencoded");
+    assert(rCreate && rCreate->status == 200);
+    const std::string marker = "guid=";
+    size_t pos = rCreate->body.find(marker);
+    assert(pos != std::string::npos);
+    size_t end_pos = rCreate->body.find('"', pos + marker.size());
+    assert(end_pos != std::string::npos);
+    const std::string guid = rCreate->body.substr(pos + marker.size(), end_pos - (pos + marker.size()));
+
+    auto rStart = cli.Post(("/main/competition/display/start?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    assert(rStart && rStart->body == "success");
+    for (int k = 0; k < 2; ++k)
+    {
+        auto rDraw = cli.Post(("/main/competition/display/problem?guid=" + guid + "&type=0").c_str(), hdrs, "", "application/x-www-form-urlencoded");
+        assert(rDraw && rDraw->body.find("problemMeta") != std::string::npos);
+    }
+    assert(problem_list::count_unused(pl.choice_problems) == 0);
+    assert(pl_unused.choice_problems.empty());
+
+    auto rFinish = cli.Post(("/main/competition/display/finish?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    assert(rFinish && rFinish->body == "success");
+
+    const fs::path pl_path = case_dir / "data" / "problems" / "problem_list.json";
+    const fs::path pl_tmp = case_dir / "data" / "problems" / "problem_list.json.tmp";
+    struct ReadOnlyAttrGuard {
+        fs::path target;
+        bool active = false;
+        void lock() {
+            const BOOL ok = SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_READONLY);
+            assert(ok);
+            active = true;
+        }
+        void unlock() {
+            if (active) {
+                SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
+                active = false;
+            }
+        }
+        ~ReadOnlyAttrGuard() { unlock(); }
+    } ro_guard{ pl_path };
+
+    // Force atomic index replacement to fail while deleting with return_problems=1.
+    ro_guard.lock();
+    auto rDelFail = cli.Post(("/main/competition/delete?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    assert(rDelFail && rDelFail->body == "fail : failed to return problems");
+    assert(!fs::exists(pl_tmp));
+
+    // In-memory pools, on-disk index, and competition data must all remain unchanged.
+    assert(problem_list::count_unused(pl.choice_problems) == 0);
+    assert(pl_unused.choice_problems.empty());
+    assert(fs::exists(case_dir / "data" / "competitions" / guid / "competition.json"));
+    {
+        problem_list disk_after_fail;
+        disk_after_fail.load("data/problems/problem_list.json");
+        assert(problem_list::count_unused(disk_after_fail.choice_problems) == 0);
+    }
+
+    // Restore write permission and retry delete; both memory and disk must now restore used flags.
+    ro_guard.unlock();
+    auto rDelRetry = cli.Post(("/main/competition/delete?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    assert(rDelRetry && rDelRetry->body == "Yes");
+    assert(problem_list::count_unused(pl.choice_problems) == 2);
+    assert(pl_unused.choice_problems.size() == 2);
+    assert(!fs::exists(case_dir / "data" / "competitions" / guid));
+    {
+        problem_list disk_after_retry;
+        disk_after_retry.load("data/problems/problem_list.json");
+        assert(problem_list::count_unused(disk_after_retry.choice_problems) == 2);
+    }
+
+    svr.stop();
+    server_thread.join();
+
+    assert(log_capture.str().find("Failed to return problems to bank") != std::string::npos);
+}
+
 int main()
 {
     SetConsoleOutputCP(CP_UTF8);
@@ -986,7 +1272,9 @@ int main()
     TestProblemStreamLoggingNoCoutHijack(temp_dir);
     TestConcurrentRequestContextRouting();
     TestAtomicBackupAndScoresSafety(temp_dir);
+    TestBackupMidTraversalFailurePreservesPrevious(temp_dir);
     TestCompetitionStateMachineAndErrorPages(temp_dir);
+    TestDeleteReturnProblemsWriteFailureAndRetry(temp_dir);
 
     fs::current_path(orig_cwd);
     std::error_code ec;
