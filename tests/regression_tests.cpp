@@ -1326,16 +1326,19 @@ static void TestAtomicProblemBankPublishAndFailures(const fs::path& workdir)
     WriteText(idx_path, saved_idx);
     assert_old_bank_intact();
 
-    // 3) Read-only blocker inside data/problems_tmp prevents staging and preserves live bank
+    // 3) Sharing-locked blocker inside data/problems_tmp prevents staging and preserves live bank
     const fs::path tmp_dir = case_dir / "data" / "problems_tmp";
     const fs::path blocker = tmp_dir / "blocker.txt";
     fs::create_directories(tmp_dir);
     WriteText(blocker, "locked");
-    assert(SetFileAttributesW(blocker.c_str(), FILE_ATTRIBUTE_READONLY));
+    HANDLE hTmpBlocker = CreateFileW(
+        blocker.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(hTmpBlocker != INVALID_HANDLE_VALUE);
     const fs::path new_txt = case_dir / "new.txt";
     WriteText(new_txt, "1 0\nNEW_CHOICE\nA1\nB1\nC1\nD1\nB\n");
     assert(!problem_list::convert(new_txt.string(), "data/problems/", log));
-    assert(SetFileAttributesW(blocker.c_str(), FILE_ATTRIBUTE_NORMAL));
+    CloseHandle(hTmpBlocker);
     fs::remove_all(tmp_dir);
     assert_old_bank_intact();
 
