@@ -1522,12 +1522,12 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
 
     httplib::UploadFormDataItems upload_items = {
         { "action", "convert", "", "" },
-        { "file", "1 99\n<img src=x onerror=alert(4)>\n", "bad<img src=x onerror=alert(5)>.txt", "text/plain" }
+        { "file", "1 99\n<img src=x onerror=alert(4)>\n", "bad<script>alert(5).txt", "text/plain" }
     };
     auto rProblemPost = cli.Post("/main/problems", hdrs, upload_items);
     assert(rProblemPost && rProblemPost->status == 200);
     assert_no_raw_xss(rProblemPost->body);
-    assert(rProblemPost->body.find("bad&lt;img src=x onerror=alert(5)&gt;.txt") != std::string::npos);
+    assert(rProblemPost->body.find("bad&lt;script&gt;alert(5).txt") != std::string::npos);
 
     svr.stop();
     server_thread.join();
