@@ -8,6 +8,7 @@
 #include "responder_pages.h"
 #include "responder_problem.h"
 #include "functions.h"
+#include "encoding.h"
 #include <sstream>
 #include <fstream>
 
@@ -283,15 +284,23 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 				log << "已将当前题库备份到 " << BACKUP_DIR << std::endl;
 
 				if (action == "convert")
-					problem_list::convert(UPLOAD_FILE, PROBLEM_DIR, log);
+					ok = problem_list::convert(UPLOAD_FILE, PROBLEM_DIR, log);
 				else
-					problem_list::merge(UPLOAD_FILE, PROBLEM_DIR, log);
+					ok = problem_list::merge(UPLOAD_FILE, PROBLEM_DIR, log);
 
-				reload_problem_list(log);
-				result_title = "执行成功";
-				result_summary = (action == "convert")
-					? "题库已按上传文件完整替换。"
-					: "上传文件中的新题已合并进题库。";
+				if (ok)
+				{
+					reload_problem_list(log);
+					result_title = "执行成功";
+					result_summary = (action == "convert")
+						? "题库已按上传文件完整替换。"
+						: "上传文件中的新题已合并进题库。";
+				}
+				else
+				{
+					result_title = "执行失败";
+					result_summary = "操作未完成，原有题库保持不变。请查看下方执行日志。";
+				}
 			}
 		}
 		else if (action == "dedup")
@@ -308,9 +317,8 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 			handler.delete_duplicates();
 			int after = (int)(handler.choice_problems.size() + handler.completion_problems.size() + handler.info_problems.size());
 
-			RemoveDir(PROBLEM_DIR);
-			CreateDirectoryA(PROBLEM_DIR, NULL);
-			handler.output_to_folder(PROBLEM_DIR);
+			if (!publish_problem_bank(handler, PROBLEM_DIR, log))
+				throw std::runtime_error("写入去重后的题库失败，已保留原有题库。");
 
 			reload_problem_list(log);
 			result_title = "执行成功";
@@ -360,7 +368,7 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 	page.content = R"(
     <div class="alert )" + alert_class + R"( d-flex align-items-center mb-4" role="alert">
       <i class="bi )" + alert_icon + R"( me-2"></i>
-      <div><strong>)" + result_title + R"(</strong> —— )" + result_summary + R"(</div>
+      <div><strong>)" + html_escape(result_title) + R"(</strong> —— )" + html_escape(result_summary) + R"(</div>
     </div>
 
     <div class="console-card mb-4">
@@ -370,7 +378,7 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 
     <div class="console-card">
       <h3 class="console-card-header">执行日志</h3>
-      <pre class="console-log-pre mb-3">)" + exec_log + R"(</pre>
+      <pre class="console-log-pre mb-3">)" + html_escape(exec_log) + R"(</pre>
       <div class="d-flex flex-wrap gap-2">
         <a href="/main/problems" class="btn btn-primary"><i class="bi bi-arrow-left"></i> 返回题库管理</a>
         <a href="/main" class="btn btn-outline-primary">回到主页</a>

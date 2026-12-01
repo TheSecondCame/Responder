@@ -1,7 +1,8 @@
 param(
     [string]$ExePath = ".\x64\Release\Server.exe",
     [string]$AssetsDir = ".\assets",
-    [int]$Port = 8087
+    [int]$Port = 8087,
+    [switch]$VerifyPeOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,14 +10,58 @@ $ErrorActionPreference = "Stop"
 if (-not (Test-Path $ExePath)) {
     throw "Executable not found: $ExePath"
 }
-if (-not (Test-Path $AssetsDir)) {
-    throw "Assets directory not found: $AssetsDir"
-}
 
 $resolvedExe = (Resolve-Path $ExePath).Path
-$resolvedAssets = (Resolve-Path $AssetsDir).Path
 
-# Verify PE headers via dumpbin if available
+function Assert-GuiX64Pe([string]$Path) {
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $reader = New-Object System.IO.BinaryReader($stream)
+        if ($stream.Length -lt 64) {
+            throw "PE validation failed: file too small ($($stream.Length) bytes): $Path"
+        }
+        $dosMagic = $reader.ReadUInt16()
+        if ($dosMagic -ne 0x5A4D) {
+            throw ("PE validation failed: invalid DOS magic 0x{0:X4} in {1}" -f $dosMagic, $Path)
+        }
+        $stream.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $peOffset = $reader.ReadUInt32()
+        if ([int64]$peOffset + 94 -gt $stream.Length) {
+            throw "PE validation failed: truncated PE header at offset $peOffset in $Path"
+        }
+        $stream.Seek($peOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $peSig = $reader.ReadUInt32()
+        if ($peSig -ne 0x00004550) {
+            throw ("PE validation failed: invalid PE signature 0x{0:X8} in {1}" -f $peSig, $Path)
+        }
+        $machine = $reader.ReadUInt16()
+        if ($machine -ne 0x8664) {
+            throw ("Expected x64 PE machine (0x8664), got 0x{0:X4} in {1}" -f $machine, $Path)
+        }
+        $stream.Seek($peOffset + 20, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $sizeOfOptionalHeader = $reader.ReadUInt16()
+        if ($sizeOfOptionalHeader -lt 70 -or ([int64]$peOffset + 24 + $sizeOfOptionalHeader -gt $stream.Length)) {
+            throw "PE validation failed: invalid OptionalHeader size ($sizeOfOptionalHeader) in $Path"
+        }
+        $stream.Seek($peOffset + 24, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $optMagic = $reader.ReadUInt16()
+        if ($optMagic -ne 0x020B) {
+            throw ("Expected PE32+ (0x020B) optional header, got 0x{0:X4} in {1}" -f $optMagic, $Path)
+        }
+        $stream.Seek($peOffset + 24 + 68, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $subsystem = $reader.ReadUInt16()
+        if ($subsystem -ne 2) {
+            throw ("Expected Windows GUI PE subsystem (2), got $subsystem in $Path")
+        }
+        Write-Host ("PE verified: machine=0x{0:X4} (x64), magic=0x{1:X4} (PE32+), subsystem={2} (Windows GUI)" -f $machine, $optMagic, $subsystem)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+Assert-GuiX64Pe $resolvedExe
+
+# Print dumpbin summary as an additional diagnostic when available
 $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
 if ($dumpbin) {
     $headers = & $dumpbin.Source /headers $resolvedExe | Out-String
@@ -25,9 +70,21 @@ if ($dumpbin) {
         Write-Host $_.Line.Trim()
     }
     if ($headers -notmatch "x64") {
-        throw "Expected x64 PE binary"
+        throw "Expected x64 PE binary (dumpbin)"
+    }
+    if ($headers -notmatch "Windows GUI") {
+        throw "Expected Windows GUI subsystem (dumpbin)"
     }
 }
+
+if ($VerifyPeOnly) {
+    return
+}
+
+if (-not (Test-Path $AssetsDir)) {
+    throw "Assets directory not found: $AssetsDir"
+}
+$resolvedAssets = (Resolve-Path $AssetsDir).Path
 
 $staging = Join-Path $env:TEMP ("responder_smoke_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $staging | Out-Null
@@ -121,8 +178,8 @@ try {
     }
 
     $rProblems = Invoke-WebRequest -Uri "$baseUrl/main/problems" -Headers $headers -UseBasicParsing
-    if ($rProblems.StatusCode -ne 200) {
-        throw "Authenticated GET /main/problems failed"
+    if ($rProblems.StatusCode -ne 200 -or $rProblems.Content -notmatch 'id="problemForm"' -or $rProblems.Content -match 'window\.location\.href\s*=\s*"/"') {
+        throw "Authenticated GET /main/problems failed content validation"
     }
 
     $rBackup = Invoke-WebRequest -Uri "$baseUrl/main/problems" -Method Post -Headers $headers -Body "action=backup" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing

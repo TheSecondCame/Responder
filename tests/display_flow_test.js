@@ -16,6 +16,7 @@ function createHarness(initialGlobals = {}) {
         const el = {
             id,
             innerHTML: '',
+            textContent: '',
             value: '',
             checked: false,
             disabled: false,
@@ -679,6 +680,28 @@ async function testEndCompetitionDoubleConfirmation() {
     assert.strictEqual(ctx.onbeforeunload, undefined);
 }
 
+async function testTeamNameRenderedViaTextContent() {
+    const xssTeam = '<img src=x onerror=alert(1)> & "Quote"';
+    const h = createHarness({
+        Teams: [xssTeam, 'Beta', 'Gamma'],
+        scores: [0, 0, 0]
+    });
+    const ctx = h.context;
+    h.setAjaxHandler(() => 'success');
+
+    ctx.SelectedTeam = 1;
+    ctx.IsAutoScoring = 1;
+    ctx.applyRenderedProblem(makeProblemHtml(1, 0), 0, { problemNumber: 1 });
+    ctx.ShowAnswer();
+
+    assert.strictEqual(h.getEl('teamName_t1').textContent, xssTeam);
+    assert.strictEqual(h.getEl('teamName_t1').innerHTML, '');
+    ctx.refreshTeamTableDisplay();
+    const cells = h.context.document.querySelectorAll('.quiz-team-name');
+    assert.strictEqual(cells[0].textContent, xssTeam);
+    assert.strictEqual(cells[0].innerHTML, '');
+}
+
 (async () => {
     await testAutoRoundFailureRecoveryAndNextTeam();
     await testAutoRoundF5RefreshBeforeRetry();
@@ -686,6 +709,7 @@ async function testEndCompetitionDoubleConfirmation() {
     await testAutoRoundWithTimeBeforeCountdownAndCorrectAnswer();
     await testNormalReshowFailureOnRevealedProblemPreservesState();
     await testEndCompetitionDoubleConfirmation();
+    await testTeamNameRenderedViaTextContent();
     console.log('All JS display flow tests passed.');
 })().catch((err) => {
     console.error(err);

@@ -191,6 +191,9 @@ static HWND g_btn_dedup = nullptr;
 static HWND g_btn_backup = nullptr;
 static HWND g_btn_browser = nullptr;
 
+static constexpr UINT WM_APP_OP_FINISHED = WM_APP + 1;
+static std::thread g_op_thread;
+static bool g_close_pending = false;
 static std::atomic<bool> g_op_running{ false };  // 是否正在执行题库操作
 static std::atomic<bool> g_stopping{ false };    // 是否正在停止服务
 static std::atomic<bool> g_starting{ false };    // 是否正在启动服务
@@ -1001,7 +1004,7 @@ namespace
 
 	void OpenQuestion(HWND hwnd, bool adding)
 	{
-		if (g_op_running) return;
+		if (g_op_running || g_close_pending) return;
 		QuestionForm form;
 		if (adding) {
 			form.original.type = std::max(0, g_bank_filter - 1);
@@ -1065,9 +1068,17 @@ namespace
 		return StageProblemUpload(std::filesystem::path(ToWide(src)), UPLOAD_FILE);
 	}
 
-	// 在后台线程执行题库操作，完成后通过 g_op_running 通知 GUI
-	void RunProblemOperation(int op)
+	// 在后台线程执行题库操作，完成后通知 GUI 线程收尾
+	void RunProblemOperation(int op, HWND hwnd)
 	{
+		struct OpDoneNotifier {
+			HWND target;
+			~OpDoneNotifier() {
+				g_op_running = false;
+				if (target) PostMessageW(target, WM_APP_OP_FINISHED, 0, 0);
+			}
+		} done{ hwnd };
+
 		std::lock_guard bank_lock(problem_bank_mutex);
 
 		try
@@ -1091,9 +1102,8 @@ namespace
 				handler.delete_duplicates();
 				int after = (int)(handler.choice_problems.size() + handler.completion_problems.size() + handler.info_problems.size());
 
-				RemoveDir(PROBLEM_DIR);
-				CreateDirectoryA(PROBLEM_DIR, NULL);
-				handler.output_to_folder(PROBLEM_DIR);
+				if (!publish_problem_bank(handler, PROBLEM_DIR))
+					throw std::runtime_error("写入去重后的题库失败，已保留原有题库。");
 
 				ReloadProblemList();
 				std::cout << "共删除 " << (before - after) << " 道重复题目（操作前 "
@@ -1105,8 +1115,10 @@ namespace
 				BackupProblems();
 				std::cout << "已将当前题库备份到 " << BACKUP_DIR << std::endl;
 
-				problem_list::convert(UPLOAD_FILE, PROBLEM_DIR);
-				ReloadProblemList();
+				if (problem_list::convert(UPLOAD_FILE, PROBLEM_DIR))
+					ReloadProblemList();
+				else
+					std::cout << "转换失败，已保留原有题库。" << std::endl;
 			}
 			else if (op == IDC_BTN_MERGE)
 			{
@@ -1114,8 +1126,10 @@ namespace
 				BackupProblems();
 				std::cout << "已将当前题库备份到 " << BACKUP_DIR << std::endl;
 
-				problem_list::merge(UPLOAD_FILE, PROBLEM_DIR);
-				ReloadProblemList();
+				if (problem_list::merge(UPLOAD_FILE, PROBLEM_DIR))
+					ReloadProblemList();
+				else
+					std::cout << "合并失败，已保留原有题库。" << std::endl;
 			}
 		}
 		catch (const std::exception& e)
@@ -1130,7 +1144,6 @@ namespace
 		if ((op == IDC_BTN_CONVERT || op == IDC_BTN_MERGE) && remove(UPLOAD_FILE) != 0)
 			std::cout << "警告：无法删除题库暂存文件 " << UPLOAD_FILE << std::endl;
 		std::cout << "=== 操作结束 ===" << std::endl;
-		g_op_running = false;
 	}
 
 	void ApplyServerState(HWND hwnd)
@@ -1175,7 +1188,7 @@ namespace
 		}
 		else
 		{
-			EnableWindow(g_btn_start, TRUE);
+			EnableWindow(g_btn_start, g_close_pending ? FALSE : TRUE);
 			EnableWindow(g_btn_stop, FALSE);
 			EnableWindow(g_btn_browser, FALSE);
 			EnableWindow(g_btn_copy_local, FALSE);
@@ -1187,7 +1200,11 @@ namespace
 			g_last_shown_pin.clear();
 
 			std::string err = server_core::last_error();
-			if (!err.empty()) {
+			if (g_close_pending) {
+				nextKind = 2;
+				nextStatusText = L"正在退出…";
+				SetText(g_hint, L"正在等待当前题库操作完成后退出…");
+			} else if (!err.empty()) {
 				nextKind = 3;
 				nextStatusText = L"启动失败";
 				SetText(g_hint, ToWide(err));
@@ -1260,6 +1277,10 @@ namespace
 		int count = 0, failed = 0;
 		try {
 			for (const auto& guid : load_competition_list("data/competitions/list.json")) {
+				if (!is_valid_competition_guid(guid)) {
+					++failed;
+					continue;
+				}
 				std::ifstream input("data/competitions/" + guid + "/competition.json");
 				auto record = json::parse(input, nullptr, false);
 				if (!record.is_object() || !record.contains("name") || !record["name"].is_string()) {
@@ -2194,7 +2215,7 @@ namespace
 			auto* note = (NMHDR*)lp;
 			if (note->idFrom == BankList) {
 				if (note->code == LVN_ITEMCHANGED)
-					EnableWindow(GetDlgItem(hwnd, BankEdit), !g_op_running && ListView_GetNextItem(note->hwndFrom, -1, LVNI_SELECTED) >= 0);
+					EnableWindow(GetDlgItem(hwnd, BankEdit), !g_op_running && !g_close_pending && ListView_GetNextItem(note->hwndFrom, -1, LVNI_SELECTED) >= 0);
 				if (note->code == NM_DBLCLK || note->code == NM_RETURN) OpenQuestion(hwnd, false);
 			}
 			break;
@@ -2218,7 +2239,7 @@ namespace
 				OpenQuestion(hwnd, id == BankAdd);
 				return 0;
 			case BankFilter:
-				if (HIWORD(wp) == BN_CLICKED && !g_op_running) {
+				if (HIWORD(wp) == BN_CLICKED && !g_op_running && !g_close_pending) {
 					int picked = ShowDropdownMenu(hwnd, (HWND)lp, filterNames, 4, g_bank_filter);
 					if (picked >= 0 && picked != g_bank_filter) {
 						g_bank_filter = picked;
@@ -2233,7 +2254,7 @@ namespace
 					g_search_focused = (HIWORD(wp) == EN_SETFOCUS);
 					InvalidateRect(hwnd, &g_box_search, FALSE);
 				}
-				if (HIWORD(wp) == EN_CHANGE && currentPage == NavProblems && !g_op_running)
+				if (HIWORD(wp) == EN_CHANGE && currentPage == NavProblems && !g_op_running && !g_close_pending)
 					RefreshBank(hwnd);
 				return 0;
 			case BankClearSearch:
@@ -2251,11 +2272,11 @@ namespace
 				}
 				return 0;
 			case IDC_BTN_START:
-				DoStart(hwnd);
+				if (!g_close_pending) DoStart(hwnd);
 				return 0;
 
 			case IDC_BTN_STOP:
-				DoStop();
+				if (!g_close_pending) DoStop();
 				return 0;
 
 			case IDC_BTN_COPY_LOCAL:
@@ -2285,7 +2306,7 @@ namespace
 			case IDC_BTN_CONVERT:
 			case IDC_BTN_MERGE:
 			{
-				if (g_op_running) return 0;
+				if (g_op_running || g_close_pending) return 0;
 				std::string file = PickTextFile(hwnd);
 				if (file.empty()) return 0;
 				if (!StageUploadFile(file))
@@ -2293,17 +2314,18 @@ namespace
 					MessageBoxW(hwnd, L"无法复制题库文件。请选择可读取的源文件，并避开程序的 upload.txt 暂存文件。", L"错误", MB_ICONERROR);
 					return 0;
 				}
+				if (g_op_thread.joinable()) g_op_thread.join();
 				g_op_running = true;
 				SetOperationButtonsEnabled(FALSE);
 				AppendLog(L"已载入文件：" + ToWide(file));
-				std::thread(RunProblemOperation, id).detach();
+				g_op_thread = std::thread(RunProblemOperation, id, hwnd);
 				return 0;
 			}
 
 			case IDC_BTN_DEDUP:
 			case IDC_BTN_BACKUP:
 			{
-				if (g_op_running) return 0;
+				if (g_op_running || g_close_pending) return 0;
 
 				if (id == IDC_BTN_DEDUP)
 				{
@@ -2313,17 +2335,42 @@ namespace
 						return 0;
 				}
 
+				if (g_op_running || g_close_pending) return 0;
+				if (g_op_thread.joinable()) g_op_thread.join();
 				g_op_running = true;
 				SetOperationButtonsEnabled(FALSE);
-				std::thread(RunProblemOperation, id).detach();
+				g_op_thread = std::thread(RunProblemOperation, id, hwnd);
 				return 0;
 			}
 			}
 			return 0;
 		}
 
+		case WM_APP_OP_FINISHED:
+		{
+			if (!g_op_running)
+			{
+				if (g_op_thread.joinable())
+					g_op_thread.join();
+				DrainLogToWindow();
+				if (g_close_pending)
+				{
+					DestroyWindow(hwnd);
+					return 0;
+				}
+				if (!IsWindowEnabled(g_btn_backup))
+				{
+					SetOperationButtonsEnabled(TRUE);
+					if (currentPage == NavProblems) RefreshBank(hwnd);
+				}
+			}
+			return 0;
+		}
+
 		case WM_CLOSE:
 		{
+			if (g_close_pending)
+				return 0;
 			if (server_core::is_running())
 			{
 				if (MessageBoxW(hwnd, L"服务正在运行，退出将自动下线。确定退出？",
@@ -2331,11 +2378,27 @@ namespace
 					return 0;
 				server_core::stop();
 			}
+			if (g_op_running)
+			{
+				g_close_pending = true;
+				SetOperationButtonsEnabled(FALSE);
+				EnableWindow(g_btn_start, FALSE);
+				EnableWindow(g_btn_stop, FALSE);
+				EnableWindow(g_btn_browser, FALSE);
+				EnableWindow(GetDlgItem(hwnd, MatchOpen), FALSE);
+				SetText(g_hint, L"正在等待当前题库操作完成后退出…");
+				AppendLog(L"正在等待当前题库操作完成后再退出…");
+				return 0;
+			}
+			if (g_op_thread.joinable())
+				g_op_thread.join();
 			DestroyWindow(hwnd);
 			return 0;
 		}
 
 		case WM_DESTROY:
+			if (g_op_thread.joinable())
+				g_op_thread.join();
 			DestroyFonts();
 			PostQuitMessage(0);
 			return 0;
@@ -2424,10 +2487,20 @@ int RunGui()
 		{
 			DrainLogToWindow();
 			ApplyServerState(hwnd);
-			if (!g_op_running && !IsWindowEnabled(g_btn_backup))
+			if (!g_op_running)
 			{
-				SetOperationButtonsEnabled(TRUE);
-				if (currentPage == NavProblems) RefreshBank(hwnd);
+				if (g_op_thread.joinable())
+					g_op_thread.join();
+				if (g_close_pending)
+				{
+					DestroyWindow(hwnd);
+					continue;
+				}
+				if (!IsWindowEnabled(g_btn_backup))
+				{
+					SetOperationButtonsEnabled(TRUE);
+					if (currentPage == NavProblems) RefreshBank(hwnd);
+				}
 			}
 			continue;
 		}

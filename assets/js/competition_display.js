@@ -471,7 +471,7 @@ function RoundFlow() {
     }
 
     SelectedTeam = Round_Team;
-    document.getElementById('NowInfo').innerHTML = Teams[SelectedTeam - 1];
+    document.getElementById('NowInfo').textContent = Teams[SelectedTeam - 1];
     if (IsWinnerTakesAll == 0) {
         document.getElementById('RoundInfo').innerHTML = "第" + Round_Count + "轮，第" + Round_Team_Cnt + "位次";
     } else {
@@ -646,7 +646,7 @@ document.onkeydown = async function () {
     }
 
     Responding = 0;
-    document.getElementById('NowInfo').innerHTML = Teams[SelectedTeam - 1];
+    document.getElementById('NowInfo').textContent = Teams[SelectedTeam - 1];
     updateDisplayVisualState();
 
     audioRing.play();
@@ -1202,7 +1202,7 @@ function completeDrawnProblemPresentation(res, type, flowOptions) {
         document.getElementById("problemsettings").disabled = true;
         document.getElementById('nextproblem').disabled = true;
         if (SelectedTeam > 0 && SelectedTeam <= Teams.length) {
-            document.getElementById('NowInfo').innerHTML = Teams[SelectedTeam - 1];
+            document.getElementById('NowInfo').textContent = Teams[SelectedTeam - 1];
         }
     }
 
@@ -1448,9 +1448,9 @@ function ShowAnswer() {
             }
 
             // TODO：判断题目类型
-            document.getElementById('teamName_t1').innerHTML
-                = document.getElementById('teamName_t2').innerHTML
-                = document.getElementById('teamName_t3').innerHTML
+            document.getElementById('teamName_t1').textContent
+                = document.getElementById('teamName_t2').textContent
+                = document.getElementById('teamName_t3').textContent
                 = Teams[SelectedTeam - 1];
 
             if (autoAddValue > 0) {
@@ -1741,7 +1741,7 @@ function refreshTeamTableDisplay() {
 
     for (let i = 0; i < Teams.length; i++) {
         if (teamNameCells[i]) {
-            teamNameCells[i].innerHTML = Teams[i];
+            teamNameCells[i].textContent = Teams[i];
         }
         if (teamScoreCells[i]) {
             teamScoreCells[i].innerHTML = scores[i] == -1 ? '-' : scores[i];
@@ -2020,7 +2020,7 @@ function restoreSessionOnLoad() {
             if (s.responding) {
                 document.getElementById('NowInfo').innerHTML = "抢答中...";
             } else if (SelectedTeam > 0 && SelectedTeam <= Teams.length) {
-                document.getElementById('NowInfo').innerHTML = Teams[SelectedTeam - 1];
+                document.getElementById('NowInfo').textContent = Teams[SelectedTeam - 1];
             } else {
                 document.getElementById('NowInfo').innerHTML = "等待开始";
             }
@@ -2035,7 +2035,7 @@ function restoreSessionOnLoad() {
             document.getElementById('RoundControls').style.display = "flex";
 
             if (SelectedTeam > 0 && SelectedTeam <= Teams.length) {
-                document.getElementById('NowInfo').innerHTML = Teams[SelectedTeam - 1];
+                document.getElementById('NowInfo').textContent = Teams[SelectedTeam - 1];
                 if (IsWinnerTakesAll == 0) {
                     document.getElementById('RoundInfo').innerHTML = "第" + Round_Count + "轮，第" + Round_Team_Cnt + "位次";
                 } else {
@@ -2066,9 +2066,9 @@ function restoreSessionOnLoad() {
             });
 
             if (s.confirm_pending && IsAutoScoring == 1 && SelectedTeam > 0 && SelectedTeam <= Teams.length && IsDiscarded == 0) {
-                document.getElementById('teamName_t1').innerHTML
-                    = document.getElementById('teamName_t2').innerHTML
-                    = document.getElementById('teamName_t3').innerHTML
+                document.getElementById('teamName_t1').textContent
+                    = document.getElementById('teamName_t2').textContent
+                    = document.getElementById('teamName_t3').textContent
                     = Teams[SelectedTeam - 1];
                 document.getElementById('correctScoreChange').style.display = (autoAddValue > 0) ? "inline-block" : "none";
                 document.getElementById('incorrectScoreChange').style.display = (autoSubValue > 0) ? "inline-block" : "none";

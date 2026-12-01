@@ -20,10 +20,10 @@ inline std::mutex problem_bank_mutex;
 class problem_completion
 {
 public:
-	int id;
+	int id = 0;
 	std::string content;
 	std::string answer;
-	int complexity; // 1-3, 1 for easiest, 3 for hardest, 0 for undefined
+	int complexity = 0; // 1-3, 1 for easiest, 3 for hardest, 0 for undefined
 	virtual void load(std::string filename, std::ostream& log = std::cout);
 	virtual void save(std::string filename);
 };
@@ -72,8 +72,8 @@ public:
 		return ans;
 	}
 
-	static void convert(std::string filename_in, std::string folder_out, std::ostream& log = std::cout);
-	static void merge(std::string filename_in, std::string folder_out, std::ostream& log = std::cout);
+	static bool convert(std::string filename_in, std::string folder_out, std::ostream& log = std::cout);
+	static bool merge(std::string filename_in, std::string folder_out, std::ostream& log = std::cout);
 
 private:
 	template <typename T>
@@ -101,6 +101,10 @@ class responder_problem_output_handler : public problem_list
 public:
 	void output_to_folder(std::string output_folder);
 };
+
+// Atomically stage, verify, and swap a full problem bank into dst_dir via a same-volume
+// temporary directory. Preserves any existing dst_dir on failure with rollback protection.
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout);
 
 // Atomically back up src_dir to dst_dir via a same-volume temporary directory.
 // Keeps any existing dst_dir intact if copying or verification fails.

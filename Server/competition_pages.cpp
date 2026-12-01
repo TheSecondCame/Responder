@@ -8,6 +8,7 @@
 #include "responder_competition.h"
 #include "responder_template.h"
 #include "functions.h"
+#include "encoding.h"
 #include "build.h"
 #include <algorithm>
 #include <ctime>
@@ -18,41 +19,17 @@ extern problem_list pl_unused;
 
 namespace
 {
-	std::string html_escape(const std::string& s)
-	{
-		std::string out;
-		out.reserve(s.size());
-		for (char c : s)
-		{
-			switch (c)
-			{
-			case '&': out += "&amp;"; break;
-			case '<': out += "&lt;"; break;
-			case '>': out += "&gt;"; break;
-			case '"': out += "&quot;"; break;
-			case '\'': out += "&#39;"; break;
-			default: out += c; break;
-			}
-		}
-		return out;
-	}
-
 	std::string safe_json_for_script(const json& j)
 	{
 		std::string s = j.dump();
 		std::string out;
 		out.reserve(s.size());
-		for (size_t i = 0; i < s.size(); ++i)
+		for (char ch : s)
 		{
-			if (s[i] == '<' && i + 1 < s.size() && s[i + 1] == '/')
-			{
-				out += "<\\/";
-				++i;
-			}
+			if (ch == '<')
+				out += "\\u003c";
 			else
-			{
-				out += s[i];
-			}
+				out.push_back(ch);
 		}
 		return out;
 	}
@@ -115,7 +92,7 @@ namespace
 		page.status_code = status_code;
 		page.is_index_page = true;
 		page.is_full_custom = false;
-		page.browser_title = title + " - Responder";
+		page.browser_title = html_escape(title) + " - Responder";
 		page.page_title = html_escape(title);
 		page.breadcrumb = R"(<li><a href="/main">主页</a></li><li>错误提示</li>)";
 		page.content = build_error_body(title, detail, back_href, back_label);
@@ -125,7 +102,7 @@ namespace
 		const std::string& back_href = "/main", const std::string& back_label = "返回主页")
 	{
 		return output_html_code(
-			title + " - Responder",
+			html_escape(title) + " - Responder",
 			R"(<li><a href="/main">主页</a></li><li>错误提示</li>)",
 			html_escape(title),
 			build_error_body(title, detail, back_href, back_label),
@@ -197,14 +174,14 @@ namespace
 	{
 		return R"(
 <div id="problemMeta" data-type=")" + std::to_string(type) + R"(" data-id=")" + std::to_string(id) + R"(" hidden></div>
-<div class="quiz-question" id="task">)" + p_content + R"(</div>
-<div class="quiz-option" id="d1area"><span class="quiz-option-tag" id="ta"></span><div class="quiz-option-text" id="data1">)" + p_info[1] + R"(</div></div>
-<div class="quiz-option" id="d2area"><span class="quiz-option-tag" id="tb"></span><div class="quiz-option-text" id="data2">)" + p_info[2] + R"(</div></div>
-<div class="quiz-option" id="d3area"><span class="quiz-option-tag" id="tc"></span><div class="quiz-option-text" id="data3">)" + p_info[3] + R"(</div></div>
-<div class="quiz-option" id="d4area"><span class="quiz-option-tag" id="td"></span><div class="quiz-option-text" id="data4">)" + p_info[4] + R"(</div></div>
+<div class="quiz-question" id="task">)" + html_escape(p_content) + R"(</div>
+<div class="quiz-option" id="d1area"><span class="quiz-option-tag" id="ta"></span><div class="quiz-option-text" id="data1">)" + html_escape(p_info[1]) + R"(</div></div>
+<div class="quiz-option" id="d2area"><span class="quiz-option-tag" id="tb"></span><div class="quiz-option-text" id="data2">)" + html_escape(p_info[2]) + R"(</div></div>
+<div class="quiz-option" id="d3area"><span class="quiz-option-tag" id="tc"></span><div class="quiz-option-text" id="data3">)" + html_escape(p_info[3]) + R"(</div></div>
+<div class="quiz-option" id="d4area"><span class="quiz-option-tag" id="td"></span><div class="quiz-option-text" id="data4">)" + html_escape(p_info[4]) + R"(</div></div>
 <div id="ansarea" class="quiz-answer-box">
   <div class="quiz-answer-label"><span class="badge bg-success" id="answertitle">答案</span></div>
-  <div class="quiz-answer-text"><b id="answer">)" + p_ans + R"(</b></div>
+  <div class="quiz-answer-text"><b id="answer">)" + html_escape(p_ans) + R"(</b></div>
 </div>
 )";
 	}
@@ -539,9 +516,9 @@ void competition_edit_page::generate_page(const request_context& ctx, page_conte
         return;
     }
 
-    page.browser_title = c.name + " - 编辑比赛 - Responder";
-    page.breadcrumb = R"(<li><a href="/main">主页</a></li><li><a href="/main/competition/detail?guid=)" + c.guid + R"(">)" + c.name + R"(</a></li><li>编辑比赛</li>)";
-    page.page_title = "<b>" + c.name + "</b> - 编辑比赛";
+    page.browser_title = html_escape(c.name) + " - 编辑比赛 - Responder";
+    page.breadcrumb = R"(<li><a href="/main">主页</a></li><li><a href="/main/competition/detail?guid=)" + html_escape(c.guid) + R"(">)" + html_escape(c.name) + R"(</a></li><li>编辑比赛</li>)";
+    page.page_title = "<b>" + html_escape(c.name) + "</b> - 编辑比赛";
 
     page.content = (std::string)R"(
 <form id="newComForm" method="post" role="form" style="margin-bottom:25px" novalidate>
@@ -551,11 +528,11 @@ void competition_edit_page::generate_page(const request_context& ctx, page_conte
       <h3>基本信息</h3>
       <p class="text-secondary" style="font-size:14px;">在此处修改比赛名称与简介。</p>
       <div class="form-floating mb-3">
-        <input class="form-control" name="name" id="competitionName" autocomplete="off" value=")" + c.name + R"(" required>
+        <input class="form-control" name="name" id="competitionName" autocomplete="off" value=")" + html_escape(c.name) + R"(" required>
         <label for="competitionName">比赛名称</label>
       </div>
       <div class="form-floating mb-3">
-        <input class="form-control" name="description" id="competitionDescription" autocomplete="off" value=")" + c.description + R"(" required>
+        <input class="form-control" name="description" id="competitionDescription" autocomplete="off" value=")" + html_escape(c.description) + R"(" required>
         <label for="competitionDescription">描述</label>
       </div>
     </div> 
@@ -585,7 +562,7 @@ void competition_edit_page::generate_page(const request_context& ctx, page_conte
     for (int i = 1; i <= c.teams.size(); i++)
         page.content += R"(
 <tr><td><b>)" + std::to_string(i) + R"(</b></td><td>
-<input type="text" name="teamName)" + std::to_string(i) + R"(" class="form-control form-control-sm" placeholder="请输入第 )" + std::to_string(i) + R"( 个队伍名称" value=")" + c.teams[i - 1].first + R"(" autocomplete="off" required>
+<input type="text" name="teamName)" + std::to_string(i) + R"(" class="form-control form-control-sm" placeholder="请输入第 )" + std::to_string(i) + R"( 个队伍名称" value=")" + html_escape(c.teams[i - 1].first) + R"(" autocomplete="off" required>
 </td><td><kbd class="r-kbd">)" + c.teams[i - 1].second + R"(</kbd></td></tr>)";
 
     page.content += R"(
@@ -628,7 +605,7 @@ void competition_edit_page::generate_page(const request_context& ctx, page_conte
   </div>
 </div>
 <div class="d-grid gap-2 d-md-flex justify-content-md-end mt-4">
-  <a class="btn btn-outline-primary px-4" href="/main/competition/detail?guid=)" + guid + R"(">取消</a>
+  <a class="btn btn-outline-primary px-4" href="/main/competition/detail?guid=)" + html_escape(guid) + R"(">取消</a>
   <button class="btn btn-success px-4" type="submit"><i class="bi bi-check-lg"></i> 保存修改</button>
 </div>
 </form>
@@ -946,9 +923,9 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
         return;
     }
 
-    page.browser_title = c.name + " - 比赛详情 - Responder";
+    page.browser_title = html_escape(c.name) + " - 比赛详情 - Responder";
     page.breadcrumb = R"(<li><a href="/main">主页</a></li><li>比赛详情</li>)";
-    page.page_title = "<b>" + c.name + "</b> - 比赛详情";
+    page.page_title = "<b>" + html_escape(c.name) + "</b> - 比赛详情";
 
     std::string status, result, problems;
     switch (c.competition_status)
@@ -984,7 +961,7 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
             result += R"(
           		<tr>
             	  <td class="tabular-nums"><b>)" + ((team.score == -1) ? "--" : "#" + std::to_string(team.ranking)) + R"(</b></td>
-            	  <td class="fw-semibold">)" + team.team_name + R"(</td>
+            	  <td class="fw-semibold">)" + html_escape(team.team_name) + R"(</td>
             	  <td class="tabular-nums"><b style="color:var(--r-danger);">)" + ((team.score == -1) ? "淘汰" : std::to_string(team.score)) + R"(</b></td>
           		</tr>)";
 
@@ -1038,13 +1015,13 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
     {
         primary_actions = R"(
 				<button class="btn btn-success" type="button" onclick="StartCompetition();"><i class="bi bi-play-fill"></i> 开始比赛</button>
-				<button class="btn btn-outline-primary" type="button" onclick="window.location.href='/main/competition/edit?guid=)" + guid + R"('"><i class="bi bi-pencil"></i> 编辑</button>
+				<button class="btn btn-outline-primary" type="button" onclick="window.location.href='/main/competition/edit?guid=)" + html_escape(guid) + R"('"><i class="bi bi-pencil"></i> 编辑</button>
 				<button class="btn btn-outline-danger" type="button" data-bs-toggle="modal" data-bs-target="#deleteCompetitionModal"><i class="bi bi-trash"></i> 删除</button>)";
     }
     else if (c.competition_status == competition::status::ONGOING)
     {
         primary_actions = R"(
-				<button class="btn btn-success" type="button" onclick="window.location.href='/main/competition/display?guid=)" + guid + R"('"><i class="bi bi-display"></i> 进入比赛大屏</button>
+				<button class="btn btn-success" type="button" onclick="window.location.href='/main/competition/display?guid=)" + html_escape(guid) + R"('"><i class="bi bi-display"></i> 进入比赛大屏</button>
 				<button class="btn btn-outline-warning" type="button" onclick="PauseCompetition();"><i class="bi bi-pause-fill"></i> 暂停比赛</button>
 				<button class="btn btn-outline-primary" type="button" disabled="disabled"><i class="bi bi-pencil"></i> 编辑</button>
 				<button class="btn btn-outline-danger" type="button" disabled="disabled"><i class="bi bi-trash"></i> 删除</button>)";
@@ -1076,8 +1053,8 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
   			      <div class="portfolio-info w-100">
                     <h3>基本信息</h3>
                     <ul>
-                      <li><strong>名称：</strong>)" + c.name + R"(</li>
-                      <li><strong>描述：</strong>)" + c.description + R"(</li>
+                      <li><strong>名称：</strong>)" + html_escape(c.name) + R"(</li>
+                      <li><strong>描述：</strong>)" + html_escape(c.description) + R"(</li>
                       <li><strong>状态：</strong>)" + status + R"(</li>
                     </ul>
                   </div> 
@@ -1101,7 +1078,7 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
         page.content += R"(
 <tr>
 <td><b>)" + std::to_string(i) + R"(</b></td>
-<td class="fw-semibold">)" + c.teams[i - 1].first + R"(</td>
+<td class="fw-semibold">)" + html_escape(c.teams[i - 1].first) + R"(</td>
 <td><kbd class="r-kbd">)" + c.teams[i - 1].second + R"(</kbd></td>
 </tr>)";
 
@@ -1364,7 +1341,7 @@ void competition_display_page::generate_page(const request_context& ctx, page_co
   <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
   <meta content="width=device-width, initial-scale=1.0" name="viewport">
 
-  <title>)" + c.name + R"( - 比赛大屏 - Responder</title>
+  <title>)" + html_escape(c.name) + R"( - 比赛大屏 - Responder</title>
   <link rel="icon" href="/assets/favicon.ico" type="image/x-icon">
 
   <!-- Local Fonts -->
@@ -1394,7 +1371,7 @@ void competition_display_page::generate_page(const request_context& ctx, page_co
           <span class="display-live-dot"></span>
           <span>比赛大屏</span>
         </span>
-        <h1 class="display-title">)" + c.name + R"(</h1>
+        <h1 class="display-title">)" + html_escape(c.name) + R"(</h1>
       </div>
       <div class="display-topbar-right">
         <div class="display-clock tabular-nums" id="time"></div>
@@ -1593,7 +1570,7 @@ void competition_display_page::generate_page(const request_context& ctx, page_co
     for (int i = 0; i < c.teams.size(); i++)
         page.content += R"(
                 <tr class="quiz-team-row" data-team-row=")" + ID + R"(">
-                  <td class="quiz-team-name text-start">)" + c.teams[i].first + R"(</td>
+                  <td class="quiz-team-name text-start">)" + html_escape(c.teams[i].first) + R"(</td>
                   <td class="quiz-team-score text-center tabular-nums" id="teamscore)" + ID + R"(">)" + std::to_string(c.team_scores[i]) + R"(</td>
                   <td class="quiz-team-actions">
                     <div class="btn-group">

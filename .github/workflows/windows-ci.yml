@@ -70,6 +70,10 @@ jobs:
           & $env:MSBUILD_EXE "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify Release|x64 PE subsystem is Windows GUI
+        shell: pwsh
+        run: pwsh -File .\tests\smoke_test.ps1 -ExePath .\x64\Release\Server.exe -VerifyPeOnly
+
       - name: Build and run C++ regression tests
         shell: pwsh
         run: |
@@ -85,6 +89,8 @@ jobs:
             .\Server\responder_template.cpp `
             .\Server\responder_problem.cpp `
             .\Server\responder_competition.cpp `
+            .\Server\main_pages.cpp `
+            .\Server\problem_pages.cpp `
             .\Server\competition_pages.cpp `
             .\Server\functions.cpp `
             .\Server\logging.cpp `

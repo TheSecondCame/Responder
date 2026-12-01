@@ -91,3 +91,22 @@ std::string decode_uri(const std::string& s, bool plus_as_space)
 	}
 	return out;
 }
+
+std::string html_escape(const std::string& s)
+{
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s)
+	{
+		switch (c)
+		{
+		case '&': out += "&amp;"; break;
+		case '<': out += "&lt;"; break;
+		case '>': out += "&gt;"; break;
+		case '"': out += "&quot;"; break;
+		case '\'': out += "&#39;"; break;
+		default: out.push_back(c); break;
+		}
+	}
+	return out;
+}
