@@ -7,6 +7,7 @@
 #include "responder_problem.h"
 #include "responder_competition.h"
 #include "server_core.h"
+#include "encoding.h"
 
 extern problem_list pl;
 extern std::string authentic_pin;
@@ -282,6 +283,8 @@ void main_page::generate_page(const request_context&, page_context& page)
     std::string status;
     for (auto com : comlist)
     {
+        if (!is_valid_competition_guid(com))
+            continue;
         competition c;
         c.load(com);
 
@@ -303,9 +306,9 @@ void main_page::generate_page(const request_context&, page_context& page)
 
         page.content += R"(
       <tr>
-        <td class="fw-semibold">)" + c.name + R"(</td>
+        <td class="fw-semibold">)" + html_escape(c.name) + R"(</td>
         <td>)" + status + R"(</td>
-        <td><a href="/main/competition/detail?guid=)" + c.guid + R"(" class="btn btn-outline-primary btn-sm">管理</a></td>
+        <td><a href="/main/competition/detail?guid=)" + html_escape(c.guid) + R"(" class="btn btn-outline-primary btn-sm">管理</a></td>
       </tr>)";
     }
 

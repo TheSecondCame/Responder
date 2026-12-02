@@ -522,7 +522,19 @@ void competition::load(std::string _guid)
 	name = read_string(jsbuf, "name", "");
 	description = read_string(jsbuf, "description", "");
 	if (jsbuf.contains("teams") && jsbuf["teams"].is_array())
-		jsbuf["teams"].get_to(teams);
+	{
+		for (const auto& item : jsbuf["teams"])
+		{
+			if (item.is_array() && item.size() >= 2 && item[0].is_string() && item[1].is_number_integer())
+			{
+				teams.emplace_back(item[0].get<std::string>(), static_cast<char>(item[1].get<int>()));
+			}
+			else
+			{
+				std::cout << "[WARN] Skipping malformed team entry in " << filename << std::endl;
+			}
+		}
+	}
 	int raw_status = read_int(jsbuf, "competition_status", static_cast<int>(status::NOT_STARTED));
 	if (raw_status >= static_cast<int>(status::NOT_STARTED) && raw_status <= static_cast<int>(status::FINISHED))
 		competition_status = static_cast<status>(raw_status);
