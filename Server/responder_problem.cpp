@@ -6,10 +6,12 @@
 #include "responder_problem.h"
 #include "functions.h"
 #include <Windows.h>
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 
 namespace
 {
@@ -73,30 +75,123 @@ namespace
 		}
 	}
 
-	void read_string_array(const json& j, const char* key, std::vector<std::string>& out)
+	bool try_get_int(const json& v, int& out)
+	{
+		if (v.is_boolean())
+			return false;
+		if (v.is_number_unsigned())
+		{
+			const std::uint64_t u = v.get<std::uint64_t>();
+			if (u > static_cast<std::uint64_t>((std::numeric_limits<int>::max)()))
+				return false;
+			out = static_cast<int>(u);
+			return true;
+		}
+		if (v.is_number_integer())
+		{
+			const std::int64_t s = v.get<std::int64_t>();
+			if (s < static_cast<std::int64_t>((std::numeric_limits<int>::min)()) ||
+				s > static_cast<std::int64_t>((std::numeric_limits<int>::max)()))
+				return false;
+			out = static_cast<int>(s);
+			return true;
+		}
+		return false;
+	}
+
+	bool read_string_array(const json& j, const char* key, std::vector<std::string>& out, const std::string& filename, std::ostream& log)
 	{
 		out.clear();
 		if (!j.contains(key) || !j[key].is_array())
-			return;
+		{
+			log << "[WARN] Missing or non-array field \"" << key << "\" in " << filename << std::endl;
+			return false;
+		}
+		bool all_ok = true;
 		for (const auto& item : j[key])
 		{
 			if (item.is_string())
+			{
 				out.push_back(item.get<std::string>());
+			}
+			else
+			{
+				all_ok = false;
+				log << "[WARN] Skipping non-string element in \"" << key << "\" in " << filename << std::endl;
+			}
 		}
+		return all_ok;
 	}
 
-	void read_index_entries(const json& j, const char* key, std::vector<std::pair<int, int>>& out, std::ostream& log)
+	bool read_index_entries(const json& j, const char* key, std::vector<std::pair<int, int>>& out, std::ostream& log)
 	{
 		out.clear();
 		if (!j.contains(key) || !j[key].is_array())
-			return;
+		{
+			log << "[WARN] Missing or non-array problem index field \"" << key << "\"" << std::endl;
+			return false;
+		}
+		bool all_ok = true;
+		std::unordered_set<int> seen_ids;
 		for (const auto& item : j[key])
 		{
-			if (item.is_array() && item.size() >= 2 && item[0].is_number_integer() && item[1].is_number_integer())
-				out.emplace_back(item[0].get<int>(), item[1].get<int>());
+			int pid = 0;
+			int used = 0;
+			if (item.is_array() && item.size() == 2 &&
+				try_get_int(item[0], pid) && try_get_int(item[1], used) &&
+				pid > 0 && (used == 0 || used == 1))
+			{
+				if (!seen_ids.insert(pid).second)
+				{
+					all_ok = false;
+					log << "[WARN] Duplicate problem id " << pid << " in index field \"" << key << "\"" << std::endl;
+				}
+				out.emplace_back(pid, used);
+			}
 			else
+			{
+				all_ok = false;
 				log << "[WARN] Skipping malformed problem index entry in " << key << std::endl;
+			}
 		}
+		return all_ok;
+	}
+
+	bool read_common_problem_fields(const json& jsbuf, const std::string& filename,
+		int& id, std::string& content, std::string& answer, int& complexity, std::ostream& log)
+	{
+		bool all_ok = true;
+		if (!jsbuf.contains("id") || !try_get_int(jsbuf["id"], id) || id <= 0)
+		{
+			id = 0;
+			all_ok = false;
+			log << "[WARN] Invalid or missing \"id\" in problem file: " << filename << std::endl;
+		}
+		if (!jsbuf.contains("content") || !jsbuf["content"].is_string())
+		{
+			all_ok = false;
+			log << "[WARN] Invalid or missing \"content\" in problem file: " << filename << std::endl;
+		}
+		else
+		{
+			jsbuf["content"].get_to(content);
+		}
+		if (!jsbuf.contains("answer") || !jsbuf["answer"].is_string())
+		{
+			all_ok = false;
+			log << "[WARN] Invalid or missing \"answer\" in problem file: " << filename << std::endl;
+		}
+		else
+		{
+			jsbuf["answer"].get_to(answer);
+		}
+		if (!jsbuf.contains("complexity") || !try_get_int(jsbuf["complexity"], complexity) || complexity < 0 || complexity > 3)
+		{
+			complexity = 0;
+			all_ok = false;
+			log << "[WARN] Invalid or missing \"complexity\" in problem file: " << filename << std::endl;
+		}
+		return all_ok;
 	}
 
 	void write_bank_to_path(const problem_list& bank, const std::filesystem::path& folder)
@@ -154,7 +249,7 @@ static void write_problem_json(const std::string& filename, const json& record)
 	write_json_to_path(utf8_to_fs_path(filename), record);
 }
 
-void problem_completion::load(std::string filename, std::ostream& log)
+bool problem_completion::load(std::string filename, std::ostream& log)
 {
 	id = 0;
 	content.clear();
@@ -165,7 +260,7 @@ void problem_completion::load(std::string filename, std::ostream& log)
 	if (fin.fail())
 	{
 		log << "Failed to load problem from " << filename << std::endl;
-		return;
+		return false;
 	}
 
 	json jsbuf = json::parse(fin, nullptr, false);
@@ -173,13 +268,10 @@ void problem_completion::load(std::string filename, std::ostream& log)
 	if (!jsbuf.is_object())
 	{
 		log << "Invalid JSON in problem file: " << filename << std::endl;
-		return;
+		return false;
 	}
 
-	if (jsbuf.contains("id") && jsbuf["id"].is_number_integer()) jsbuf["id"].get_to(id);
-	if (jsbuf.contains("content") && jsbuf["content"].is_string()) jsbuf["content"].get_to(content);
-	if (jsbuf.contains("answer") && jsbuf["answer"].is_string()) jsbuf["answer"].get_to(answer);
-	if (jsbuf.contains("complexity") && jsbuf["complexity"].is_number_integer()) jsbuf["complexity"].get_to(complexity);
+	return read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
 }
 void problem_completion::save(std::string filename)
 {
@@ -192,7 +284,7 @@ void problem_completion::save(std::string filename)
 	write_problem_json(filename, jsbuf);
 }
 
-void problem_choice::load(std::string filename, std::ostream& log)
+bool problem_choice::load(std::string filename, std::ostream& log)
 {
 	id = 0;
 	content.clear();
@@ -204,7 +296,7 @@ void problem_choice::load(std::string filename, std::ostream& log)
 	if (fin.fail())
 	{
 		log << "Failed to load problem from " << filename << std::endl;
-		return;
+		return false;
 	}
 
 	json jsbuf = json::parse(fin, nullptr, false);
@@ -212,14 +304,13 @@ void problem_choice::load(std::string filename, std::ostream& log)
 	if (!jsbuf.is_object())
 	{
 		log << "Invalid JSON in problem file: " << filename << std::endl;
-		return;
+		return false;
 	}
 
-	if (jsbuf.contains("id") && jsbuf["id"].is_number_integer()) jsbuf["id"].get_to(id);
-	if (jsbuf.contains("content") && jsbuf["content"].is_string()) jsbuf["content"].get_to(content);
-	if (jsbuf.contains("answer") && jsbuf["answer"].is_string()) jsbuf["answer"].get_to(answer);
-	read_string_array(jsbuf, "options", options);
-	if (jsbuf.contains("complexity") && jsbuf["complexity"].is_number_integer()) jsbuf["complexity"].get_to(complexity);
+	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
+	if (!read_string_array(jsbuf, "options", options, filename, log))
+		all_ok = false;
+	return all_ok;
 }
 void problem_choice::save(std::string filename)
 {
@@ -233,7 +324,7 @@ void problem_choice::save(std::string filename)
 	write_problem_json(filename, jsbuf);
 }
 
-void problem_info::load(std::string filename, std::ostream& log)
+bool problem_info::load(std::string filename, std::ostream& log)
 {
 	id = 0;
 	content.clear();
@@ -245,7 +336,7 @@ void problem_info::load(std::string filename, std::ostream& log)
 	if (fin.fail())
 	{
 		log << "Failed to load problem from " << filename << std::endl;
-		return;
+		return false;
 	}
 
 	json jsbuf = json::parse(fin, nullptr, false);
@@ -253,14 +344,13 @@ void problem_info::load(std::string filename, std::ostream& log)
 	if (!jsbuf.is_object())
 	{
 		log << "Invalid JSON in problem file: " << filename << std::endl;
-		return;
+		return false;
 	}
 
-	if (jsbuf.contains("id") && jsbuf["id"].is_number_integer()) jsbuf["id"].get_to(id);
-	if (jsbuf.contains("content") && jsbuf["content"].is_string()) jsbuf["content"].get_to(content);
-	if (jsbuf.contains("answer") && jsbuf["answer"].is_string()) jsbuf["answer"].get_to(answer);
-	read_string_array(jsbuf, "info", info);
-	if (jsbuf.contains("complexity") && jsbuf["complexity"].is_number_integer()) jsbuf["complexity"].get_to(complexity);
+	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
+	if (!read_string_array(jsbuf, "info", info, filename, log))
+		all_ok = false;
+	return all_ok;
 }
 void problem_info::save(std::string filename)
 {
@@ -274,13 +364,17 @@ void problem_info::save(std::string filename)
 	write_problem_json(filename, jsbuf);
 }
 
-void problem_list::load(std::string filename, std::ostream& log)
+bool problem_list::load(std::string filename, std::ostream& log, std::string problem_dir)
 {
+	choice_problems.clear();
+	completion_problems.clear();
+	info_problems.clear();
+
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
 	{
 		log << "Failed to load problem list from " << filename << std::endl;
-		return;
+		return false;
 	}
 
 	json jsbuf = json::parse(fin, nullptr, false);
@@ -288,30 +382,70 @@ void problem_list::load(std::string filename, std::ostream& log)
 	if (!jsbuf.is_object())
 	{
 		log << "Invalid JSON in problem list file: " << filename << std::endl;
-		return;
+		return false;
 	}
 
+	const std::filesystem::path base_dir = utf8_to_fs_path(strip_trailing_separators(problem_dir));
+	auto make_problem_path = [&](const char* prefix, int pid) -> std::string {
+		const std::string name = std::string(prefix) + std::to_string(pid) + ".json";
+		return fs_path_to_utf8(base_dir.empty() ? std::filesystem::path(name) : (base_dir / name));
+	};
+
+	bool all_ok = true;
 	std::vector<std::pair<int, int>> _list;
-	read_index_entries(jsbuf, "choice_problems", _list, log);
+
+	if (!read_index_entries(jsbuf, "choice_problems", _list, log))
+		all_ok = false;
 	for (const auto& choice : _list)
 	{
 		choice_problems.push_back(std::make_pair(problem_choice(), choice.second));
-		choice_problems.back().first.load("data/problems/choice_" + std::to_string(choice.first) + ".json", log);
+		if (!choice_problems.back().first.load(make_problem_path("choice_", choice.first), log))
+		{
+			all_ok = false;
+		}
+		else if (choice_problems.back().first.id != choice.first)
+		{
+			log << "[WARN] Problem id mismatch in choice_" << choice.first << ".json (actual id="
+				<< choice_problems.back().first.id << ")." << std::endl;
+			all_ok = false;
+		}
 	}
 
-	read_index_entries(jsbuf, "completion_problems", _list, log);
+	if (!read_index_entries(jsbuf, "completion_problems", _list, log))
+		all_ok = false;
 	for (const auto& completion : _list)
 	{
 		completion_problems.push_back(std::make_pair(problem_completion(), completion.second));
-		completion_problems.back().first.load("data/problems/completion_" + std::to_string(completion.first) + ".json", log);
+		if (!completion_problems.back().first.load(make_problem_path("completion_", completion.first), log))
+		{
+			all_ok = false;
+		}
+		else if (completion_problems.back().first.id != completion.first)
+		{
+			log << "[WARN] Problem id mismatch in completion_" << completion.first << ".json (actual id="
+				<< completion_problems.back().first.id << ")." << std::endl;
+			all_ok = false;
+		}
 	}
 
-	read_index_entries(jsbuf, "info_problems", _list, log);
+	if (!read_index_entries(jsbuf, "info_problems", _list, log))
+		all_ok = false;
 	for (const auto& info : _list)
 	{
 		info_problems.push_back(std::make_pair(problem_info(), info.second));
-		info_problems.back().first.load("data/problems/info_" + std::to_string(info.first) + ".json", log);
+		if (!info_problems.back().first.load(make_problem_path("info_", info.first), log))
+		{
+			all_ok = false;
+		}
+		else if (info_problems.back().first.id != info.first)
+		{
+			log << "[WARN] Problem id mismatch in info_" << info.first << ".json (actual id="
+				<< info_problems.back().first.id << ")." << std::endl;
+			all_ok = false;
+		}
 	}
+
+	return all_ok;
 }
 void problem_list::save(std::string filename)
 {
@@ -501,28 +635,56 @@ bool problem_list::merge(std::string filename_in, std::string folder_out, std::o
 
 	namespace fs = std::filesystem;
 	const fs::path target_dir = utf8_to_fs_path(strip_trailing_separators(folder_out));
-	const fs::path index_file = target_dir.empty() ? fs::path("problem_list.json") : (target_dir / "problem_list.json");
-
-	std::error_code ec;
-	if (fs::exists(index_file, ec))
+	if (target_dir.empty())
 	{
-		std::ifstream idx_in(index_file);
-		if (idx_in.fail())
+		log << "Merge aborted: invalid destination directory path." << std::endl;
+		return false;
+	}
+	const fs::path index_file = target_dir / "problem_list.json";
+
+	responder_problem_output_handler new_pl;
+	std::error_code ec;
+	const bool index_exists = fs::exists(index_file, ec);
+	if (ec)
+	{
+		log << "Merge aborted: cannot inspect existing index " << fs_path_to_utf8(index_file)
+			<< " (" << ec.message() << ")" << std::endl;
+		return false;
+	}
+	if (index_exists)
+	{
+		const bool index_is_file = fs::is_regular_file(index_file, ec);
+		if (ec || !index_is_file)
 		{
-			log << "Merge aborted: cannot open existing index " << fs_path_to_utf8(index_file) << std::endl;
+			log << "Merge aborted: existing index is not a regular file: " << fs_path_to_utf8(index_file) << std::endl;
 			return false;
 		}
-		json parsed = json::parse(idx_in, nullptr, false);
-		idx_in.close();
-		if (!parsed.is_object())
+		if (!new_pl.load(fs_path_to_utf8(index_file), log, fs_path_to_utf8(target_dir)))
 		{
-			log << "Merge aborted: invalid JSON in existing index " << fs_path_to_utf8(index_file) << std::endl;
+			log << "Merge aborted: existing problem bank failed integrity validation; preserving existing bank." << std::endl;
 			return false;
 		}
 	}
-
-	responder_problem_output_handler new_pl;
-	new_pl.load(fs_path_to_utf8(index_file), log); // 读入原有题目列表和题目信息，进行合并后覆盖写出
+	else
+	{
+		const bool dir_exists = fs::exists(target_dir, ec);
+		if (ec)
+		{
+			log << "Merge aborted: cannot inspect destination directory " << folder_out
+				<< " (" << ec.message() << ")" << std::endl;
+			return false;
+		}
+		if (dir_exists)
+		{
+			const bool is_dir = fs::is_directory(target_dir, ec);
+			const bool is_empty_dir = !ec && is_dir && fs::is_empty(target_dir, ec);
+			if (ec || !is_dir || !is_empty_dir)
+			{
+				log << "Merge aborted: missing problem_list.json in non-empty directory " << folder_out << std::endl;
+				return false;
+			}
+		}
+	}
 
 	try
 	{
@@ -679,6 +841,42 @@ bool problem_list::merge(std::string filename_in, std::string folder_out, std::o
 		log << "An unknown error occurred." << std::endl;
 		return false;
 	}
+}
+
+bool problem_list::deduplicate(std::string folder_out, std::ostream& log, int* out_before, int* out_after)
+{
+	namespace fs = std::filesystem;
+	const fs::path target_dir = utf8_to_fs_path(strip_trailing_separators(folder_out));
+	if (target_dir.empty())
+	{
+		log << "Dedup aborted: invalid problem directory path." << std::endl;
+		return false;
+	}
+	const fs::path index_file = target_dir / "problem_list.json";
+
+	responder_problem_output_handler handler;
+	if (!handler.load(fs_path_to_utf8(index_file), log, fs_path_to_utf8(target_dir)))
+	{
+		log << "Dedup aborted: existing problem bank failed integrity validation; preserving existing bank." << std::endl;
+		return false;
+	}
+
+	const int before = static_cast<int>(
+		handler.choice_problems.size() +
+		handler.completion_problems.size() +
+		handler.info_problems.size());
+	handler.delete_duplicates();
+	const int after = static_cast<int>(
+		handler.choice_problems.size() +
+		handler.completion_problems.size() +
+		handler.info_problems.size());
+
+	if (!publish_problem_bank(handler, folder_out, log))
+		return false;
+
+	if (out_before) *out_before = before;
+	if (out_after) *out_after = after;
+	return true;
 }
 
 void responder_problem_output_handler::output_to_folder(std::string output_folder)

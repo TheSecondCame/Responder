@@ -1394,7 +1394,7 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
             R"({"id":1,"content":"Safe Q","answer":"A","options":[123,null,"OptC"],"complexity":2})");
         std::ostringstream log;
         problem_list malformed_pl;
-        malformed_pl.load("data/problems/problem_list.json", log);
+        assert(!malformed_pl.load("data/problems/problem_list.json", log));
         assert(malformed_pl.choice_problems.size() == 1);
         assert(malformed_pl.choice_problems[0].first.content == "Safe Q");
         assert(malformed_pl.choice_problems[0].first.options.size() == 1);
@@ -1533,6 +1533,166 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
     server_thread.join();
 }
 
+static void TestStrictBankValidationOnMergeAndDedup(const fs::path& workdir)
+{
+    const fs::path case_dir = workdir / "strict_merge_dedup";
+    fs::create_directories(case_dir / "data" / "problems");
+
+    struct CwdGuard {
+        fs::path prev;
+        ~CwdGuard() {
+            std::error_code ec;
+            fs::current_path(prev, ec);
+        }
+    } cwd_guard{ fs::current_path() };
+    fs::current_path(case_dir);
+
+    const fs::path initial_txt = case_dir / "initial.txt";
+    WriteText(initial_txt,
+        "1 0\nOLD_CHOICE\nA\nB\nC\nD\nA\n\n"
+        "2 1\nOLD_COMP\n42\n\n"
+        "3 2\nOLD_INFO\nC1\nC2\nC3\nC4\nANS\n");
+    std::ostringstream log;
+    assert(problem_list::convert(initial_txt.string(), "data/problems/", log));
+
+    assert(pl.load("data/problems/problem_list.json", log));
+    pl_unused = pl;
+    pl_unused.remove_used();
+
+    const fs::path idx_path = case_dir / "data" / "problems" / "problem_list.json";
+    const fs::path choice1_path = case_dir / "data" / "problems" / "choice_1.json";
+    const fs::path comp1_path = case_dir / "data" / "problems" / "completion_1.json";
+    const std::string saved_idx = ReadAllText(idx_path);
+    const std::string saved_choice = ReadAllText(choice1_path);
+    const std::string saved_comp = ReadAllText(comp1_path);
+
+    const fs::path merge_txt = case_dir / "add_comp.txt";
+    const std::string merge_body = "1 1\nMERGED_COMP\n99\n";
+    WriteText(merge_txt, merge_body);
+
+    problem_manage_handler pmh;
+    httplib::Server svr;
+    pmh.set_handler(svr);
+    int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+
+    auto assert_memory_intact = [&]() {
+        assert(pl.choice_problems.size() == 1 && pl.choice_problems[0].first.content == "OLD_CHOICE");
+        assert(pl.completion_problems.size() == 1 && pl.completion_problems[0].first.content == "OLD_COMP");
+        assert(pl.info_problems.size() == 1 && pl.info_problems[0].first.content == "OLD_INFO");
+        assert(pl_unused.choice_problems.size() == 1);
+        assert(pl_unused.completion_problems.size() == 1);
+        assert(pl_unused.info_problems.size() == 1);
+    };
+
+    auto assert_rejected_all = [&](const std::string& expected_idx, bool expect_idx_present,
+        const std::string& expected_choice, bool expect_choice_present) {
+        assert(!problem_list::merge(merge_txt.string(), "data/problems/", log));
+        assert(!problem_list::deduplicate("data/problems/", log));
+
+        httplib::UploadFormDataItems upload_items = {
+            { "action", "merge", "", "" },
+            { "file", merge_body, "add_comp.txt", "text/plain" }
+        };
+        auto rMerge = cli.Post("/main/problems", hdrs, upload_items);
+        assert(rMerge && rMerge->status == 200);
+        assert(rMerge->body.find("alert-danger") != std::string::npos);
+        assert(rMerge->body.find("操作未完成，原有题库保持不变") != std::string::npos);
+
+        auto rDedup = cli.Post("/main/problems", hdrs, "action=dedup", "application/x-www-form-urlencoded");
+        assert(rDedup && rDedup->status == 200);
+        assert(rDedup->body.find("alert-danger") != std::string::npos);
+        assert(rDedup->body.find("操作未完成，原有题库保持不变") != std::string::npos);
+
+        assert(!fs::exists(case_dir / "data" / "problems_tmp"));
+        assert(!fs::exists(case_dir / "data" / "problems_old"));
+        if (expect_idx_present)
+            assert(ReadAllText(idx_path) == expected_idx);
+        else
+            assert(!fs::exists(idx_path));
+        if (expect_choice_present)
+            assert(ReadAllText(choice1_path) == expected_choice);
+        else
+            assert(!fs::exists(choice1_path));
+        assert(ReadAllText(comp1_path) == saved_comp);
+        assert_memory_intact();
+    };
+
+    // 1) Valid JSON index with malformed entry (review repro) keeps choice_1.json & memory intact
+    const std::string bad_entry_idx = R"({"choice_problems":[[1,"bad"]],"completion_problems":[],"info_problems":[]})";
+    WriteText(idx_path, bad_entry_idx);
+    assert_rejected_all(bad_entry_idx, true, saved_choice, true);
+
+    // 2) Missing category array in problem_list.json rejects merge and dedup
+    const std::string missing_cat_idx = R"({"choice_problems":[[1,0]],"completion_problems":[]})";
+    WriteText(idx_path, missing_cat_idx);
+    assert_rejected_all(missing_cat_idx, true, saved_choice, true);
+
+    // 3) Non-array category in problem_list.json rejects merge and dedup
+    const std::string non_array_idx = R"({"choice_problems":[[1,0]],"completion_problems":"bad","info_problems":[]})";
+    WriteText(idx_path, non_array_idx);
+    assert_rejected_all(non_array_idx, true, saved_choice, true);
+
+    // 4) Duplicate ID in index rejects merge and dedup
+    const std::string dup_id_idx = R"({"choice_problems":[[1,0],[1,1]],"completion_problems":[],"info_problems":[]})";
+    WriteText(idx_path, dup_id_idx);
+    assert_rejected_all(dup_id_idx, true, saved_choice, true);
+
+    // 5) Valid index pointing to choice_1.json with malformed options array rejects merge and dedup
+    WriteText(idx_path, saved_idx);
+    const std::string bad_opts_choice = R"({"id":1,"content":"OLD_CHOICE","answer":"A","options":[123,null,"C","D"],"complexity":1})";
+    WriteText(choice1_path, bad_opts_choice);
+    assert_rejected_all(saved_idx, true, bad_opts_choice, true);
+
+    // 6) Valid index pointing to choice_1.json with mismatched id rejects merge and dedup
+    const std::string mismatched_id_choice = R"({"id":99,"content":"OLD_CHOICE","answer":"A","options":["A","B","C","D"],"complexity":1})";
+    WriteText(choice1_path, mismatched_id_choice);
+    assert_rejected_all(saved_idx, true, mismatched_id_choice, true);
+
+    // 7) Valid index referencing a missing problem file rejects merge and dedup
+    fs::remove(choice1_path);
+    assert_rejected_all(saved_idx, true, "", false);
+
+    // 8) Missing problem_list.json in non-empty directory refuses to wipe choice_1.json / comp_1.json
+    WriteText(choice1_path, saved_choice);
+    fs::remove(idx_path);
+    assert_rejected_all("", false, saved_choice, true);
+
+    // 9) Custom bank folder validation also rejects broken index and succeeds once fixed
+    const fs::path custom_dir = case_dir / "custom_bank";
+    assert(problem_list::convert(initial_txt.string(), custom_dir.string(), log));
+    const fs::path custom_idx = custom_dir / "problem_list.json";
+    const std::string saved_custom_idx = ReadAllText(custom_idx);
+    WriteText(custom_idx, bad_entry_idx);
+    assert(!problem_list::merge(merge_txt.string(), custom_dir.string(), log));
+    assert(!problem_list::deduplicate(custom_dir.string(), log));
+    assert(ReadAllText(custom_dir / "choice_1.json").find("OLD_CHOICE") != std::string::npos);
+    WriteText(custom_idx, saved_custom_idx);
+    assert(problem_list::merge(merge_txt.string(), custom_dir.string(), log));
+    assert(problem_list::deduplicate(custom_dir.string(), log));
+
+    // 10) Restore intact default bank -> merge and Web dedup succeed and refresh disk + memory
+    WriteText(idx_path, saved_idx);
+    assert(problem_list::merge(merge_txt.string(), "data/problems/", log));
+    assert(pl.load("data/problems/problem_list.json", log));
+    pl_unused = pl;
+    pl_unused.remove_used();
+    assert(pl.completion_problems.size() == 2);
+
+    auto rGoodDedup = cli.Post("/main/problems", hdrs, "action=dedup", "application/x-www-form-urlencoded");
+    assert(rGoodDedup && rGoodDedup->status == 200);
+    assert(rGoodDedup->body.find("alert-success") != std::string::npos);
+    assert(pl.completion_problems.size() == 2);
+
+    svr.stop();
+    server_thread.join();
+}
+
 int main()
 {
     SetConsoleOutputCP(CP_UTF8);
@@ -1558,6 +1718,7 @@ int main()
     TestDeleteReturnProblemsWriteFailureAndRetry(temp_dir);
     TestAtomicProblemBankPublishAndFailures(temp_dir);
     TestHtmlEscapingAndMalformedJsonSafety(temp_dir);
+    TestStrictBankValidationOnMergeAndDedup(temp_dir);
 
     fs::current_path(orig_cwd);
     std::error_code ec;

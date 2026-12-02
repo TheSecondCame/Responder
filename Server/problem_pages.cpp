@@ -310,20 +310,21 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 			backup_problems(log);
 			log << "已将当前题库备份到 " << BACKUP_DIR << std::endl;
 
-			responder_problem_output_handler handler;
-			handler.load(PROBLEM_LIST_FILE, log);
-
-			int before = (int)(handler.choice_problems.size() + handler.completion_problems.size() + handler.info_problems.size());
-			handler.delete_duplicates();
-			int after = (int)(handler.choice_problems.size() + handler.completion_problems.size() + handler.info_problems.size());
-
-			if (!publish_problem_bank(handler, PROBLEM_DIR, log))
-				throw std::runtime_error("写入去重后的题库失败，已保留原有题库。");
-
-			reload_problem_list(log);
-			result_title = "执行成功";
-			result_summary = "共删除 " + std::to_string(before - after) + " 道重复题目（操作前 "
-				+ std::to_string(before) + " 道，操作后 " + std::to_string(after) + " 道）。";
+			int before = 0;
+			int after = 0;
+			ok = problem_list::deduplicate(PROBLEM_DIR, log, &before, &after);
+			if (ok)
+			{
+				reload_problem_list(log);
+				result_title = "执行成功";
+				result_summary = "共删除 " + std::to_string(before - after) + " 道重复题目（操作前 "
+					+ std::to_string(before) + " 道，操作后 " + std::to_string(after) + " 道）。";
+			}
+			else
+			{
+				result_title = "执行失败";
+				result_summary = "操作未完成，原有题库保持不变。请查看下方执行日志。";
+			}
 		}
 		else if (action == "backup")
 		{

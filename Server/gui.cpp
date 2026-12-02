@@ -1095,19 +1095,18 @@ namespace
 				BackupProblems();
 				std::cout << "已将当前题库备份到 " << BACKUP_DIR << std::endl;
 
-				responder_problem_output_handler handler;
-				handler.load(PROBLEM_LIST_FILE);
-
-				int before = (int)(handler.choice_problems.size() + handler.completion_problems.size() + handler.info_problems.size());
-				handler.delete_duplicates();
-				int after = (int)(handler.choice_problems.size() + handler.completion_problems.size() + handler.info_problems.size());
-
-				if (!publish_problem_bank(handler, PROBLEM_DIR))
-					throw std::runtime_error("写入去重后的题库失败，已保留原有题库。");
-
-				ReloadProblemList();
-				std::cout << "共删除 " << (before - after) << " 道重复题目（操作前 "
-					<< before << " 道，操作后 " << after << " 道）。" << std::endl;
+				int before = 0;
+				int after = 0;
+				if (problem_list::deduplicate(PROBLEM_DIR, std::cout, &before, &after))
+				{
+					ReloadProblemList();
+					std::cout << "共删除 " << (before - after) << " 道重复题目（操作前 "
+						<< before << " 道，操作后 " << after << " 道）。" << std::endl;
+				}
+				else
+				{
+					std::cout << "去重失败，已保留原有题库。" << std::endl;
+				}
 			}
 			else if (op == IDC_BTN_CONVERT)
 			{
