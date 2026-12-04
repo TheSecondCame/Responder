@@ -1997,6 +1997,251 @@ static void TestTemplateEngineAndJsonApiContract()
     server_thread.join();
 }
 
+static void TestDrawProblemPersistFailurePreservesPoolsAndRetries(const fs::path& workdir)
+{
+    const fs::path case_dir = workdir / "draw_persist_fail";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+
+    struct CwdGuard {
+        fs::path prev;
+        ~CwdGuard() {
+            std::error_code ec;
+            fs::current_path(prev, ec);
+        }
+    } cwd_guard{ fs::current_path() };
+    fs::current_path(case_dir);
+
+    struct ReadOnlyAttrGuard {
+        fs::path target;
+        bool active = false;
+        void lock() {
+            const BOOL ok = SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_READONLY);
+            assert(ok);
+            active = true;
+        }
+        void unlock() {
+            if (active) {
+                SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
+                active = false;
+            }
+        }
+        ~ReadOnlyAttrGuard() { unlock(); }
+    };
+
+    const fs::path bank_txt = case_dir / "bank_draw_fail.txt";
+    WriteText(bank_txt, "1 0\nDrawPersistTest\nOptA\nOptB\nOptC\nOptD\nA\n");
+    assert(problem_list::convert(bank_txt.string(), "data/problems/"));
+
+    ProblemBankService svc;
+    std::ostringstream svc_log;
+
+    // 1) Direct service test: failure saving competition problems.json and failure saving problem_list.json
+    {
+        problem_list unit_live;
+        problem_list unit_unused;
+        svc.reload_unlocked(unit_live, unit_unused, svc_log);
+        assert(unit_live.choice_problems.size() == 1 && unit_live.choice_problems[0].second == 0);
+        assert(unit_unused.choice_problems.size() == 1);
+
+        const fs::path unit_comp_dir = case_dir / "data" / "competitions" / "unit-draw-guid";
+        fs::create_directories(unit_comp_dir);
+        const fs::path unit_comp_problems_path = unit_comp_dir / "problems.json";
+        const fs::path unit_comp_problems_tmp = unit_comp_dir / "problems.json.tmp";
+        const fs::path pl_path = case_dir / "data" / "problems" / "problem_list.json";
+        const fs::path pl_tmp = case_dir / "data" / "problems" / "problem_list.json.tmp";
+
+        problem_list comp_used;
+        comp_used.save(unit_comp_problems_path.string());
+
+        // 1a) Competition problems.json save fails -> live, unused, comp_used, and disk stay unchanged
+        ReadOnlyAttrGuard ro_unit_comp{ unit_comp_problems_path };
+        ro_unit_comp.lock();
+        DrawnProblem drawn;
+        bool threw = false;
+        try
+        {
+            svc.draw_for_competition_unlocked(
+                unit_live, unit_unused, comp_used, unit_comp_problems_path.string(), 0, 0, drawn, svc_log);
+        }
+        catch (const std::exception&)
+        {
+            threw = true;
+        }
+        assert(threw);
+        assert(!fs::exists(unit_comp_problems_tmp));
+        assert(unit_live.choice_problems.size() == 1 && unit_live.choice_problems[0].second == 0);
+        assert(unit_unused.choice_problems.size() == 1);
+        assert(comp_used.choice_problems.empty());
+        {
+            problem_list disk_pl;
+            assert(disk_pl.load(pl_path.string()));
+            assert(problem_list::count_unused(disk_pl.choice_problems) == 1);
+            problem_list disk_comp;
+            assert(disk_comp.load(unit_comp_problems_path.string()));
+            assert(disk_comp.choice_problems.empty());
+        }
+        ro_unit_comp.unlock();
+
+        // 1b) Global problem_list.json save fails after problems.json succeeds -> problems.json rolled back too
+        ReadOnlyAttrGuard ro_pl{ pl_path };
+        ro_pl.lock();
+        threw = false;
+        try
+        {
+            svc.draw_for_competition_unlocked(
+                unit_live, unit_unused, comp_used, unit_comp_problems_path.string(), 0, 0, drawn, svc_log);
+        }
+        catch (const std::exception&)
+        {
+            threw = true;
+        }
+        assert(threw);
+        assert(!fs::exists(pl_tmp));
+        assert(unit_live.choice_problems.size() == 1 && unit_live.choice_problems[0].second == 0);
+        assert(unit_unused.choice_problems.size() == 1);
+        assert(comp_used.choice_problems.empty());
+        {
+            problem_list disk_pl;
+            assert(disk_pl.load(pl_path.string()));
+            assert(problem_list::count_unused(disk_pl.choice_problems) == 1);
+            problem_list disk_comp;
+            assert(disk_comp.load(unit_comp_problems_path.string()));
+            assert(disk_comp.choice_problems.empty());
+        }
+        ro_pl.unlock();
+
+        // 1c) Retry succeeds cleanly and draws exact same single question (id == 1)
+        assert(svc.draw_for_competition_unlocked(
+            unit_live, unit_unused, comp_used, unit_comp_problems_path.string(), 0, 0, drawn, svc_log) == DrawStatus::Ok);
+        assert(drawn.type == 0 && drawn.id == 1);
+        assert(unit_live.choice_problems[0].second == 1);
+        assert(unit_unused.choice_problems.empty());
+        assert(comp_used.choice_problems.size() == 1 && comp_used.choice_problems[0].first.id == 1);
+    }
+
+    // 2) Full HTTP POST /main/competition/display/problem failure + retry verification
+    pl.choice_problems.clear();
+    pl.completion_problems.clear();
+    pl.info_problems.clear();
+    assert(svc.run_convert_unlocked(bank_txt.string(), pl, pl_unused, svc_log).ok);
+    assert(problem_list::count_unused(pl.choice_problems) == 1);
+    assert(pl_unused.choice_problems.size() == 1);
+
+    new_competition_handler nch;
+    competition_start_handler csh;
+    competition_display_problem_handler cdph;
+
+    httplib::Server svr;
+    nch.set_handler(svr);
+    csh.set_handler(svr);
+    cdph.set_handler(svr);
+
+    int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+
+    std::ostringstream log_capture;
+    std::streambuf* prev_cout = std::cout.rdbuf(log_capture.rdbuf());
+    struct CoutRestorer {
+        std::streambuf* prev;
+        ~CoutRestorer() { std::cout.rdbuf(prev); }
+    } cout_restorer{ prev_cout };
+
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    struct ServerStopper {
+        httplib::Server& svr;
+        std::thread& t;
+        ~ServerStopper() {
+            svr.stop();
+            if (t.joinable()) t.join();
+        }
+    } server_stopper{ svr, server_thread };
+    svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+
+    auto rCreate = cli.Post("/main/competition/new", hdrs,
+        "name=DrawFailComp&description=Desc&choiceCount=1&completionCount=0&infoCount=0&teamName1=Alpha&teamName2=Beta",
+        "application/x-www-form-urlencoded");
+    assert(rCreate && rCreate->status == 200);
+    const std::string marker = "guid=";
+    size_t pos = rCreate->body.find(marker);
+    assert(pos != std::string::npos);
+    size_t end_pos = rCreate->body.find('"', pos + marker.size());
+    assert(end_pos != std::string::npos);
+    const std::string guid = rCreate->body.substr(pos + marker.size(), end_pos - (pos + marker.size()));
+
+    auto rStart = cli.Post(("/main/competition/display/start?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    assert(rStart && rStart->status == 200 && ParseJsonApiResponse(rStart)["ok"] == true);
+
+    const fs::path comp_dir = case_dir / "data" / "competitions" / guid;
+    const fs::path comp_problems_path = comp_dir / "problems.json";
+    const fs::path comp_problems_tmp = comp_dir / "problems.json.tmp";
+    const fs::path pl_path = case_dir / "data" / "problems" / "problem_list.json";
+    assert(fs::exists(comp_problems_path));
+
+    ReadOnlyAttrGuard ro_comp_problems{ comp_problems_path };
+    ro_comp_problems.lock();
+
+    auto rDrawFail = cli.Post(("/main/competition/display/problem?guid=" + guid + "&type=0").c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    assert(rDrawFail && rDrawFail->status == 500);
+    {
+        auto j = ParseJsonApiResponse(rDrawFail);
+        assert(j["ok"] == false && j["error"] == "problem_save_failed");
+    }
+    assert(!fs::exists(comp_problems_tmp));
+
+    // In-memory global pools, disk bank, disk competition problems, last_problem_id, and session must all remain untouched
+    assert(pl.choice_problems.size() == 1 && pl.choice_problems[0].second == 0);
+    assert(pl_unused.choice_problems.size() == 1 && pl_unused.choice_problems[0].first.id == 1);
+    {
+        problem_list disk_pl;
+        assert(disk_pl.load(pl_path.string()));
+        assert(problem_list::count_unused(disk_pl.choice_problems) == 1);
+
+        problem_list disk_comp_problems;
+        assert(disk_comp_problems.load(comp_problems_path.string()));
+        assert(disk_comp_problems.choice_problems.empty());
+
+        competition disk_comp;
+        disk_comp.load(guid);
+        assert(disk_comp.last_problem_id == 0);
+        assert(!fs::exists(comp_dir / "session.json"));
+    }
+
+    // Clear read-only attribute and retry draw -> must still succeed and draw the exact same question (id == 1)
+    ro_comp_problems.unlock();
+    auto rDrawRetry = cli.Post(("/main/competition/display/problem?guid=" + guid + "&type=0").c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    assert(rDrawRetry && rDrawRetry->status == 200);
+    {
+        auto j = ParseJsonApiResponse(rDrawRetry);
+        assert(j["ok"] == true);
+        assert(j["data"]["type"] == 0 && j["data"]["id"] == 1);
+        const std::string html = j["data"]["html"].get<std::string>();
+        assert(html.find("data-id=\"1\"") != std::string::npos);
+        assert(html.find("DrawPersistTest") != std::string::npos);
+    }
+
+    assert(pl.choice_problems.size() == 1 && pl.choice_problems[0].second == 1);
+    assert(pl_unused.choice_problems.empty());
+    {
+        problem_list disk_pl;
+        assert(disk_pl.load(pl_path.string()));
+        assert(problem_list::count_unused(disk_pl.choice_problems) == 0);
+
+        problem_list disk_comp_problems;
+        assert(disk_comp_problems.load(comp_problems_path.string()));
+        assert(disk_comp_problems.choice_problems.size() == 1 && disk_comp_problems.choice_problems[0].first.id == 1);
+
+        competition disk_comp;
+        disk_comp.load(guid);
+        assert(disk_comp.last_problem_id == 1);
+        competition_session s;
+        assert(s.load(guid, 2) && s.current_id == 1);
+    }
+}
+
 int main()
 {
     SetConsoleOutputCP(CP_UTF8);
@@ -2030,6 +2275,7 @@ int main()
     TestProblemBankServiceAndGenericDraw(temp_dir);
     TestCompetitionRankingAndScoresParsing();
     TestTemplateEngineAndJsonApiContract();
+    TestDrawProblemPersistFailurePreservesPoolsAndRetries(temp_dir);
 
     fs::current_path(orig_cwd);
     std::error_code ec;

@@ -648,6 +648,55 @@ size_t ProblemBankService::return_problems_unlocked(
 	return restored;
 }
 
+DrawStatus ProblemBankService::draw_for_competition_unlocked(
+	problem_list& live,
+	problem_list& unused,
+	problem_list& comp_problems,
+	const std::string& comp_problems_file,
+	int type,
+	int requested_complexity,
+	DrawnProblem& out,
+	std::ostream& log) const
+{
+	problem_list next_pl = live;
+	problem_list next_unused = unused;
+	problem_list next_comp_problems = comp_problems;
+	DrawnProblem candidate;
+
+	const DrawStatus status = bank_ops::draw_problem(
+		next_pl, next_unused, next_comp_problems, type, requested_complexity, candidate, log);
+	if (status != DrawStatus::Ok)
+		return status;
+
+	bool comp_problems_written = false;
+	try
+	{
+		next_comp_problems.save(comp_problems_file);
+		comp_problems_written = true;
+		next_pl.save(paths_.problem_list_file);
+	}
+	catch (...)
+	{
+		if (comp_problems_written)
+		{
+			try
+			{
+				comp_problems.save(comp_problems_file);
+			}
+			catch (...)
+			{
+			}
+		}
+		throw;
+	}
+
+	std::swap(comp_problems, next_comp_problems);
+	std::swap(live, next_pl);
+	std::swap(unused, next_unused);
+	out = std::move(candidate);
+	return DrawStatus::Ok;
+}
+
 int ProblemBankService::save_question(const ProblemRecord& draft, const ProblemRecord& original,
 	problem_list& live, problem_list& unused, std::ostream& log) const
 {

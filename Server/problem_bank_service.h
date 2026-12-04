@@ -165,6 +165,17 @@ public:
 	OperationResult run_dedup_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	size_t return_problems_unlocked(const problem_list& used_problems, problem_list& live, problem_list& unused) const;
 
+	// 在副本上抽题并完成比赛/全局题库落盘后再原子发布，任一步保存失败均保持原状态
+	DrawStatus draw_for_competition_unlocked(
+		problem_list& live,
+		problem_list& unused,
+		problem_list& comp_problems,
+		const std::string& comp_problems_file,
+		int type,
+		int requested_complexity,
+		DrawnProblem& out,
+		std::ostream& log = std::cout) const;
+
 	// 内部加锁并执行备份 + 原子写盘，用于桌面端单题新增/编辑
 	int save_question(const ProblemRecord& draft, const ProblemRecord& original,
 		problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;

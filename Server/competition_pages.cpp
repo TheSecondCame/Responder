@@ -965,8 +965,19 @@ http_response_data competition_display_problem_handler::generate_http_response(c
 
     DrawnProblem drawn;
     std::ostringstream draw_log;
-    const DrawStatus status = bank_ops::draw_problem(
-        pl, pl_unused, c.problems, req_type, requested_complexity, drawn, draw_log);
+    DrawStatus status = DrawStatus::InvalidType;
+    try
+    {
+        status = g_bank_service.draw_for_competition_unlocked(
+            pl, pl_unused, c.problems, "data/competitions/" + c.guid + "/problems.json",
+            req_type, requested_complexity, drawn, draw_log);
+    }
+    catch (const std::exception& e)
+    {
+        std::cout << "[ERROR] POST /main/competition/display/problem persist failed: guid="
+            << api.guid << ", error=" << e.what() << std::endl;
+        return make_json_error("problem_save_failed", 500);
+    }
     if (status == DrawStatus::NoUnused)
     {
         static const char* const type_keys[] = { "choice", "completion", "info" };
@@ -976,9 +987,6 @@ http_response_data competition_display_problem_handler::generate_http_response(c
     }
     if (status != DrawStatus::Ok)
         return make_json_error("invalid type", 400);
-
-    c.problems.save("data/competitions/" + c.guid + "/problems.json");
-    pl.save(g_bank_service.paths().problem_list_file);
 
     const int total_id = drawn.id;
     c.last_problem_type = req_type;
