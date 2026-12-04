@@ -1,0 +1,18 @@
+    <div class="alert {{ALERT_CLASS}} d-flex align-items-center mb-4" role="alert">
+      <i class="bi {{ALERT_ICON}} me-2"></i>
+      <div><strong>{{RESULT_TITLE}}</strong> —— {{RESULT_SUMMARY}}</div>
+    </div>
+
+    <div class="console-card mb-4">
+      <h3 class="console-card-header">操作后的题库存量</h3>
+{{STATS_TABLE}}
+    </div>
+
+    <div class="console-card">
+      <h3 class="console-card-header">执行日志</h3>
+      <pre class="console-log-pre mb-3">{{EXEC_LOG}}</pre>
+      <div class="d-flex flex-wrap gap-2">
+        <a href="/main/problems" class="btn btn-primary"><i class="bi bi-arrow-left"></i> 返回题库管理</a>
+        <a href="/main" class="btn btn-outline-primary">回到主页</a>
+      </div>
+    </div>

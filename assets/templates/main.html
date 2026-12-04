@@ -1,0 +1,92 @@
+<div class="row g-4 align-items-stretch">
+
+  <div class="col-lg-4 d-flex">
+    <div class="console-card w-100 d-flex flex-column justify-content-between">
+      <div>
+        <div class="console-welcome-badge mb-3">
+          <i class="bi bi-lightning-charge-fill"></i>
+          <span>Responder 控制台</span>
+        </div>
+        <h2 class="fs-4 fw-bold mb-2">竞赛组织工作台</h2>
+        <p class="text-secondary mb-4" style="font-size:14px; line-height:1.6;">
+          由成都七中科学技术协会开发，适用于校园知识竞答比赛的赛前出题、现场抢答轮答与实时计分。
+        </p>
+      </div>
+      <div class="d-flex flex-wrap gap-2">
+        <a href="/main/competition/new" class="btn btn-primary btn-sm"><i class="bi bi-plus-lg"></i> 新建比赛</a>
+        <a href="/main/problems" class="btn btn-outline-primary btn-sm"><i class="bi bi-collection"></i> 管理题库</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-4 d-flex">
+    <div class="console-card w-100">
+      <div class="d-flex align-items-center justify-content-between mb-3 pb-2 border-bottom">
+        <h3 class="mb-0 border-0 pb-0" style="font-size:16px;font-weight:700;">题库存量</h3>
+        <a href="/main/problems" class="btn btn-outline-primary btn-sm">详情</a>
+      </div>
+      <table class="table table-hover">
+      <thead>
+      <tr>
+        <th>题型</th>
+        <th>可用 / 总数</th>
+      </tr>
+      </thead>
+      <tbody>
+      <tr>
+        <td>选择题</td>
+        <td class="tabular-nums">
+          {{CHOICE_UNUSED}} / {{CHOICE_TOTAL}}
+          <div class="progress" role="progressbar">
+            <div class="progress-bar" style="width: {{CHOICE_PERCENT}}%"></div>
+          </div>
+        </td>
+      </tr>
+      <tr>
+        <td>填空题</td>
+        <td class="tabular-nums">
+          {{COMPLETION_UNUSED}} / {{COMPLETION_TOTAL}}
+          <div class="progress" role="progressbar">
+            <div class="progress-bar" style="width: {{COMPLETION_PERCENT}}%"></div>
+          </div>
+        </td>
+      </tr>
+      <tr>
+        <td>信息题</td>
+        <td class="tabular-nums">
+          {{INFO_UNUSED}} / {{INFO_TOTAL}}
+          <div class="progress" role="progressbar">
+            <div class="progress-bar" style="width: {{INFO_PERCENT}}%"></div>
+          </div>
+        </td>
+      </tr>
+      </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="col-lg-4 d-flex">
+    <div class="console-card w-100">
+      <div class="d-flex align-items-center justify-content-between mb-3 pb-2 border-bottom">
+        <h3 class="mb-0 border-0 pb-0" style="font-size:16px;font-weight:700;">比赛列表</h3>
+        <a href="/main/competition/new" class="btn btn-primary btn-sm"><i class="bi bi-plus-lg"></i> 新建比赛</a>
+      </div>
+      <div style="overflow:auto; max-height:260px">
+      <table class="table table-hover">
+      <thead>
+      <tr>
+        <th>名称</th>
+        <th>状态</th>
+        <th>操作</th>
+      </tr>
+      </thead>
+      <tbody>
+{{COMPETITION_ROWS}}
+      </tbody>
+      </table>
+{{EMPTY_COMPETITION_HINT}}
+      </div>
+    </div>
+  </div>
+
+</div>

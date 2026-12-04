@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <meta content="width=device-width, initial-scale=1.0" name="viewport">
+
+  <title>{{BROWSER_TITLE}}</title>
+  <link rel="icon" href="/assets/favicon.ico" type="image/x-icon">
+
+  <!-- Local Fonts -->
+  <link href="/assets/fonts/fonts.css" rel="stylesheet">
+
+  <!-- Vendor CSS Files -->
+  <link href="/assets/vendor/bootstrap/css/bootstrap.min.css" rel="stylesheet">
+  <link href="/assets/vendor/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
+  <link href="/assets/vendor/notyf/notyf.min.css" rel="stylesheet">
+
+  <!-- Console Main CSS File -->
+  <link href="/assets/css/style.css?{{BUILD_VERSION}}" rel="stylesheet">
+
+  <!-- Addons JS File -->
+  <script src="/assets/js/jquery-3.6.3.min.js"></script>
+  <script src="/assets/js/sweetalert2.js"></script>
+</head>
+
+<body class="console-body">
+
+  <header id="header" class="console-header">
+    <div class="container d-flex align-items-center justify-content-between">
+      <a class="console-brand" href="{{HOME_HREF}}">
+        <span class="console-brand-mark"><i class="bi bi-lightning-charge-fill"></i></span>
+        <span class="console-brand-text">
+          <span class="console-brand-name">Responder<span>.</span></span>
+          <span class="console-brand-sub">STA / 竞赛控制台</span>
+        </span>
+      </a>
+{{HEADER_RIGHT}}
+    </div>
+  </header>
+
+  <div class="console-shell-body">
+{{CONTENT}}
+  </div>
+
+  <footer id="footer" class="console-footer">
+    <div class="container d-flex flex-column flex-md-row align-items-center justify-content-between gap-2">
+      <div class="console-footer-brand">
+        <strong>Responder by STA</strong>
+        <span>· 版本 {{VERSION}}</span>{{COMPILE_SUFFIX}}
+      </div>
+      <div class="console-footer-copy">
+        &copy; 2023-2026 Science &amp; Technology Association of Chengdu No.7 High School (STA)
+      </div>
+    </div>
+  </footer>
+
+  <!-- Vendor JS Files -->
+  <script src="/assets/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+  <script src="/assets/vendor/notyf/notyf.min.js"></script>
+
+  <!-- Console Main JS File -->
+  <script src="/assets/js/main.js?{{BUILD_VERSION}}"></script>
+
+</body>
+
+</html>

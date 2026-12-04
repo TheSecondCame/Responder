@@ -7,10 +7,21 @@
 #define RESPONDER_REQUEST_H
 
 #include "httplib.h"
+#include "json.hpp"
 #include <map>
 #include <string>
 
 std::string generate_random_token(size_t length, std::string charset);
+
+struct http_response_data
+{
+	int status = 200;
+	std::string content_type = "text/html;charset=utf-8";
+	std::string body;
+};
+
+http_response_data make_json_ok(const nlohmann::json& data = nlohmann::json::object(), int status = 200);
+http_response_data make_json_error(const std::string& error, int status = 400, const nlohmann::json& data = nlohmann::json::object());
 
 // 单次 HTTP 请求的局部上下文（仅在当次请求栈上构造，避免多线程处理器共享竞态）
 struct request_context
@@ -52,9 +63,14 @@ class responder_request
 protected:
 	std::string address;               // 请求地址（不包含查询字符串）
 	bool is_request_login = false;     // 是否登录才能访问
+	bool is_json_api = false;          // 是否返回统一 JSON 契约
 
 	virtual void init() = 0;           // 需在子类自行实现初始化地址和其他配置的函数
-	virtual std::string generate_response(const request_context& ctx) = 0;
+	virtual std::string generate_response(const request_context&) { return ""; }
+	virtual http_response_data generate_http_response(const request_context& ctx)
+	{
+		return { 200, "text/html;charset=utf-8", generate_response(ctx) };
+	}
 
 public:
 	virtual ~responder_request() = default;

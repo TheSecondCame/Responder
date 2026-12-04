@@ -1,0 +1,83 @@
+<form id="newComForm" method="post" role="form" style="margin-bottom:25px" data-initial-team-count="{{INITIAL_TEAM_COUNT}}" novalidate>
+<div class="row g-4 align-items-stretch">
+  <div class="col-lg-4 d-flex">
+    <div class="portfolio-info w-100">
+      <h3>基本信息</h3>
+      <p class="text-secondary" style="font-size:14px;">{{HEADING_HELP}}</p>
+      <div class="form-floating mb-3">
+        <input class="form-control" name="name" id="competitionName" autocomplete="off" value="{{NAME_VALUE}}" required>
+        <label for="competitionName">比赛名称</label>
+      </div>
+      <div class="form-floating mb-3">
+        <input class="form-control" name="description" id="competitionDescription" autocomplete="off" value="{{DESC_VALUE}}" required>
+        <label for="competitionDescription">描述</label>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-4 d-flex">
+    <div class="portfolio-info w-100">
+      <div class="row">
+        <div class="col">
+          <h3>参赛队伍</h3>
+        </div>
+        <div class="col-auto">
+          <button class="btn btn-success btn-sm" type="button" id="addTeamBtn"><i class="bi bi-plus-lg"></i> 添加</button>
+        </div>
+      </div>
+      <table class="table table-sm table-hover">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>队伍名称</th>
+            <th>按键</th>
+          </tr>
+        </thead>
+        <tbody id="teamContainer">
+          <!-- 动态插入行 -->
+{{TEAM_ROWS}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="col-lg-4 d-flex">
+    <div class="portfolio-info w-100">
+      <h3>题目分配</h3>
+      <p class="text-secondary" style="font-size:14px;">在此处调整比赛中使用的题目数量。</p>
+      <table class="table table-sm table-hover">
+        <thead>
+          <tr>
+            <th style="width:33%">类型</th>
+            <th style="width:33%">可用</th>
+            <th style="width:34%">所需</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>选择题</td>
+            <td class="tabular-nums">{{CHOICE_AVAILABLE}}</td>
+            <td><input type="number" class="form-control form-control-sm" name="choiceCount" min="0" value="{{CHOICE_COUNT}}" required></td>
+          </tr>
+          <tr>
+            <td>填空题</td>
+            <td class="tabular-nums">{{COMPLETION_AVAILABLE}}</td>
+            <td><input type="number" class="form-control form-control-sm" name="completionCount" min="0" value="{{COMPLETION_COUNT}}" required></td>
+          </tr>
+          <tr>
+            <td>信息题</td>
+            <td class="tabular-nums">{{INFO_AVAILABLE}}</td>
+            <td><input type="number" class="form-control form-control-sm" name="infoCount" min="0" value="{{INFO_COUNT}}" required></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<div class="d-grid gap-2 d-md-flex justify-content-md-end mt-4">
+  <a class="btn btn-outline-primary px-4" href="{{CANCEL_HREF}}">取消</a>
+  <button class="btn btn-success px-4" type="submit"><i class="bi bi-check-lg"></i> {{SUBMIT_LABEL}}</button>
+</div>
+</form>
+
+<script src="/assets/js/competition_form.js?{{BUILD_VERSION}}"></script>

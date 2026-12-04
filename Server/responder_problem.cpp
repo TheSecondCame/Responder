@@ -4,6 +4,7 @@
 // Copyright (C) 2023-2026 Science & Technology Association of Chengdu No.7 High School (STA). All Rights Reserved.
 
 #include "responder_problem.h"
+#include "problem_bank_service.h"
 #include "functions.h"
 #include <Windows.h>
 #include <cstdint>
@@ -471,49 +472,7 @@ void problem_list::save(std::string filename)
 
 void problem_list::delete_duplicates()
 {
-	// 删除选择题重复项
-	for (int i = 0; i < choice_problems.size(); i++)
-		for (int j = i + 1; j < choice_problems.size(); j++)
-			if (choice_problems[i].first.content == choice_problems[j].first.content &&
-				choice_problems[i].first.options == choice_problems[j].first.options &&
-				choice_problems[i].first.answer == choice_problems[j].first.answer)
-			{
-				choice_problems[i].second |= choice_problems[j].second; // 如果其中一个被使用了则都标记为已使用
-				choice_problems.erase(choice_problems.begin() + j);
-				j--;
-			}
-	// 重新编号
-	for (int i = 0; i < choice_problems.size(); i++)
-		choice_problems[i].first.id = i + 1; // id 从 1 开始
-
-	// 删除填空题重复项
-	for (int i = 0; i < completion_problems.size(); i++)
-		for (int j = i + 1; j < completion_problems.size(); j++)
-			if (completion_problems[i].first.content == completion_problems[j].first.content &&
-				completion_problems[i].first.answer == completion_problems[j].first.answer)
-			{
-				completion_problems[i].second |= completion_problems[j].second; // 如果其中一个被使用了则都标记为已使用
-				completion_problems.erase(completion_problems.begin() + j);
-				j--;
-			}
-	// 重新编号
-	for (int i = 0; i < completion_problems.size(); i++)
-		completion_problems[i].first.id = i + 1; // id 从 1 开始
-
-	// 删除信息题重复项
-	for (int i = 0; i < info_problems.size(); i++)
-		for (int j = i + 1; j < info_problems.size(); j++)
-			if (info_problems[i].first.content == info_problems[j].first.content &&
-				info_problems[i].first.info == info_problems[j].first.info &&
-				info_problems[i].first.answer == info_problems[j].first.answer)
-			{
-				info_problems[i].second |= info_problems[j].second; // 如果其中一个被使用了则都标记为已使用
-				info_problems.erase(info_problems.begin() + j);
-				j--;
-			}
-	// 重新编号
-	for (int i = 0; i < info_problems.size(); i++)
-		info_problems[i].first.id = i + 1; // id 从 1 开始
+	bank_ops::deduplicate_problem_list(*this);
 }
 
 bool problem_list::convert(std::string filename_in, std::string folder_out, std::ostream& log)
@@ -528,84 +487,10 @@ bool problem_list::convert(std::string filename_in, std::string folder_out, std:
 		if (!fin) // 如果文件打开失败
 			throw std::runtime_error("Failed to open input file.");
 
-		int complexity, type;
-
-#undef max
-		while (true)
-		{
-			// 检查是否能成功读取两个整数
-			if (!(fin >> complexity >> type))
-			{
-				if (fin.eof())
-					break; // 到达文件末尾时退出
-				else
-				{
-					log << "Error reading integers (complexity, type). Skipping line." << std::endl;
-					fin.clear(); // 清除错误状态
-					fin.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); // 跳过当前行
-					continue; // 继续下一次循环
-				}
-			}
-			fin.get(); // 读取整数后面的换行符
-
-			if (!(1 <= complexity && complexity <= 3))
-			{
-				log << "Invalid complexity value: " << complexity << ". Setting to 1." << std::endl;
-				complexity = 1;
-			}
-
-			std::string temp;
-			switch (type)
-			{
-			case 0: // 选择题
-				new_pl.choice_problems.push_back(std::make_pair(problem_choice(), 0));
-				std::getline(fin, new_pl.choice_problems.back().first.content);
-				for (int i = 0; i < 4; i++)
-				{
-					std::getline(fin, temp);
-					new_pl.choice_problems.back().first.options.push_back(temp);
-				}
-				std::getline(fin, new_pl.choice_problems.back().first.answer);
-				new_pl.choice_problems.back().first.id = static_cast<int>(new_pl.choice_problems.size()); // id 从 1 开始
-				new_pl.choice_problems.back().first.complexity = complexity;
-
-				log << " - converted: type=choice, id=" << new_pl.choice_problems.size() << std::endl;
-
-				break;
-
-			case 1: // 填空题
-				new_pl.completion_problems.push_back(std::make_pair(problem_completion(), 0));
-				std::getline(fin, new_pl.completion_problems.back().first.content);
-				std::getline(fin, new_pl.completion_problems.back().first.answer);
-				new_pl.completion_problems.back().first.id = static_cast<int>(new_pl.completion_problems.size()); // id 从 1 开始
-				new_pl.completion_problems.back().first.complexity = complexity;
-
-				log << " - converted: type=completion, id=" << new_pl.completion_problems.size() << std::endl;
-
-				break;
-
-			case 2: // 信息题
-				new_pl.info_problems.push_back(std::make_pair(problem_info(), 0));
-				std::getline(fin, new_pl.info_problems.back().first.content);
-				for (int i = 0; i < 4; i++)
-				{
-					std::getline(fin, temp);
-					new_pl.info_problems.back().first.info.push_back(temp);
-				}
-				std::getline(fin, new_pl.info_problems.back().first.answer);
-				new_pl.info_problems.back().first.id = static_cast<int>(new_pl.info_problems.size()); // id 从 1 开始
-				new_pl.info_problems.back().first.complexity = complexity;
-
-				log << " - converted: type=info, id=" << new_pl.info_problems.size() << std::endl;
-
-				break;
-
-			default:
-				throw std::runtime_error("Unknown problem type encountered.");
-			}
-		}
-
+		const bool parsed_ok = bank_ops::parse_problems_stream(fin, new_pl, log, true);
 		fin.close();
+		if (!parsed_ok)
+			return false;
 
 		new_pl.delete_duplicates(); // 删除重复题目（根据题目内容和选项/信息判断）
 
@@ -692,136 +577,13 @@ bool problem_list::merge(std::string filename_in, std::string folder_out, std::o
 		if (!fin) // 如果文件打开失败
 			throw std::runtime_error("Failed to open input file.");
 
-		int complexity, type;
-		while (true)
-		{
-			// 检查是否能成功读取两个整数
-			if (!(fin >> complexity >> type))
-			{
-				if (fin.eof())
-					break; // 到达文件末尾时退出
-				else
-				{
-					log << "Error reading integers (complexity, type). Skipping line." << std::endl;
-					fin.clear(); // 清除错误状态
-					fin.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); // 跳过当前行
-					continue; // 继续下一次循环
-				}
-			}
-			fin.get(); // 读取整数后面的换行符
-
-			if (!(1 <= complexity && complexity <= 3))
-			{
-				log << "Invalid complexity value: " << complexity << ". Setting to 1." << std::endl;
-				complexity = 1;
-			}
-
-			std::string temp;
-			switch (type)
-			{
-			case 0: // 选择题
-			{
-				problem_choice new_problem;
-				std::getline(fin, new_problem.content);
-				for (int i = 0; i < 4; i++)
-				{
-					std::getline(fin, temp);
-					new_problem.options.push_back(temp);
-				}
-				std::getline(fin, new_problem.answer);
-
-				// 检查是否与现有题目重复（内容、选项和答案完全相同），如果是则跳过
-				bool is_duplicate = false;
-				for (auto& existing_problem : new_pl.choice_problems)
-				{
-					if (existing_problem.first.content == new_problem.content &&
-						existing_problem.first.options == new_problem.options &&
-						existing_problem.first.answer == new_problem.answer)
-					{
-						is_duplicate = true;
-						log << " - skipped: duplicate choice problem detected." << std::endl;
-					}
-				}
-				if (is_duplicate)
-					break;
-
-				new_pl.choice_problems.push_back(std::make_pair(new_problem, 0));
-				new_pl.choice_problems.back().first.id = static_cast<int>(new_pl.choice_problems.size()); // id 接着原有题目的最大id继续编号
-				new_pl.choice_problems.back().first.complexity = complexity;
-
-				log << " - converted: type=choice, id=" << new_pl.choice_problems.size() << std::endl;
-
-			}
-			break;
-
-			case 1: // 填空题
-			{
-				problem_completion new_problem;
-				std::getline(fin, new_problem.content);
-				std::getline(fin, new_problem.answer);
-
-				// 检查是否与现有题目重复（内容、选项和答案完全相同），如果是则跳过
-				bool is_duplicate = false;
-				for (auto& existing_problem : new_pl.completion_problems)
-				{
-					if (existing_problem.first.content == new_problem.content &&
-						existing_problem.first.answer == new_problem.answer)
-					{
-						is_duplicate = true;
-						log << " - skipped: duplicate completion problem detected." << std::endl;
-					}
-				}
-				if (is_duplicate)
-					break;
-
-				new_pl.completion_problems.push_back(std::make_pair(new_problem, 0));
-				new_pl.completion_problems.back().first.id = static_cast<int>(new_pl.completion_problems.size()); // id 接着原有题目的最大id继续编号
-				new_pl.completion_problems.back().first.complexity = complexity;
-
-				log << " - converted: type=completion, id=" << new_pl.completion_problems.size() << std::endl;
-			}
-			break;
-
-			case 2: // 信息题
-			{
-				problem_info new_problem;
-				std::getline(fin, new_problem.content);
-				for (int i = 0; i < 4; i++)
-				{
-					std::getline(fin, temp);
-					new_problem.info.push_back(temp);
-				}
-				std::getline(fin, new_problem.answer);
-
-				// 检查是否与现有题目重复（内容、选项和答案完全相同），如果是则跳过
-				bool is_duplicate = false;
-				for (auto& existing_problem : new_pl.info_problems)
-				{
-					if (existing_problem.first.content == new_problem.content &&
-						existing_problem.first.info == new_problem.info &&
-						existing_problem.first.answer == new_problem.answer)
-					{
-						is_duplicate = true;
-						log << " - skipped: duplicate info problem detected." << std::endl;
-					}
-				}
-				if (is_duplicate)
-					break;
-
-				new_pl.info_problems.push_back(std::make_pair(new_problem, 0));
-				new_pl.info_problems.back().first.id = static_cast<int>(new_pl.info_problems.size()); // id 接着原有题目的最大id继续编号
-				new_pl.info_problems.back().first.complexity = complexity;
-
-				log << " - converted: type=info, id=" << new_pl.info_problems.size() << std::endl;
-			}
-			break;
-
-			default:
-				throw std::runtime_error("Unknown problem type encountered.");
-			}
-		}
-
+		problem_list incoming;
+		const bool parsed_ok = bank_ops::parse_problems_stream(fin, incoming, log, false);
 		fin.close();
+		if (!parsed_ok)
+			return false;
+
+		bank_ops::merge_problem_lists(new_pl, incoming, log);
 
 		if (!publish_problem_bank(new_pl, folder_out, log))
 			return false;

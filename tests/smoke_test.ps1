@@ -59,6 +59,53 @@ function Assert-GuiX64Pe([string]$Path) {
     }
 }
 
+Add-Type -AssemblyName System.Net.Http
+
+function Invoke-JsonPost {
+    param(
+        [string]$Uri,
+        [string]$Body = "",
+        [hashtable]$Headers = @{},
+        [Microsoft.PowerShell.Commands.WebRequestSession]$WebSession = $null
+    )
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    if ($WebSession) {
+        $handler.UseCookies = $true
+        $handler.CookieContainer = $WebSession.Cookies
+    } else {
+        $handler.UseCookies = $false
+    }
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    try {
+        foreach ($k in $Headers.Keys) {
+            $client.DefaultRequestHeaders.TryAddWithoutValidation($k, [string]$Headers[$k]) | Out-Null
+        }
+        $content = New-Object System.Net.Http.StringContent($Body, [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
+        $resp = $client.PostAsync($Uri, $content).GetAwaiter().GetResult()
+        $statusCode = [int]$resp.StatusCode
+        $rawBody = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    } finally {
+        $client.Dispose()
+    }
+    if ([string]::IsNullOrWhiteSpace($rawBody)) {
+        throw "Empty JSON response from POST $Uri (HTTP $statusCode)"
+    }
+    $parsed = $null
+    try {
+        $parsed = $rawBody | ConvertFrom-Json
+    } catch {
+        throw "Expected JSON response from POST $Uri (HTTP $statusCode), got: $rawBody"
+    }
+    if ($null -eq $parsed) {
+        throw "Parsed null JSON from POST $Uri (HTTP $statusCode), got: $rawBody"
+    }
+    return [PSCustomObject]@{
+        StatusCode = $statusCode
+        Json       = $parsed
+        Raw        = $rawBody
+    }
+}
+
 Assert-GuiX64Pe $resolvedExe
 
 # Print dumpbin summary as an additional diagnostic when available
@@ -159,6 +206,9 @@ try {
     if ($rAsset.StatusCode -ne 200) {
         throw "GET /assets/css/style.css returned $($rAsset.StatusCode)"
     }
+    if ([string]$rAsset.Headers["Cache-Control"] -notmatch "no-cache") {
+        throw "Expected Cache-Control: no-cache for /assets/css/style.css, got '$($rAsset.Headers['Cache-Control'])'"
+    }
 
     $rUnauth = Invoke-WebRequest -Uri "$baseUrl/main" -UseBasicParsing
     if ($rUnauth.Content -notmatch 'window\.location\.href\s*=\s*"/"') {
@@ -171,18 +221,20 @@ try {
     }
     $token = $Matches[1]
 
-    $headers = @{ Cookie = "token=$token" }
-    $rMain = Invoke-WebRequest -Uri "$baseUrl/main" -Headers $headers -UseBasicParsing
+    $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $webSession.Cookies.Add((New-Object System.Net.Cookie("token", $token, "/", "127.0.0.1")))
+
+    $rMain = Invoke-WebRequest -Uri "$baseUrl/main" -WebSession $webSession -UseBasicParsing
     if ($rMain.StatusCode -ne 200 -or $rMain.Content -notmatch "Responder") {
         throw "Authenticated GET /main failed"
     }
 
-    $rProblems = Invoke-WebRequest -Uri "$baseUrl/main/problems" -Headers $headers -UseBasicParsing
+    $rProblems = Invoke-WebRequest -Uri "$baseUrl/main/problems" -WebSession $webSession -UseBasicParsing
     if ($rProblems.StatusCode -ne 200 -or $rProblems.Content -notmatch 'id="problemForm"' -or $rProblems.Content -match 'window\.location\.href\s*=\s*"/"') {
         throw "Authenticated GET /main/problems failed content validation"
     }
 
-    $rBackup = Invoke-WebRequest -Uri "$baseUrl/main/problems" -Method Post -Headers $headers -Body "action=backup" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
+    $rBackup = Invoke-WebRequest -Uri "$baseUrl/main/problems" -Method Post -WebSession $webSession -Body "action=backup" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
     if ($rBackup.StatusCode -ne 200 -or -not (Test-Path (Join-Path $staging "data\problems_backup"))) {
         throw "POST /main/problems action=backup failed"
     }
@@ -257,18 +309,18 @@ try {
     }
 
     $newCompBody = "name=CISessionMatch&description=Smoke&choiceCount=3&completionCount=1&infoCount=1&teamName1=Alpha&teamName2=Beta"
-    $rNewComp = Invoke-WebRequest -Uri "$baseUrl/main/competition/new" -Method Post -Headers $headers -Body $newCompBody -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
+    $rNewComp = Invoke-WebRequest -Uri "$baseUrl/main/competition/new" -Method Post -WebSession $webSession -Body $newCompBody -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
     if ($rNewComp.Content -notmatch 'guid=([A-Fa-f0-9\-]+)') {
         throw "Failed to extract competition GUID from POST /main/competition/new"
     }
     $compGuid = $Matches[1]
 
-    $rStartComp = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/start?guid=$compGuid" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rStartComp.Content.Trim() -ne "success") {
-        throw "POST /main/competition/display/start failed: $($rStartComp.Content)"
+    $rStartComp = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/start?guid=$compGuid" -WebSession $webSession
+    if ($rStartComp.StatusCode -ne 200 -or -not $rStartComp.Json.ok) {
+        throw "POST /main/competition/display/start failed: $($rStartComp.Raw)"
     }
 
-    $rDisplayInit = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -Headers $headers -UseBasicParsing
+    $rDisplayInit = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -WebSession $webSession -UseBasicParsing
     if ($rDisplayInit.StatusCode -ne 200 -or $rDisplayInit.Content -notmatch 'var has_initial_session = false;') {
         throw "Initial GET /main/competition/display did not report has_initial_session = false"
     }
@@ -292,15 +344,15 @@ try {
 
     $sessionState = '{"mode":"round","round_team":2,"round_team_cnt":2,"round_count":15,"auto_scoring":true,"problem_number":1,"team_order":[1,0]}'
     $encodedState = [System.Uri]::EscapeDataString($sessionState)
-    $rDraw = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&type=0" -Method Post -Headers $headers -Body "state=$encodedState" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rDraw.StatusCode -ne 200 -or $rDraw.Content -notmatch 'id="problemMeta" data-type="0" data-id="(\d+)"') {
-        throw "POST /main/competition/display/problem did not return expected problemMeta"
+    $rDraw = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&type=0" -WebSession $webSession -Body "state=$encodedState"
+    if ($rDraw.StatusCode -ne 200 -or -not $rDraw.Json.ok -or $rDraw.Json.data.html -notmatch 'id="problemMeta" data-type="0" data-id="(\d+)"') {
+        throw "POST /main/competition/display/problem did not return expected problemMeta JSON: $($rDraw.Raw)"
     }
     $drawnId = [int]$Matches[1]
 
-    $rTimerStart = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/session" -Method Post -Headers $headers -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rTimerStart.Content.Trim() -ne "success") {
-        throw "POST /main/competition/display/session failed: $($rTimerStart.Content)"
+    $rTimerStart = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/session" -WebSession $webSession -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0"
+    if ($rTimerStart.StatusCode -ne 200 -or -not $rTimerStart.Json.ok) {
+        throw "POST /main/competition/display/session failed: $($rTimerStart.Raw)"
     }
 
     function Get-UsedChoiceCount($path) {
@@ -320,7 +372,7 @@ try {
     }
 
     # Simulate browser F5 refresh: session & question must be restored without consuming a new problem
-    $rDisplayRefresh = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -Headers $headers -UseBasicParsing
+    $rDisplayRefresh = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -WebSession $webSession -UseBasicParsing
     if ($rDisplayRefresh.Content -notmatch 'var has_initial_session = true;') {
         throw "Refreshed GET /main/competition/display did not report has_initial_session = true"
     }
@@ -341,8 +393,8 @@ try {
     }
 
     # Reshow previous problem without consuming a new problem
-    $rReshow = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rReshow.StatusCode -ne 200 -or $rReshow.Content -notmatch "data-id=`"$drawnId`"") {
+    $rReshow = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1" -WebSession $webSession
+    if ($rReshow.StatusCode -ne 200 -or -not $rReshow.Json.ok -or $rReshow.Json.data.html -notmatch "data-id=`"$drawnId`"") {
         throw "Reshow failed to return drawn problem $drawnId"
     }
     $usedAfterReshow = Get-UsedChoiceCount $problemListPath
@@ -362,11 +414,11 @@ try {
     $sessionItem = Get-Item $sessionFilePath
     $sessionItem.IsReadOnly = $true
     try {
-        $rDrawFail = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&type=0" -Method Post -Headers $headers -Body "state=$encodedQ2DrawState" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-        if ($rDrawFail.Content.Trim() -notmatch '^fail : session_save_failed\|0\|(\d+)$') {
-            throw "Expected fail : session_save_failed|0|<id> on read-only session.json, got: $($rDrawFail.Content)"
+        $rDrawFail = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&type=0" -WebSession $webSession -Body "state=$encodedQ2DrawState"
+        if ($rDrawFail.StatusCode -ne 500 -or $rDrawFail.Json.ok -or $rDrawFail.Json.error -ne "session_save_failed" -or [int]$rDrawFail.Json.data.id -le 0) {
+            throw "Expected HTTP 500 session_save_failed JSON on read-only session.json, got HTTP $($rDrawFail.StatusCode): $($rDrawFail.Raw)"
         }
-        $failedQ2Id = [int]$Matches[1]
+        $failedQ2Id = [int]$rDrawFail.Json.data.id
         if ($failedQ2Id -eq $drawnId) {
             throw "Expected Q2 draw to pick a different problem from Q1 ($drawnId)"
         }
@@ -375,17 +427,17 @@ try {
             throw "session.json should still hold Q1 ($drawnId) and round_team=2 after failed Q2 write, got current_id=$($sessionAfterFail.current_id) round_team=$($sessionAfterFail.round_team)"
         }
         # Browser reshowLastProblem() sends empty body
-        $rReshowWhileFail = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1&type=0&id=$failedQ2Id" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-        if ($rReshowWhileFail.Content.Trim() -ne "fail : session_save_failed|0|$failedQ2Id") {
-            throw "Expected reshow while read-only to return fail : session_save_failed|0|$failedQ2Id, got: $($rReshowWhileFail.Content)"
+        $rReshowWhileFail = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1&type=0&id=$failedQ2Id" -WebSession $webSession
+        if ($rReshowWhileFail.StatusCode -ne 500 -or $rReshowWhileFail.Json.ok -or $rReshowWhileFail.Json.error -ne "session_save_failed" -or [int]$rReshowWhileFail.Json.data.id -ne $failedQ2Id) {
+            throw "Expected reshow while read-only to return HTTP 500 session_save_failed for id=$failedQ2Id, got HTTP $($rReshowWhileFail.StatusCode): $($rReshowWhileFail.Raw)"
         }
     } finally {
         $sessionItem.IsReadOnly = $false
     }
 
     # Retry same question via empty-body reshow=1 after write access is restored (matches browser button)
-    $rReshowRetryQ2 = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1&type=0&id=$failedQ2Id" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rReshowRetryQ2.StatusCode -ne 200 -or $rReshowRetryQ2.Content -notmatch "data-id=`"$failedQ2Id`"") {
+    $rReshowRetryQ2 = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1&type=0&id=$failedQ2Id" -WebSession $webSession
+    if ($rReshowRetryQ2.StatusCode -ne 200 -or -not $rReshowRetryQ2.Json.ok -or $rReshowRetryQ2.Json.data.html -notmatch "data-id=`"$failedQ2Id`"") {
         throw "Empty-body retry reshow failed to return Q2 ($failedQ2Id)"
     }
     $sessionAfterRetry = Get-Content $sessionFilePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -400,25 +452,25 @@ try {
     # Simulate JS post-recovery session sync (Team 2 answering Q2 with timer) + grading + next team draw (Q3)
     $q2RecoverState = '{"mode":"round","round_team":2,"round_team_cnt":2,"round_count":15,"team_problems_count":1,"round_answering":true,"round_flow_running":true,"selected_team":2,"auto_scoring":true,"winner_takes_all":true,"problem_number":2,"team_order":[1,0]}'
     $encodedQ2RecoverState = [System.Uri]::EscapeDataString($q2RecoverState)
-    $rQ2TimerSync = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/session" -Method Post -Headers $headers -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0&state=$encodedQ2RecoverState" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rQ2TimerSync.Content.Trim() -ne "success") {
-        throw "Post-recovery Q2 session sync failed: $($rQ2TimerSync.Content)"
+    $rQ2TimerSync = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/session" -WebSession $webSession -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0&state=$encodedQ2RecoverState"
+    if ($rQ2TimerSync.StatusCode -ne 200 -or -not $rQ2TimerSync.Json.ok) {
+        throw "Post-recovery Q2 session sync failed: $($rQ2TimerSync.Raw)"
     }
     $sessionQ2Answering = Get-Content $sessionFilePath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($sessionQ2Answering.current_id -ne $failedQ2Id -or $sessionQ2Answering.round_team -ne 2 -or $sessionQ2Answering.problem_number -ne 2 -or -not $sessionQ2Answering.round_answering -or $sessionQ2Answering.timer_started_at -le 0) {
         throw "Recovered Q2 answering session mismatch: $(Get-Content $sessionFilePath -Raw -Encoding UTF8)"
     }
 
-    $rQ2Score = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/scores?guid=$compGuid&team=1&score=1" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rQ2Score.Content.Trim() -ne "success") {
-        throw "Score update after Q2 answer failed: $($rQ2Score.Content)"
+    $rQ2Score = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/scores?guid=$compGuid&team=1&score=1" -WebSession $webSession
+    if ($rQ2Score.StatusCode -ne 200 -or -not $rQ2Score.Json.ok) {
+        throw "Score update after Q2 answer failed: $($rQ2Score.Raw)"
     }
 
     $q3DrawState = '{"mode":"round","round_team":1,"round_team_cnt":1,"round_count":16,"team_problems_count":1,"round_answering":true,"round_flow_running":true,"selected_team":1,"auto_scoring":true,"winner_takes_all":true,"problem_number":3,"team_order":[1,0]}'
     $encodedQ3DrawState = [System.Uri]::EscapeDataString($q3DrawState)
-    $rDrawQ3 = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&type=0" -Method Post -Headers $headers -Body "state=$encodedQ3DrawState" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rDrawQ3.StatusCode -ne 200 -or $rDrawQ3.Content -notmatch 'id="problemMeta" data-type="0" data-id="(\d+)"') {
-        throw "Next team Q3 draw failed: $($rDrawQ3.Content)"
+    $rDrawQ3 = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&type=0" -WebSession $webSession -Body "state=$encodedQ3DrawState"
+    if ($rDrawQ3.StatusCode -ne 200 -or -not $rDrawQ3.Json.ok -or $rDrawQ3.Json.data.html -notmatch 'id="problemMeta" data-type="0" data-id="(\d+)"') {
+        throw "Next team Q3 draw failed: $($rDrawQ3.Raw)"
     }
     $q3Id = [int]$Matches[1]
     if ($q3Id -eq $drawnId -or $q3Id -eq $failedQ2Id) {
@@ -434,20 +486,20 @@ try {
     }
 
     # Pause clears session.json while preserving last_problem_id ($q3Id) for reshow
-    $rPause = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/enddisplay?guid=$compGuid&action=0" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rPause.Content.Trim() -ne "success" -or (Test-Path $sessionFilePath)) {
+    $rPause = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/enddisplay?guid=$compGuid&action=0" -WebSession $webSession
+    if ($rPause.StatusCode -ne 200 -or -not $rPause.Json.ok -or (Test-Path $sessionFilePath)) {
         throw "Pause did not succeed or did not clear session.json"
     }
 
     # Delayed session sync arriving after pause must be rejected and must NOT recreate session.json
-    $rDelayedSyncPause = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/session" -Method Post -Headers $headers -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rDelayedSyncPause.Content.Trim() -ne "fail : competition isn't ongoing" -or (Test-Path $sessionFilePath)) {
-        throw "Delayed sync after pause was not rejected or recreated session.json: $($rDelayedSyncPause.Content)"
+    $rDelayedSyncPause = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/session" -WebSession $webSession -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0"
+    if ($rDelayedSyncPause.StatusCode -ne 409 -or $rDelayedSyncPause.Json.ok -or $rDelayedSyncPause.Json.error -ne "competition isn't ongoing" -or (Test-Path $sessionFilePath)) {
+        throw "Delayed sync after pause was not rejected or recreated session.json: $($rDelayedSyncPause.Raw)"
     }
 
     # Refreshing GET /display while PAUSED must NOT resurrect status to ONGOING
     try {
-        $null = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -Headers $headers -UseBasicParsing
+        $null = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -WebSession $webSession -UseBasicParsing
         throw "Expected GET /display while PAUSED to return 409"
     } catch {
         if ([int]$_.Exception.Response.StatusCode -ne 409) {
@@ -460,18 +512,18 @@ try {
         throw "GET /display modified PAUSED status to $($compWhilePaused.competition_status)"
     }
 
-    $rResume = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/resume?guid=$compGuid" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rResume.Content.Trim() -ne "success") {
-        throw "POST /main/competition/display/resume failed: $($rResume.Content)"
+    $rResume = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/resume?guid=$compGuid" -WebSession $webSession
+    if ($rResume.StatusCode -ne 200 -or -not $rResume.Json.ok) {
+        throw "POST /main/competition/display/resume failed: $($rResume.Raw)"
     }
 
-    $rDisplayResume = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -Headers $headers -UseBasicParsing
+    $rDisplayResume = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -WebSession $webSession -UseBasicParsing
     if ($rDisplayResume.Content -notmatch 'var has_initial_session = false;' -or $rDisplayResume.Content -notmatch "var last_problem_id = $q3Id;") {
         throw "Resumed display page state unexpected after pause"
     }
-    $rReshowAfterPause = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rReshowAfterPause.Content -notmatch "data-id=`"$q3Id`"") {
-        throw "Reshow after pause failed"
+    $rReshowAfterPause = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1" -WebSession $webSession
+    if ($rReshowAfterPause.StatusCode -ne 200 -or -not $rReshowAfterPause.Json.ok -or $rReshowAfterPause.Json.data.html -notmatch "data-id=`"$q3Id`"") {
+        throw "Reshow after pause failed: $($rReshowAfterPause.Raw)"
     }
 
     # Concurrent session sync burst racing with finish (action=1) must leave session.json absent
@@ -492,7 +544,8 @@ try {
         }
         [System.Threading.Tasks.Task]::WaitAll($raceTasks.ToArray())
         $finishBody = $finishTask.Result.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim()
-        if ($finishBody -ne "success") {
+        $finishJson = $finishBody | ConvertFrom-Json
+        if (-not $finishTask.Result.IsSuccessStatusCode -or -not $finishJson.ok) {
             throw "Concurrent finish did not succeed: $finishBody"
         }
     } finally {
@@ -503,23 +556,23 @@ try {
     if ($compAfterFinish.competition_status -ne 3 -or (Test-Path $sessionFilePath)) {
         throw "Finish did not persist FINISHED status or left session.json behind"
     }
-    $rDelayedSyncFinish = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/session" -Method Post -Headers $headers -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rDelayedSyncFinish.Content.Trim() -ne "fail : competition isn't ongoing" -or (Test-Path $sessionFilePath)) {
-        throw "Delayed sync after finish was not rejected or recreated session.json: $($rDelayedSyncFinish.Content)"
+    $rDelayedSyncFinish = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/session" -WebSession $webSession -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0"
+    if ($rDelayedSyncFinish.StatusCode -ne 409 -or $rDelayedSyncFinish.Json.ok -or $rDelayedSyncFinish.Json.error -ne "competition isn't ongoing" -or (Test-Path $sessionFilePath)) {
+        throw "Delayed sync after finish was not rejected or recreated session.json: $($rDelayedSyncFinish.Raw)"
     }
 
     # 100 concurrent requests across two competitions on the same routes must not cross-contaminate
     $comp2Body = "name=CIConcurrentMatch2&description=Smoke2&choiceCount=3&completionCount=1&infoCount=1&teamName1=Red&teamName2=Blue"
-    $rNewComp2 = Invoke-WebRequest -Uri "$baseUrl/main/competition/new" -Method Post -Headers $headers -Body $comp2Body -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
+    $rNewComp2 = Invoke-WebRequest -Uri "$baseUrl/main/competition/new" -Method Post -WebSession $webSession -Body $comp2Body -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
     if ($rNewComp2.Content -notmatch 'guid=([A-Fa-f0-9\-]+)') {
         throw "Failed to extract second competition GUID from POST /main/competition/new"
     }
     $compGuid2 = $Matches[1]
 
     # Put compGuid back to ONGOING (via resume) and compGuid2 to ONGOING (via start)
-    $rResume1 = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/resume?guid=$compGuid" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    $rStart2 = Invoke-WebRequest -Uri "$baseUrl/main/competition/display/start?guid=$compGuid2" -Method Post -Headers $headers -Body "" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rResume1.Content.Trim() -ne "success" -or $rStart2.Content.Trim() -ne "success") {
+    $rResume1 = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/resume?guid=$compGuid" -WebSession $webSession
+    $rStart2 = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/start?guid=$compGuid2" -WebSession $webSession
+    if ($rResume1.StatusCode -ne 200 -or -not $rResume1.Json.ok -or $rStart2.StatusCode -ne 200 -or -not $rStart2.Json.ok) {
         throw "Failed to resume/start competitions for concurrent test"
     }
 
@@ -549,7 +602,8 @@ try {
             $expectedName = $getExpect[$i]
             $otherName = if ($expectedName -eq "CISessionMatch") { "CIConcurrentMatch2" } else { "CISessionMatch" }
             if ($html -notmatch [regex]::Escape($expectedName) -or $html -match [regex]::Escape($otherName)) {
-                throw "Concurrent GET detail #$i returned wrong competition content (expected $expectedName)"
+                $preview = $html.Substring(0, [Math]::Min(400, $html.Length))
+                throw "Concurrent GET detail #$i (guid=$g) returned wrong competition content (expected $expectedName, len=$($html.Length)): $preview"
             }
         }
 
@@ -570,7 +624,8 @@ try {
         for ($i = 0; $i -lt 100; $i++) {
             $resp = $scoreTasks[$i].Result
             $txt = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim()
-            if (-not $resp.IsSuccessStatusCode -or $txt -ne "success") {
+            $scoreJson = $txt | ConvertFrom-Json
+            if (-not $resp.IsSuccessStatusCode -or -not $scoreJson.ok) {
                 throw "Concurrent POST scores #$i failed: $($resp.StatusCode) $txt"
             }
         }
