@@ -30,7 +30,7 @@ ctest --test-dir build_cmake --output-on-failure -C Release
 ```
 
 - `cpp_regression_tests`（37 组）：覆盖安全认证/会话(12h TTL+24h 上限)/CSRF/去全局死锁限流/全方法 Pre-Routing 门禁与 503 过载保护、网络端口绑定恢复、严格题库解析与多代恢复、并发比赛列表与持久化、真暂停与抽题幂等、`session` 回滚以及 10 条 JSON API 契约与日志轮转。
-- `js_display_flow_tests`（17 组）：校验 `assets/templates/competition_display.html` 与大屏 6+1 JS 模块流程（401/403 恢复、轮答/抢答、确认计分、单飞锁/超时取消、键盘过滤、deadline 倒计时）及表单动态增删队伍。
+- `js_display_flow_tests`（18 组）：校验 `assets/templates/competition_display.html` 与大屏 6+1 JS 模块流程（401/403 恢复、轮答/抢答、确认计分、单飞锁/超时取消、键盘过滤、deadline 倒计时与恢复校准不叠加扣秒）及表单动态增删队伍。
 - `build_updater_tests`：在 `/W4 /WX` 下编译 `Server/build_updater.cpp` 并测试有效版本号自增及损坏输入原子不覆写。
 
 > 面向开发者的架构说明、重构变更、接口契约与最新验证记录见

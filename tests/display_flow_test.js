@@ -20,6 +20,25 @@ function createHarness(initialGlobals = {}, options = {}) {
         return templateDomIds.has(id) || dynamicIdPatterns.some((re) => re.test(id));
     }
 
+    let fixedNowMs = typeof options.initialNowMs === 'number' ? options.initialNowMs : null;
+    let nowOffsetMs = 0;
+    function getNowMs() {
+        return fixedNowMs !== null ? fixedNowMs : (Date.now() + nowOffsetMs);
+    }
+    const HostDate = Date;
+    class HarnessDate extends HostDate {
+        constructor(...args) {
+            if (args.length === 0) {
+                super(getNowMs());
+            } else {
+                super(...args);
+            }
+        }
+        static now() {
+            return getNowMs();
+        }
+    }
+
     const elements = new Map();
     const timers = new Map();
     const timeouts = new Map();
@@ -131,6 +150,7 @@ function createHarness(initialGlobals = {}, options = {}) {
             }
         },
         console,
+        Date: HarnessDate,
         Math,
         Number,
         parseInt,
@@ -284,13 +304,36 @@ function createHarness(initialGlobals = {}, options = {}) {
         timers,
         timeouts,
         runDomContentLoaded,
+        setNow(ms) {
+            fixedNowMs = ms;
+        },
+        advanceTime(ms) {
+            if (fixedNowMs !== null) {
+                fixedNowMs += ms;
+            } else {
+                nowOffsetMs += ms;
+            }
+        },
+        getNow() {
+            return getNowMs();
+        },
+        fireDocEvent(type) {
+            for (const fn of docListeners[type] || []) {
+                if (typeof fn === 'function') fn({});
+            }
+        },
         fireWindowEvent(type) {
             for (const fn of winListeners[type] || []) {
                 if (typeof fn === 'function') fn({});
             }
         },
         setAjaxHandler(fn) { ajaxHandler = fn; },
-        tickTimerOnce() {
+        tickTimerOnce(advanceMs = 1000) {
+            if (fixedNowMs !== null) {
+                fixedNowMs += advanceMs;
+            } else {
+                nowOffsetMs += advanceMs;
+            }
             const fns = Array.from(timers.values());
             for (const fn of fns) {
                 if (typeof fn === 'function') fn();
@@ -2165,7 +2208,7 @@ async function testAuditFixesH4M1ToM8L9() {
         st.Seconds = 1;
         h.context.Interval_Start();
         assert.strictEqual(h.getEl('IntervalSet').disabled, true);
-        h.context.Interval_Counting();
+        h.tickTimerOnce();
         assert.strictEqual(st.Seconds, 0);
         assert.strictEqual(h.getEl('IntervalSet').disabled, false, 'IntervalSet must re-enable immediately at 0');
         assert.strictEqual(h.timeouts.size, 1);
@@ -2224,6 +2267,138 @@ async function testAuditFixesH4M1ToM8L9() {
     }
 }
 
+async function testTimerDeadlineResyncInterleavingWithFixedClock() {
+    const base = 1700000000000;
+    {
+        // Reviewer repro: pageshow/visibilitychange resync followed by delayed interval tick must not double-deduct
+        const h = createHarness({}, { initialNowMs: base });
+        const ctx = h.context;
+        ctx.IsAutoScoring = 0;
+        ctx.ResponderTimerMode = 0;
+        ctx.defaultTime = 10;
+        ctx.Interval_setTime(10);
+
+        ctx.Interval_Start();
+        assert.strictEqual(ctx.DisplayState.timerDeadlineMs, base + 10000);
+        assert.strictEqual(ctx.Seconds, 10);
+
+        h.setNow(base + 1100);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 9);
+
+        h.setNow(base + 2050);
+        h.fireWindowEvent('pageshow');
+        assert.strictEqual(ctx.Seconds, 8);
+
+        h.setNow(base + 2100);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 8, 'delayed tick after pageshow must keep 8s (7.90s left), not 7s');
+
+        // Repeat with visibilitychange (!hidden vs hidden) interleaving
+        h.setNow(base + 4020);
+        ctx.document.hidden = true;
+        h.fireDocEvent('visibilitychange');
+        assert.strictEqual(ctx.Seconds, 8, 'hidden visibilitychange must not resync');
+        ctx.document.hidden = false;
+        h.fireDocEvent('visibilitychange');
+        assert.strictEqual(ctx.Seconds, 6);
+
+        h.setNow(base + 4080);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 6, 'delayed tick after visibilitychange must not double-deduct');
+
+        // Second pageshow + delayed tick interleaving
+        h.setNow(base + 6010);
+        h.fireWindowEvent('pageshow');
+        assert.strictEqual(ctx.Seconds, 4);
+        h.setNow(base + 6090);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 4);
+
+        // Just before deadline (100ms left): must remain 1s and running (no early finish)
+        h.setNow(base + 9900);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 1);
+        assert.strictEqual(ctx.IsStarted, 1);
+        assert.strictEqual(h.getEl('NowTime').innerHTML, '00:01');
+
+        // At exact deadline: reaches 0 and completes cleanly
+        h.setNow(base + 10000);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 0);
+        assert.strictEqual(ctx.IsStarted, 0);
+        assert.strictEqual(ctx.DisplayState.timerDeadlineMs, 0);
+    }
+
+    {
+        // Responder buzz-in window (IntervalMode = 3) with visibilitychange + delayed tick before deadline
+        const h = createHarness({ Teams: ['A', 'B'], scores: [0, 0], team_keys: [0, 1] }, { initialNowMs: base });
+        h.setAjaxHandler((opts) => {
+            if (opts.url.startsWith('/main/competition/display/problem')) {
+                return { ok: true, error: '', data: { type: 0, id: 401, html: makeProblemHtml(401, 0) } };
+            }
+            return { ok: true, error: '', data: {} };
+        });
+        const ctx = h.context;
+        ctx.IsAutoScoring = 1;
+        ctx.ResponderTimerMode = 1;
+        ctx.DefaultType = 0;
+        ctx.timeBefore = 0;
+        ctx.timeResponding = 5;
+        ctx.timeAfter = 10;
+        ctx.IsAutoNextInfo = 0;
+
+        ctx.buttonNextProblem();
+        await ctx.sessionSyncChain;
+        assert.strictEqual(ctx.Responding, 1);
+        assert.strictEqual(ctx.IntervalMode, 3);
+        assert.strictEqual(ctx.Seconds, 5);
+        assert.strictEqual(ctx.DisplayState.timerDeadlineMs, base + 5000);
+
+        h.setNow(base + 2020);
+        ctx.document.hidden = false;
+        h.fireDocEvent('visibilitychange');
+        assert.strictEqual(ctx.Seconds, 3);
+
+        h.setNow(base + 2080);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 3);
+        assert.strictEqual(ctx.Responding, 1);
+
+        h.setNow(base + 4900);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 1);
+        assert.strictEqual(ctx.Responding, 1);
+
+        h.setNow(base + 5000);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 0);
+        assert.strictEqual(ctx.Responding, 0);
+        assert.strictEqual(h.getEl('NowInfo').innerHTML, '等待开始');
+    }
+
+    {
+        // Without active timerDeadlineMs, Interval_Counting falls back cleanly to step-by-step decrement
+        const h = createHarness({}, { initialNowMs: base });
+        const ctx = h.context;
+        ctx.IsAutoScoring = 0;
+        ctx.ResponderTimerMode = 0;
+        ctx.defaultTime = 15;
+        ctx.IntervalMode = 0;
+        ctx.DisplayState.timerDeadlineMs = 0;
+        ctx.IsStarted = 1;
+        ctx.Interval_setTime(3);
+
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 2);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 1);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 0);
+        assert.strictEqual(ctx.IsStarted, 0);
+    }
+}
+
 (async () => {
     await testAutoRoundFailureRecoveryAndNextTeam();
     await testAutoRoundF5RefreshBeforeRetry();
@@ -2242,6 +2417,7 @@ async function testAuditFixesH4M1ToM8L9() {
     await testIssue47DrawScoringKeysTimerAndForms();
     await testCodeReviewFixesPart5();
     await testAuditFixesH4M1ToM8L9();
+    await testTimerDeadlineResyncInterleavingWithFixedClock();
     console.log('All JS display flow tests passed.');
 })().catch((err) => {
     console.error(err);

@@ -18,7 +18,7 @@
 | 2 | **#30** | 抽取统一题库操作与抽题核心，消除 GUI/Web 双份实现及三类题型分支重复 | **已完成并验证** | 抽离 `bank_ops` 泛型核心与 `ProblemBankService`，消除 3 类题型重复分支 |
 | 3 | **#31** | 拆分 `Server/gui.cpp`（2400+ 行）为独立桌面 UI 模块 | **已完成并验证** | 删除 `Server/gui.cpp`，拆分为 4 个高内聚桌面 UI 模块并注册到 `.vcxproj` |
 | 4 | **#32** | 剥离 C++ 内联 HTML/JS 模板，统一接口响应格式与 SweetAlert 版本 | **已完成并验证** | 建立 `template_engine`、12 个 HTML 模板、4 个页面 JS、统一 `{ ok, error, data }` JSON API 与 SweetAlert2；删除 `sweetalert.min.js` |
-| 5 | **#33** | 模块化拆分 `assets/js/competition_display.js`，收敛全局状态机 | **已完成并验证** | 拆分为 6 个独立 IIFE 模块 + 1 个薄入口并收敛至 `DisplayState`，扩展信息题自动下一信息与可抢答倒计时，17 组 JS 单测全绿 |
+| 5 | **#33** | 模块化拆分 `assets/js/competition_display.js`，收敛全局状态机 | **已完成并验证** | 拆分为 6 个独立 IIFE 模块 + 1 个薄入口并收敛至 `DisplayState`，扩展信息题自动下一信息与可抢答倒计时，18 组 JS 单测全绿 |
 | 6 | **复审全量修复** | 落地 [01-独立复审报告.md](file:///e:/Responder-main/review/01-独立复审报告.md) 全部 P0/P1/P2 修复 | **已完成并验证** | 覆盖 H1–H4（严格 `.txt`/预发布校验与多代恢复、去全局死锁+`503`、全方法/chunked pre-routing 门禁、前端 401/403 恢复）、M1–M21（大屏状态机/单飞锁/幂等/`session` 落盘/维护模式/日志轮转/测试真绿/`build_updater` CTest）与 L2/L4–L11，CTest 3/3 + 冒烟 + 实测探针全绿 |
 
 ---
@@ -152,7 +152,7 @@
 | 1 | [assets/js/display_state.js](file:///e:/Responder-main/assets/js/display_state.js) | 325 | 初始化 `window.ResponderDisplay`、`window.DisplayState`、`createInitialState()`，建立双向代理；提供 `applyTeamPermutation`（同步重映射 `SelectedTeam` 与活动 `Round_Team`）、`collectSessionState`、`parseApiResponse`、`parseSessionSaveFailure` 与 `flowEpoch`/`draw_token` 状态字段 |
 | 2 | [assets/js/display_ui.js](file:///e:/Responder-main/assets/js/display_ui.js) | 539 | 管理 `Notyf`（HTML 安全转义）、`Audio`、5 组 Bootstrap Toasts（含确认计分同步队列回调）、自动关闭警告弹窗、全屏 `aria-pressed` 与状态切换、抽题忙态按钮控制及实时比分表行无障碍属性刷新 |
 | 3 | [assets/js/display_sync.js](file:///e:/Responder-main/assets/js/display_sync.js) | 507 | 实现 `syncSession`（含 `hasShownSessionSyncError` 恢复清零与 `401/403/409` 分级提示）、`applyTeamOrder`、`server_now` 时钟偏移校准、F5 恢复（按展示顺序恢复 `early_warning_counts`）、真暂停弹窗提示、`handleBeforeUnload` 与 `sendUnloadBeacon` |
-| 4 | [assets/js/display_timer.js](file:///e:/Responder-main/assets/js/display_timer.js) | 348 | 实现倒计时引擎、`timerDeadlineMs` 与亚秒偏移恢复、`visibilitychange`/`pageshow` 校准、`<= 0` 自动解锁延迟按钮并终止、数字输入校验与重置 |
+| 4 | [assets/js/display_timer.js](file:///e:/Responder-main/assets/js/display_timer.js) | 346 | 实现倒计时引擎、`timerDeadlineMs` 主导与无 deadline 步进回退、`visibilitychange`/`pageshow` 校准（避免恢复后叠加减秒）、`<= 0` 自动解锁延迟按钮并终止、数字输入校验与重置 |
 | 5 | [assets/js/display_scoring.js](file:///e:/Responder-main/assets/js/display_scoring.js) | 370 | 实现 FIFO 串行化分数更新队列与失败自动回滚、`score_edit` 非负整数（`0..10000`）与 `-1` 淘汰开关严格校验、`10000` 上限禁用加分按钮、`401/403/409` 处理、`autoScoring_*` 及队伍排序 |
 | 6 | [assets/js/display_flow.js](file:///e:/Responder-main/assets/js/display_flow.js) | 1475 | 实现轮答/抢答流转、待确认自动计分切模式提示、轮答↔抢答延迟/题数状态复位、`flowEpoch` + XHR `.abort()` + `timeout: 10000` 与幂等 `draw_token` 抽题、全员淘汰独立检查、全局快捷键过滤、信息题自动播放控制与弃题回退 |
 | 7 | [assets/js/competition_display.js](file:///e:/Responder-main/assets/js/competition_display.js) | 52 | 薄入口：校验 6 个模块就绪，显式导出全局函数，绑定 `onbeforeunload`、`document.onkeydown`、`DOMContentLoaded` 与 `pagehide` 生命周期 |
@@ -178,7 +178,7 @@
 - [Server/Server.cpp](file:///e:/Responder-main/Server/Server.cpp) & [Server/build.h](file:///e:/Responder-main/Server/build.h)：`/assets` 静态资源挂载点添加 `Cache-Control: no-cache`，`Server/build.h` 保持 `PROGRAM_BUILD 528`。
 - [assets/css/competition_display.css](file:///e:/Responder-main/assets/css/competition_display.css)：修复 `@media (max-width: 991.98px)` 窄屏单列堆叠布局下 `.display-stage` 与 `.quiz-question-card` 高度受限导致题目区内容溢出被轮答卡遮挡的问题。
 - [Server/responder_competition.h](file:///e:/Responder-main/Server/responder_competition.h) / [Server/responder_competition.cpp](file:///e:/Responder-main/Server/responder_competition.cpp) / [Server/competition_pages.cpp](file:///e:/Responder-main/Server/competition_pages.cpp)：`competition_session` 扩展 `auto_next_info`、`auto_next_info_interval`（下限夹紧为 `1` 秒）、`time_responding`（默认 `15` 秒、`0` 为不限，下限夹紧为 `0`）、`timer_mode`（夹紧 `0..3`，`3` 表示抢答窗口倒计时）及 `last_draw_token` 幂等持久化支持。
-- [tests/display_flow_test.js](file:///e:/Responder-main/tests/display_flow_test.js)：升级 `createHarness` 在 Node `vm` 中按序加载全部 7 个模块（支持按 `Teams.length` 动态构建队伍单元格），共 **17 组单测全绿**（含原有流程集成测试、6 组模块单测、`#46/#47` 回归、`testCodeReviewFixesPart5` 与 `testAuditFixesH4M1ToM8L9`）：
+- [tests/display_flow_test.js](file:///e:/Responder-main/tests/display_flow_test.js)：升级 `createHarness` 在 Node `vm` 中按序加载全部 7 个模块（支持按 `Teams.length` 动态构建队伍单元格与模拟时钟注入），共 **18 组单测全绿**（含原有流程集成测试、6 组模块单测、`#46/#47` 回归、`testCodeReviewFixesPart5`、`testAuditFixesH4M1ToM8L9` 与 `testTimerDeadlineResyncInterleavingWithFixedClock`）：
   - `testDisplayStateCollectionAndDefaults`
   - `testTimerPauseResumeStopAndUrgentState`
   - `testEarlyResponderWarningAndAutoDeduction`
@@ -186,6 +186,7 @@
   - `testInfoAutoNextInRoundResponderAndRestore`
   - `testResponderWindowCountdownAndTimeout`
   - `testAuditFixesH4M1ToM8L9`
+  - `testTimerDeadlineResyncInterleavingWithFixedClock`
 
 ---
 
@@ -214,9 +215,9 @@
 | MSBuild 全量清理重建 `Debug\|x64` | `msbuild "Responder by STA.slnx" /p:Configuration=Debug /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m` | **通过**（`0 个警告，0 个错误`，`45.47s`） |
 | MSBuild 全量清理重建 `Release\|x64` | `msbuild "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m` | **通过**（`0 个警告，0 个错误`，`43.63s`，同步至根 `Server.exe`） |
 | `/W4 /WX` 核心模块静态检查 | `cl /nologo /c /EHsc /std:c++20 /utf-8 /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /IServer ...`（`encoding.cpp`、`logging.cpp`、`template_engine.cpp`、`competition_scoring.cpp`、`problem_bank_service.cpp`、`build_updater.cpp`） | **通过**（6 模块全部 0 警告 0 错误） |
-| CMake + CTest 全量套件 | `cmake -B build_cmake -S . && cmake --build build_cmake --config Release && ctest --test-dir build_cmake --output-on-failure -C Release` | **100% 通过（3 / 3）**：`cpp_regression_tests`（**37** 组测试函数，`7.12 sec`；含 20/20 连续压力通过）、`js_display_flow_tests`（**17** 组测试，`0.43 sec`）、`build_updater_tests`（`0.10 sec`）
-| JS 模块单测与流程测试 | `node .\tests\display_flow_test.js` | **通过**：`All JS display flow tests passed.`（17 组全绿） |
-| 产物与资产校验打包 | `powershell -ExecutionPolicy Bypass -File .\publish.ps1` | **通过**：`Responder-x64.zip` `2,857,897` bytes，解包 `4,520,949` bytes；ZIP SHA256 `28563F44D6398FCBBC24A8DCD2DCCC3AC21DE4BB8D94107DAC630011E0B25F11` |
+| CMake + CTest 全量套件 | `cmake -B build_cmake -S . && cmake --build build_cmake --config Release && ctest --test-dir build_cmake --output-on-failure -C Release` | **100% 通过（3 / 3）**：`cpp_regression_tests`（**37** 组测试函数，`6.54 sec`；含 20/20 连续压力通过）、`js_display_flow_tests`（**18** 组测试，`0.14 sec`）、`build_updater_tests`（`0.12 sec`）
+| JS 模块单测与流程测试 | `node .\tests\display_flow_test.js` | **通过**：`All JS display flow tests passed.`（18 组全绿） |
+| 产物与资产校验打包 | `powershell -ExecutionPolicy Bypass -File .\publish.ps1` | **通过**：`Responder-x64.zip` `2,857,881` bytes，解包 `4,520,815` bytes；ZIP SHA256 `6F5EEC496FB128BEC9CA623AF1FDBF5613F7ECABF3C220C7DD2094CD4384EB03` |
 | PE 头检验 | `.\tests\smoke_test.ps1 -ExePath .\x64\Release\Server.exe -VerifyPeOnly` | **通过**：`machine=0x8664 (x64)`, `magic=0x020B (PE32+)`, `subsystem=2 (Windows GUI)` |
 | 全量 HTTP + 多端口并发冒烟 | `.\tests\smoke_test.ps1 -ExePath .\Server.exe -AssetsDir .\assets`（默认 `8087`）与 `-Port 18087` | **全部通过**：占位端口 `--console` 非零退出、20 个页面资产与 `Cache-Control: no-cache`、真暂停恢复、100 并发计分确定性终值及跨端口 `--port 18087` 全部通过 |
 | 隔离副本专项 HTTP 探针 | 覆盖 H1（畸形导入不毁坏题库与恢复）、H3（未认证非 POST/chunked pre-routing 拒绝）、L11（CSP 等安全头）、M13（`POST /logout_all`）、200 并发 `GET /main` | **全部通过**：`h1=pass`、`h3=pass`、`l11=pass`、`m13=pass`、200 并发 `200`（`0` RST/`503`） |

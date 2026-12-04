@@ -233,15 +233,13 @@
         handleTimerZero();
     }
 
-    function Interval_Counting() {
+    function applyCountdownSeconds(nextSeconds) {
         var doc = global.document;
         var state = RD.state.DisplayState;
-        var byStep = state.Seconds - 1;
-        var byDeadline = (typeof state.timerDeadlineMs === 'number' && state.timerDeadlineMs > 0)
-            ? Math.ceil((state.timerDeadlineMs - Date.now()) / 1000)
-            : byStep;
-        state.Seconds = Math.max(0, Math.min(byStep, byDeadline));
-        doc.getElementById("NowTime").innerHTML = Sec2Time(state.Seconds);
+        state.Seconds = Math.max(0, nextSeconds);
+        if (doc) {
+            doc.getElementById("NowTime").innerHTML = Sec2Time(state.Seconds);
+        }
         RD.ui.updateDisplayVisualState();
 
         if (state.Seconds <= 0) {
@@ -249,20 +247,20 @@
         }
     }
 
+    function Interval_Counting() {
+        var state = RD.state.DisplayState;
+        var nextSeconds = (typeof state.timerDeadlineMs === 'number' && state.timerDeadlineMs > 0)
+            ? Math.ceil((state.timerDeadlineMs - Date.now()) / 1000)
+            : (state.Seconds - 1);
+        applyCountdownSeconds(nextSeconds);
+    }
+
     function resyncCountdownFromDeadline() {
-        var doc = global.document;
         var state = RD.state.DisplayState;
         if (state.IsStarted != 1 || state.IsPaused != 0 || !(typeof state.timerDeadlineMs === 'number' && state.timerDeadlineMs > 0)) {
             return;
         }
-        state.Seconds = Math.max(0, Math.ceil((state.timerDeadlineMs - Date.now()) / 1000));
-        if (doc) {
-            doc.getElementById("NowTime").innerHTML = Sec2Time(state.Seconds);
-        }
-        RD.ui.updateDisplayVisualState();
-        if (state.Seconds <= 0) {
-            completeTimerZero();
-        }
+        applyCountdownSeconds(Math.ceil((state.timerDeadlineMs - Date.now()) / 1000));
     }
 
     function bindVisibilityResync() {
