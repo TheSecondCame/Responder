@@ -5,11 +5,18 @@
 
 #include "responder_competition.h"
 #include "competition_scoring.h"
+#include "functions.h"
 #include <winsock2.h>
 #include <Windows.h>
 #include <objbase.h>
+#include <bcrypt.h>
 #include <algorithm>
+#include <cctype>
+#include <ctime>
 #include <unordered_map>
+#include <unordered_set>
+
+#pragma comment(lib, "bcrypt.lib")
 
 #pragma comment(lib, "ole32.lib")
 
@@ -93,7 +100,10 @@ namespace
 		if (guid.empty())
 			return false;
 
-		std::ifstream fin(session_file_path(guid));
+		const std::wstring wpath = utf8_to_wide(session_file_path(guid));
+		if (wpath.empty())
+			return false;
+		std::ifstream fin(wpath.c_str());
 		if (fin.fail())
 			return false;
 
@@ -111,30 +121,33 @@ namespace
 		if (guid.empty())
 			return false;
 
-		CreateDirectoryA("data", NULL);
-		CreateDirectoryA("data/competitions", NULL);
-		CreateDirectoryA(("data/competitions/" + guid).c_str(), NULL);
+		create_dir_utf8("data");
+		create_dir_utf8("data/competitions");
+		create_dir_utf8("data/competitions/" + guid);
 
 		const std::string dst = session_file_path(guid);
 		const std::string tmp = dst + ".tmp";
 		try
 		{
+			const std::wstring wtmp = utf8_to_wide(tmp);
+			if (wtmp.empty())
+				return false;
 			std::ofstream fout;
 			fout.exceptions(std::ios::badbit | std::ios::failbit);
-			fout.open(tmp, std::ios::binary | std::ios::trunc);
+			fout.open(wtmp.c_str(), std::ios::binary | std::ios::trunc);
 			fout << s.to_json().dump();
 			fout.close();
 
-			if (!MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			if (!move_file_replace_utf8(tmp, dst))
 			{
-				DeleteFileA(tmp.c_str());
+				delete_file_utf8(tmp);
 				return false;
 			}
 			return true;
 		}
 		catch (...)
 		{
-			DeleteFileA(tmp.c_str());
+			delete_file_utf8(tmp);
 			return false;
 		}
 	}
@@ -144,6 +157,9 @@ void competition_session::reset_defaults(size_t team_count)
 {
 	current_type = -1;
 	current_id = 0;
+	last_draw_token.clear();
+	last_draw_type = -1;
+	last_draw_id = 0;
 	shown_at = 0;
 
 	round_team = static_cast<int>(team_count);
@@ -199,6 +215,9 @@ json competition_session::to_json() const
 	json j;
 	j["current_type"] = current_type;
 	j["current_id"] = current_id;
+	j["last_draw_token"] = last_draw_token;
+	j["last_draw_type"] = last_draw_type;
+	j["last_draw_id"] = last_draw_id;
 	j["shown_at"] = shown_at;
 
 	j["round_team"] = round_team;
@@ -254,6 +273,10 @@ void competition_session::apply_client_state(const json& j, size_t team_count)
 		return;
 
 	round_team = read_int(j, "round_team", round_team);
+	if (team_count > 0)
+		round_team = std::clamp(round_team, 0, static_cast<int>(team_count));
+	else
+		round_team = 0;
 	round_team_cnt = std::max(0, read_int(j, "round_team_cnt", round_team_cnt));
 	round_count = std::max(0, read_int(j, "round_count", round_count));
 	team_problems_count = std::max(0, read_int(j, "team_problems_count", team_problems_count));
@@ -330,6 +353,10 @@ void competition_session::from_json(const json& j, size_t team_count)
 	int t = read_int(j, "current_type", -1);
 	current_type = (t >= 0 && t <= 2) ? t : -1;
 	current_id = std::max(0, read_int(j, "current_id", 0));
+	last_draw_token = read_string(j, "last_draw_token", "");
+	int ldt = read_int(j, "last_draw_type", -1);
+	last_draw_type = (ldt >= 0 && ldt <= 2) ? ldt : -1;
+	last_draw_id = std::max(0, read_int(j, "last_draw_id", 0));
 	shown_at = std::max<std::int64_t>(0, read_int64(j, "shown_at", 0));
 
 	timer_started_at = std::max<std::int64_t>(0, read_int64(j, "timer_started_at", 0));
@@ -364,27 +391,179 @@ bool competition_session::update(const std::string& guid, size_t team_count,
 	return save_session_unlocked(s, guid);
 }
 
-void competition_session::clear(const std::string& guid)
+bool competition_session::pause_if_present(const std::string& guid, size_t team_count)
 {
 	if (guid.empty())
-		return;
+		return false;
 	std::lock_guard<std::mutex> lock(competition_session_mutex);
-	DeleteFileA(session_file_path(guid).c_str());
-	DeleteFileA((session_file_path(guid) + ".tmp").c_str());
+	competition_session s;
+	if (!load_session_unlocked(s, guid, team_count))
+		return true;
+
+	if (!s.timer_paused && s.timer_started_at > 0)
+	{
+		if (s.timer_duration > 0)
+		{
+			const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+			const std::int64_t elapsed = std::max<std::int64_t>(0, now - s.timer_started_at);
+			const std::int64_t rem = std::max<std::int64_t>(0, static_cast<std::int64_t>(s.timer_duration) - elapsed);
+			s.timer_remaining = static_cast<int>(rem);
+		}
+		else
+		{
+			s.timer_remaining = 0;
+		}
+		s.timer_paused = true;
+		s.timer_started_at = 0;
+	}
+	return save_session_unlocked(s, guid);
+}
+
+bool competition_session::clear(const std::string& guid)
+{
+	if (guid.empty())
+		return false;
+	std::lock_guard<std::mutex> lock(competition_session_mutex);
+	auto remove_if_present = [](const std::string& path) -> bool {
+		const std::wstring wpath = utf8_to_wide(path);
+		if (wpath.empty())
+			return false;
+		if (DeleteFileW(wpath.c_str()))
+			return true;
+		const DWORD err = GetLastError();
+		return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+	};
+	const std::string sfile = session_file_path(guid);
+	return remove_if_present(sfile) && remove_if_present(sfile + ".tmp");
+}
+
+std::string normalize_competition_guid(const std::string& guid)
+{
+	std::string out = guid;
+	for (char& ch : out)
+	{
+		if (ch >= 'a' && ch <= 'z')
+			ch = static_cast<char>(ch - 'a' + 'A');
+	}
+	return out;
 }
 
 std::shared_ptr<std::mutex> get_competition_mutex(const std::string& guid)
 {
+	const std::string key = normalize_competition_guid(guid);
 	std::lock_guard<std::mutex> map_lock(g_comp_mutex_map_lock);
-	auto& ptr = g_comp_mutexes[guid];
+	auto& ptr = g_comp_mutexes[key];
 	if (!ptr)
 		ptr = std::make_shared<std::mutex>();
 	return ptr;
 }
 
+void remove_competition_mutex(const std::string& guid)
+{
+	const std::string key = normalize_competition_guid(guid);
+	std::lock_guard<std::mutex> map_lock(g_comp_mutex_map_lock);
+	auto it = g_comp_mutexes.find(key);
+	if (it != g_comp_mutexes.end() && it->second.use_count() == 1)
+		g_comp_mutexes.erase(it);
+}
+
 namespace
 {
 	std::mutex g_comp_list_mutex;
+
+	std::vector<std::string> load_competition_list_unlocked(const std::string& filename, bool* out_ok = nullptr)
+	{
+		if (out_ok)
+			*out_ok = false;
+
+		const std::wstring wfilename = utf8_to_wide(filename);
+		if (wfilename.empty())
+			return std::vector<std::string>();
+		const DWORD attr = GetFileAttributesW(wfilename.c_str());
+		if (attr == INVALID_FILE_ATTRIBUTES)
+		{
+			const DWORD err = GetLastError();
+			std::cout << "Failed to load competition list from " << filename << std::endl;
+			if (out_ok && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND))
+				*out_ok = true;
+			return std::vector<std::string>();
+		}
+
+		std::ifstream fin(wfilename.c_str());
+		if (fin.fail())
+		{
+			std::cout << "Failed to load competition list from " << filename << std::endl;
+			return std::vector<std::string>();
+		}
+
+		json jsbuf = json::parse(fin, nullptr, false);
+		fin.close();
+		if (!jsbuf.is_object() || !jsbuf.contains("competitions") || !jsbuf["competitions"].is_array())
+		{
+			std::cout << "[WARN] Invalid competition list JSON in " << filename << std::endl;
+			return std::vector<std::string>();
+		}
+
+		std::vector<std::string> guid_list;
+		std::unordered_set<std::string> seen_upper;
+		for (const auto& item : jsbuf["competitions"])
+		{
+			if (item.is_string())
+			{
+				const std::string g = item.get<std::string>();
+				if (!is_valid_competition_guid(g))
+					continue;
+				if (seen_upper.insert(normalize_competition_guid(g)).second)
+					guid_list.push_back(g);
+			}
+		}
+
+		if (out_ok)
+			*out_ok = true;
+		return guid_list;
+	}
+
+	bool save_competition_list_unlocked(const std::string& filename, const std::vector<std::string>& guid_list)
+	{
+		create_dir_utf8("data");
+		create_dir_utf8("data/competitions");
+
+		json jsbuf;
+		jsbuf["competitions"] = guid_list;
+
+		const std::string tmp = filename + ".tmp";
+		try
+		{
+			const std::wstring wtmp = utf8_to_wide(tmp);
+			if (wtmp.empty())
+				return false;
+			std::ofstream fout;
+			fout.exceptions(std::ios::badbit | std::ios::failbit);
+			fout.open(wtmp.c_str(), std::ios::binary | std::ios::trunc);
+			fout << jsbuf.dump();
+			fout.close();
+
+			if (!move_file_replace_utf8(tmp, filename))
+			{
+				std::cout << "[ERROR] Failed to replace competition list " << filename << std::endl;
+				delete_file_utf8(tmp);
+				return false;
+			}
+			return true;
+		}
+		catch (const std::exception& e)
+		{
+			std::cout << "[ERROR] Failed to write competition list " << filename << ": " << e.what() << std::endl;
+			delete_file_utf8(tmp);
+			return false;
+		}
+		catch (...)
+		{
+			std::cout << "[ERROR] Failed to write competition list " << filename << ": unknown error" << std::endl;
+			delete_file_utf8(tmp);
+			return false;
+		}
+	}
 }
 
 bool is_valid_competition_guid(const std::string& guid)
@@ -416,70 +595,39 @@ const char* competition_status_name(competition::status s)
 	}
 }
 
-std::vector<std::string> load_competition_list(std::string filename)
+std::vector<std::string> load_competition_list(std::string filename, bool* out_ok)
 {
 	std::lock_guard<std::mutex> list_lock(g_comp_list_mutex);
-	std::ifstream fin(filename);
-	if (fin.fail())
-	{
-		std::cout << "Failed to load competition list from " << filename << std::endl;
-		return std::vector<std::string>();
-	}
-
-	json jsbuf = json::parse(fin, nullptr, false);
-	fin.close();
-	if (!jsbuf.is_object() || !jsbuf.contains("competitions") || !jsbuf["competitions"].is_array())
-	{
-		std::cout << "[WARN] Invalid competition list JSON in " << filename << std::endl;
-		return std::vector<std::string>();
-	}
-
-	std::vector<std::string> guid_list;
-	for (const auto& item : jsbuf["competitions"])
-	{
-		if (item.is_string())
-			guid_list.push_back(item.get<std::string>());
-	}
-
-	return guid_list;
+	return load_competition_list_unlocked(filename, out_ok);
 }
 
-void save_competition_list(std::string filename, const std::vector<std::string>& guid_list)
+bool save_competition_list(std::string filename, const std::vector<std::string>& guid_list)
 {
 	std::lock_guard<std::mutex> list_lock(g_comp_list_mutex);
-	CreateDirectoryA("data", NULL);
-	CreateDirectoryA("data/competitions", NULL);
-
-	json jsbuf;
-	jsbuf["competitions"] = guid_list;
-
-	const std::string tmp = filename + ".tmp";
-	try
-	{
-		std::ofstream fout;
-		fout.exceptions(std::ios::badbit | std::ios::failbit);
-		fout.open(tmp, std::ios::binary | std::ios::trunc);
-		fout << jsbuf.dump();
-		fout.close();
-
-		if (!MoveFileExA(tmp.c_str(), filename.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-		{
-			std::cout << "[ERROR] Failed to replace competition list " << filename << std::endl;
-			DeleteFileA(tmp.c_str());
-		}
-	}
-	catch (const std::exception& e)
-	{
-		std::cout << "[ERROR] Failed to write competition list " << filename << ": " << e.what() << std::endl;
-		DeleteFileA(tmp.c_str());
-	}
+	return save_competition_list_unlocked(filename, guid_list);
 }
 
-void competition::load(std::string _guid)
+bool update_competition_list(const std::string& filename, const std::function<void(std::vector<std::string>&)>& fn)
+{
+	std::lock_guard<std::mutex> list_lock(g_comp_list_mutex);
+	bool loaded_ok = false;
+	std::vector<std::string> guid_list = load_competition_list_unlocked(filename, &loaded_ok);
+	if (!loaded_ok)
+		return false;
+	if (fn)
+		fn(guid_list);
+	return save_competition_list_unlocked(filename, guid_list);
+}
+
+void competition::load(std::string _guid, bool load_problems)
 {
 	guid = _guid;
 	teams.clear();
 	team_scores.clear();
+	problems.choice_problems.clear();
+	problems.completion_problems.clear();
+	problems.info_problems.clear();
+	problems_loaded = false;
 	last_problem_type = -1;
 	last_problem_id = 0;
 
@@ -487,8 +635,11 @@ void competition::load(std::string _guid)
 		return;
 
 	std::string filename = "data/competitions/" + guid + "/competition.json";
+	const std::wstring wfilename = utf8_to_wide(filename);
+	if (wfilename.empty())
+		return;
 
-	std::ifstream fin(filename);
+	std::ifstream fin(wfilename.c_str());
 	if (fin.fail())
 	{
 		std::cout << "Failed to load competition from " << filename << std::endl;
@@ -530,66 +681,107 @@ void competition::load(std::string _guid)
 	last_problem_type = read_int(jsbuf, "last_problem_type", -1);
 	last_problem_id = read_int(jsbuf, "last_problem_id", 0);
 
-	problems.load("data/competitions/" + guid + "/problems.json");
+	problems = problem_list{};
+	problems_loaded = false;
+	problems_load_attempted = load_problems;
+	problems_load_skipped = !load_problems;
+	if (load_problems)
+		problems_loaded = problems.load("data/competitions/" + guid + "/problems.json");
 
 	if (competition_status >= status::ONGOING)
 	{
 		const std::string scores_file = "data/competitions/" + guid + "/scores.json";
-		fin.open(scores_file);
-		if (!fin.fail())
+		const std::wstring wscores = utf8_to_wide(scores_file);
+		if (!wscores.empty())
 		{
-			parse_scores_stream(fin, teams.size(), team_scores, std::cout, scores_file);
+			fin.open(wscores.c_str());
+			if (!fin.fail())
+			{
+				parse_scores_stream(fin, teams.size(), team_scores, std::cout, scores_file);
+				fin.close();
+				return;
+			}
 			fin.close();
-			return;
 		}
-		fin.close();
 	}
 
 	for (size_t i = 0; i < teams.size(); ++i)
 		team_scores.push_back(0);
 }
 
-void competition::save()
+bool competition::save(bool save_problems)
 {
 	if (!is_valid_competition_guid(guid))
-		return;
+		return false;
 
-	CreateDirectoryA("data", NULL);
-	CreateDirectoryA("data/competitions", NULL);
-	CreateDirectoryA(("data/competitions/" + guid + "/").c_str(), NULL);
-
-	json jsbuf;
-	jsbuf["name"] = name;
-	jsbuf["description"] = description;
-	jsbuf["teams"] = teams;
-	jsbuf["competition_status"] = competition_status;
-	jsbuf["choice_count"] = choice_count;
-	jsbuf["completion_count"] = completion_count;
-	jsbuf["info_count"] = info_count;
-	if (last_problem_id > 0 && last_problem_type >= 0 && last_problem_type <= 2)
-	{
-		jsbuf["last_problem_type"] = last_problem_type;
-		jsbuf["last_problem_id"] = last_problem_id;
-	}
-
-	problems.save("data/competitions/" + guid + "/problems.json");
+	create_dir_utf8("data");
+	create_dir_utf8("data/competitions");
+	create_dir_utf8("data/competitions/" + guid);
 
 	const std::string dst = "data/competitions/" + guid + "/competition.json";
 	const std::string tmp = dst + ".tmp";
+	const std::wstring wtmp = utf8_to_wide(tmp);
+	if (wtmp.empty())
+		return false;
 	try
 	{
+		json jsbuf;
+		jsbuf["name"] = name;
+		jsbuf["description"] = description;
+		jsbuf["teams"] = teams;
+		jsbuf["competition_status"] = competition_status;
+		jsbuf["choice_count"] = choice_count;
+		jsbuf["completion_count"] = completion_count;
+		jsbuf["info_count"] = info_count;
+		if (last_problem_id > 0 && last_problem_type >= 0 && last_problem_type <= 2)
+		{
+			jsbuf["last_problem_type"] = last_problem_type;
+			jsbuf["last_problem_id"] = last_problem_id;
+		}
+
+		if (save_problems)
+		{
+			if (problems_load_skipped)
+			{
+				// 仅元数据模式下跳过题库写入，避免用空列表覆盖磁盘已抽题记录。
+			}
+			else if (problems_load_attempted && !problems_loaded)
+			{
+				std::cout << "[ERROR] Refusing to overwrite problems.json for guid=" << guid
+					<< " because problems failed to load" << std::endl;
+				return false;
+			}
+			else
+			{
+				problems.save("data/competitions/" + guid + "/problems.json");
+			}
+		}
+
 		std::ofstream fout;
 		fout.exceptions(std::ios::badbit | std::ios::failbit);
-		fout.open(tmp, std::ios::binary | std::ios::trunc);
+		fout.open(wtmp.c_str(), std::ios::binary | std::ios::trunc);
 		fout << jsbuf.dump();
 		fout.close();
 
-		if (!MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-			DeleteFileA(tmp.c_str());
+		if (!move_file_replace_utf8(tmp, dst))
+		{
+			std::cout << "[ERROR] Failed to replace competition file " << dst << std::endl;
+			delete_file_utf8(tmp);
+			return false;
+		}
+		return true;
+	}
+	catch (const std::exception& e)
+	{
+		std::cout << "[ERROR] Failed to save competition guid=" << guid << ": " << e.what() << std::endl;
+		delete_file_utf8(tmp);
+		return false;
 	}
 	catch (...)
 	{
-		DeleteFileA(tmp.c_str());
+		std::cout << "[ERROR] Failed to save competition guid=" << guid << ": unknown error" << std::endl;
+		delete_file_utf8(tmp);
+		return false;
 	}
 }
 
@@ -598,44 +790,72 @@ bool competition::save_scores() const
 	if (!is_valid_competition_guid(guid))
 		return false;
 
-	CreateDirectoryA("data", NULL);
-	CreateDirectoryA("data/competitions", NULL);
-	CreateDirectoryA(("data/competitions/" + guid + "/").c_str(), NULL);
+	create_dir_utf8("data");
+	create_dir_utf8("data/competitions");
+	create_dir_utf8("data/competitions/" + guid);
 
 	const std::string dst = "data/competitions/" + guid + "/scores.json";
 	const std::string tmp = dst + ".tmp";
+	const std::wstring wtmp = utf8_to_wide(tmp);
+	if (wtmp.empty())
+		return false;
 	try
 	{
 		std::ofstream fout;
 		fout.exceptions(std::ios::badbit | std::ios::failbit);
-		fout.open(tmp, std::ios::binary | std::ios::trunc);
+		fout.open(wtmp.c_str(), std::ios::binary | std::ios::trunc);
 		for (int score : team_scores)
 			fout << score << '\n';
 		fout.close();
 
-		if (!MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		if (!move_file_replace_utf8(tmp, dst))
 		{
-			DeleteFileA(tmp.c_str());
+			delete_file_utf8(tmp);
 			return false;
 		}
 		return true;
 	}
 	catch (...)
 	{
-		DeleteFileA(tmp.c_str());
+		delete_file_utf8(tmp);
 		return false;
 	}
 }
 
 std::string competition::generate_guid()
 {
-	GUID guid;
-	CoCreateGuid(&guid);
-	char buf[64] = { 0 };
-	sprintf_s(buf, sizeof(buf),
-		"%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-		guid.Data1, guid.Data2, guid.Data3,
-		guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
-		guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
-	return std::string(buf);
+	auto format_guid_str = [](const GUID& guid) -> std::string {
+		char buf[64] = { 0 };
+		sprintf_s(buf, sizeof(buf),
+			"%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+			guid.Data1, guid.Data2, guid.Data3,
+			guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
+			guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
+		return std::string(buf);
+	};
+
+	for (int attempt = 0; attempt < 16; ++attempt)
+	{
+		GUID guid{};
+		if (FAILED(CoCreateGuid(&guid)))
+		{
+			if (!BCRYPT_SUCCESS(BCryptGenRandom(
+				nullptr,
+				reinterpret_cast<PUCHAR>(&guid),
+				static_cast<ULONG>(sizeof(guid)),
+				BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+			{
+				auto& rng = RandomGenerator::getInstance();
+				unsigned char* bytes = reinterpret_cast<unsigned char*>(&guid);
+				for (size_t i = 0; i < sizeof(guid); ++i)
+					bytes[i] = static_cast<unsigned char>(rng.getInt(0, 255));
+			}
+			guid.Data3 = static_cast<unsigned short>((guid.Data3 & 0x0FFF) | 0x4000);
+			guid.Data4[0] = static_cast<unsigned char>((guid.Data4[0] & 0x3F) | 0x80);
+		}
+		const std::string candidate = format_guid_str(guid);
+		if (!path_exists_utf8("data/competitions/" + candidate))
+			return candidate;
+	}
+	return {};
 }

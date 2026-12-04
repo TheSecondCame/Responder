@@ -61,18 +61,25 @@ namespace
 	HWND g_btn_copy_local = nullptr;
 	HWND g_btn_copy_lan = nullptr;
 	HWND g_btn_copy_pin = nullptr;
+	HWND g_btn_reset_auth = nullptr;
 	HWND g_btn_convert = nullptr;
 	HWND g_btn_merge = nullptr;
 	HWND g_btn_dedup = nullptr;
 	HWND g_btn_backup = nullptr;
+	HWND g_btn_restore = nullptr;
 	HWND g_btn_browser = nullptr;
 
 	std::thread g_op_thread;
+	std::thread g_server_thread;
+	std::thread g_stop_thread;
 	bool g_close_pending = false;
 	std::atomic<bool> g_op_running{ false };
 	std::atomic<bool> g_stopping{ false };
 	std::atomic<bool> g_starting{ false };
 	std::string g_last_shown_pin;
+	std::string g_cached_lan_ip;
+	bool g_was_running = false;
+	ULONGLONG g_last_ip_refresh_ms = 0;
 	int g_status_kind = -1; // 0=离线 1=在线 2=过渡 3=错误
 	std::wstring g_status_text;
 	ULONGLONG g_copy_feedback_until[3] = { 0, 0, 0 };
@@ -98,13 +105,37 @@ namespace
 		InvalidateRect(GetDlgItem(hwnd, btnId), nullptr, FALSE);
 	}
 
+	void SetTextIfChanged(HWND ctrl, const std::wstring& text)
+	{
+		if (ctrl && GetText(ctrl) != text)
+			SetText(ctrl, text);
+	}
+
+	void ReapFinishedServerThreads()
+	{
+		if (!g_starting && g_server_thread.joinable())
+			g_server_thread.join();
+		if (!g_stopping && g_stop_thread.joinable())
+			g_stop_thread.join();
+	}
+
 	void AppendLog(const std::wstring& line)
 	{
 		if (!g_log) return;
+		int len = GetWindowTextLengthW(g_log);
+		if (len > 180000)
+		{
+			const int cutTarget = len - 120000;
+			const int cutLine = static_cast<int>(SendMessageW(g_log, EM_LINEFROMCHAR, static_cast<WPARAM>(cutTarget), 0));
+			int cutPos = static_cast<int>(SendMessageW(g_log, EM_LINEINDEX, static_cast<WPARAM>(cutLine + 1), 0));
+			if (cutPos <= 0 || cutPos > len) cutPos = cutTarget;
+			SendMessageW(g_log, EM_SETSEL, 0, cutPos);
+			SendMessageW(g_log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
+			len = GetWindowTextLengthW(g_log);
+		}
 		DWORD start = 0, end = 0;
 		const int firstLine = static_cast<int>(SendMessageW(g_log, EM_GETFIRSTVISIBLELINE, 0, 0));
 		if (!followLog) SendMessageW(g_log, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
-		int len = GetWindowTextLengthW(g_log);
 		SendMessageW(g_log, EM_SETSEL, static_cast<WPARAM>(len), static_cast<LPARAM>(len));
 		std::wstring text = line + L"\r\n";
 		SendMessageW(g_log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
@@ -182,6 +213,7 @@ namespace
 			selectId = visibleQuestions[static_cast<size_t>(selected)].id;
 		}
 		int used = 0;
+		bool bankHealthy = true;
 		bool redraw = IsWindowVisible(list) != FALSE;
 		if (redraw) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
 		ListView_DeleteAllItems(list);
@@ -219,6 +251,7 @@ namespace
 		};
 		{
 			std::lock_guard lock(problem_bank_mutex);
+			bankHealthy = pl.integrity_ok;
 			append(0, pl.choice_problems);
 			append(1, pl.completion_problems);
 			append(2, pl.info_problems);
@@ -228,6 +261,11 @@ namespace
 			FitBankColumns(list);
 			SendMessageW(list, WM_SETREDRAW, TRUE, 0);
 			RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+		}
+		if (!bankHealthy)
+		{
+			SetText(g_stats, L"题库存在损坏或缺失条目（维护模式）：请点击「从备份恢复」或重新转换题库。");
+			return;
 		}
 		if (!query.empty() && visibleQuestions.empty())
 		{
@@ -251,6 +289,50 @@ namespace
 			int row = ListView_GetNextItem(GetDlgItem(hwnd, BankList), -1, LVNI_SELECTED);
 			if (row < 0 || static_cast<size_t>(row) >= visibleQuestions.size()) return;
 			original = visibleQuestions[static_cast<size_t>(row)];
+
+			bool is_used = false;
+			bool owned = false;
+			bool bank_healthy = true;
+			std::string owner_name;
+			{
+				std::lock_guard<std::mutex> lock(problem_bank_mutex);
+				bank_healthy = pl.integrity_ok;
+				auto check_used = [&](const auto& vec) {
+					const size_t idx = bank_ops::find_problem_entry_index(vec, original.id);
+					return idx != std::string::npos && vec[idx].second != 0;
+				};
+				if (original.type == 0) is_used = check_used(pl.choice_problems);
+				else if (original.type == 1) is_used = check_used(pl.completion_problems);
+				else if (original.type == 2) is_used = check_used(pl.info_problems);
+				if (is_used)
+					owned = g_bank_service.is_problem_owned_by_any_competition_unlocked(original.type, original.id, &owner_name);
+			}
+			if (!bank_healthy)
+			{
+				MessageBoxW(hwnd, L"当前题库处于维护模式（启动或加载检测到损坏条目），请先点击「从备份恢复」或「转换题库」修复后再编辑。", L"题库管理", MB_ICONWARNING);
+				return;
+			}
+			if (is_used)
+			{
+				if (owned)
+				{
+					std::wstring msg = L"该题目当前正在被比赛「" + ToWide(owner_name)
+						+ L"」占用。直接修改会导致比赛结束归还核验失败，请先删除对应比赛并归还题目后再编辑。";
+					MessageBoxW(hwnd, msg.c_str(), L"题库管理", MB_ICONWARNING);
+					return;
+				}
+				const int choice = MessageBoxW(hwnd,
+					L"该题目当前被标记为「已用」，但未关联任何现存比赛（可能因删除比赛时未勾选归还题目）。\n\n是否先将其重置为「未用」状态再继续编辑？",
+					L"释放题目占用", MB_ICONQUESTION | MB_YESNO);
+				if (choice != IDYES)
+					return;
+				std::lock_guard<std::mutex> lock(problem_bank_mutex);
+				if (!g_bank_service.release_single_used_unlocked(original.type, original.id, pl, pl_unused, std::cout))
+				{
+					MessageBoxW(hwnd, L"无法释放占用标记，请刷新后重试。", L"题库管理", MB_ICONERROR);
+					return;
+				}
+			}
 		}
 
 		QuestionDialogResult res = ShowQuestionDialog(hwnd, adding, original, g_bank_service, pl, pl_unused);
@@ -276,6 +358,7 @@ namespace
 		EnableWindow(g_btn_merge, enabled);
 		EnableWindow(g_btn_dedup, enabled);
 		EnableWindow(g_btn_backup, enabled);
+		EnableWindow(g_btn_restore, enabled);
 		HWND hwnd = GetParent(g_btn_backup);
 		EnableWindow(GetDlgItem(hwnd, BankAdd), enabled);
 		EnableWindow(GetDlgItem(hwnd, BankFilter), enabled);
@@ -302,14 +385,20 @@ namespace
 		return ToUtf8(buf);
 	}
 
-	bool StageUploadFile(const std::string& src)
+	bool StageUploadFile(const std::string& src, std::string& out_staged_path)
 	{
-		CreateDirectoryA("data", NULL);
-		CreateDirectoryA(g_bank_service.paths().upload_dir.c_str(), NULL);
-		return StageProblemUpload(std::filesystem::path(ToWide(src)), g_bank_service.paths().upload_file);
+		std::error_code dir_ec;
+		std::filesystem::create_directories(std::filesystem::path(ToWide(g_bank_service.paths().upload_dir)), dir_ec);
+		out_staged_path = g_bank_service.make_unique_upload_path("gui");
+		const std::filesystem::path dest_path(ToWide(out_staged_path));
+		if (StageProblemUpload(std::filesystem::path(ToWide(src)), dest_path))
+			return true;
+		std::filesystem::remove(dest_path, dir_ec);
+		out_staged_path.clear();
+		return false;
 	}
 
-	void RunProblemOperation(int op, HWND hwnd)
+	void RunProblemOperation(int op, HWND hwnd, std::string staged_upload_file)
 	{
 		struct OpDoneNotifier
 		{
@@ -321,6 +410,21 @@ namespace
 			}
 		} done{ hwnd };
 
+		struct StagedCleanup
+		{
+			std::string* path = nullptr;
+			~StagedCleanup()
+			{
+				if (path && !path->empty())
+				{
+					std::error_code ec;
+					const std::filesystem::path p(ToWide(*path));
+					if (std::filesystem::exists(p, ec) && !std::filesystem::remove(p, ec))
+						std::cout << "警告：无法删除题库暂存文件 " << *path << std::endl;
+				}
+			}
+		} cleanup{ &staged_upload_file };
+
 		std::lock_guard bank_lock(problem_bank_mutex);
 
 		try
@@ -331,13 +435,15 @@ namespace
 			else if (op == IDC_BTN_DEDUP)
 				res = g_bank_service.run_dedup_unlocked(pl, pl_unused, std::cout);
 			else if (op == IDC_BTN_CONVERT)
-				res = g_bank_service.run_convert_unlocked(g_bank_service.paths().upload_file, pl, pl_unused, std::cout);
+				res = g_bank_service.run_convert_unlocked(staged_upload_file, pl, pl_unused, std::cout);
 			else if (op == IDC_BTN_MERGE)
-				res = g_bank_service.run_merge_unlocked(g_bank_service.paths().upload_file, pl, pl_unused, std::cout);
+				res = g_bank_service.run_merge_unlocked(staged_upload_file, pl, pl_unused, std::cout);
+			else if (op == IDC_BTN_RESTORE)
+				res = g_bank_service.run_restore_unlocked(pl, pl_unused, std::cout);
 
 			if (!res.ok)
 				std::cout << res.summary << std::endl;
-			else if (op == IDC_BTN_DEDUP)
+			else if (op == IDC_BTN_DEDUP || op == IDC_BTN_RESTORE)
 				std::cout << res.summary << std::endl;
 		}
 		catch (const std::exception& e)
@@ -349,35 +455,44 @@ namespace
 			std::cout << "发生未知异常。" << std::endl;
 		}
 
-		const std::string& upload_file = g_bank_service.paths().upload_file;
-		if ((op == IDC_BTN_CONVERT || op == IDC_BTN_MERGE) && remove(upload_file.c_str()) != 0)
-			std::cout << "警告：无法删除题库暂存文件 " << upload_file << std::endl;
 		std::cout << "=== 操作结束 ===" << std::endl;
 	}
 
 	void ApplyServerState(HWND hwnd)
 	{
 		bool running = server_core::is_running();
-		EnableWindow(GetDlgItem(hwnd, MatchOpen), running);
+		EnableWindow(GetDlgItem(hwnd, MatchOpen), running && !g_close_pending);
 
 		int nextKind = 0;
 		std::wstring nextStatusText = L"服务未启动";
+		std::wstring nextHint = L"点击「上线」后，前端电脑即可连接。";
+		const ULONGLONG now = GetTickCount64();
+
 		if (running)
 		{
 			nextKind = 1;
 			nextStatusText = L"服务运行中";
 			EnableWindow(g_btn_start, FALSE);
-			EnableWindow(g_btn_stop, TRUE);
-			EnableWindow(g_btn_browser, TRUE);
+			EnableWindow(g_btn_stop, (!g_stopping && !g_close_pending) ? TRUE : FALSE);
+			EnableWindow(g_btn_browser, !g_close_pending ? TRUE : FALSE);
 
-			std::string ip = get_first_ip();
-			std::wstring localUrl = L"http://127.0.0.1:" + std::to_wstring(server_core::PORT);
+			if (!g_was_running || now - g_last_ip_refresh_ms >= 5000)
+			{
+				g_cached_lan_ip = get_first_ip();
+				g_last_ip_refresh_ms = now;
+				g_was_running = true;
+			}
+			const std::string& ip = g_cached_lan_ip;
+			const int active_port = server_core::port();
+			std::wstring localUrl = L"http://127.0.0.1:" + std::to_wstring(active_port);
 			std::wstring lanUrl = ip.empty()
 				? L"未检测到局域网地址"
-				: L"http://" + ToWide(ip) + L":" + std::to_wstring(server_core::PORT);
-			if (GetText(g_url_local) != localUrl) SetText(g_url_local, localUrl);
-			if (GetText(g_url_lan) != lanUrl) SetText(g_url_lan, lanUrl);
-			SetText(g_hint, L"前端电脑可通过局域网地址和登录 PIN 进入比赛。");
+				: L"http://" + ToWide(ip) + L":" + std::to_wstring(active_port);
+			SetTextIfChanged(g_url_local, localUrl);
+			SetTextIfChanged(g_url_lan, lanUrl);
+			nextHint = g_close_pending
+				? L"正在等待服务与后台任务完成后退出…"
+				: L"前端电脑可通过局域网地址和登录 PIN 进入比赛。";
 
 			std::string currentPin;
 			{
@@ -385,27 +500,31 @@ namespace
 				currentPin = authentic_pin;
 			}
 
-			EnableWindow(g_btn_copy_local, TRUE);
-			EnableWindow(g_btn_copy_lan, !ip.empty());
-			EnableWindow(g_btn_copy_pin, !currentPin.empty());
+			EnableWindow(g_btn_copy_local, !g_close_pending);
+			EnableWindow(g_btn_copy_lan, !g_close_pending && !ip.empty());
+			EnableWindow(g_btn_copy_pin, !g_close_pending && !currentPin.empty());
+			EnableWindow(g_btn_reset_auth, !g_close_pending);
 
 			if (g_last_shown_pin != currentPin)
 			{
 				g_last_shown_pin = currentPin;
-				SetText(g_pin, ToWide(g_last_shown_pin));
+				SetTextIfChanged(g_pin, ToWide(g_last_shown_pin));
 			}
 		}
 		else
 		{
-			EnableWindow(g_btn_start, g_close_pending ? FALSE : TRUE);
+			g_was_running = false;
+			g_cached_lan_ip.clear();
+			EnableWindow(g_btn_start, (!g_close_pending && !g_starting && !g_stopping) ? TRUE : FALSE);
 			EnableWindow(g_btn_stop, FALSE);
 			EnableWindow(g_btn_browser, FALSE);
 			EnableWindow(g_btn_copy_local, FALSE);
 			EnableWindow(g_btn_copy_lan, FALSE);
 			EnableWindow(g_btn_copy_pin, FALSE);
-			if (GetText(g_url_local) != L"—") SetText(g_url_local, L"—");
-			if (GetText(g_url_lan) != L"—") SetText(g_url_lan, L"—");
-			if (GetText(g_pin) != L"—") SetText(g_pin, L"—");
+			EnableWindow(g_btn_reset_auth, !g_close_pending);
+			SetTextIfChanged(g_url_local, L"—");
+			SetTextIfChanged(g_url_lan, L"—");
+			SetTextIfChanged(g_pin, L"—");
 			g_last_shown_pin.clear();
 
 			std::string err = server_core::last_error();
@@ -413,33 +532,35 @@ namespace
 			{
 				nextKind = 2;
 				nextStatusText = L"正在退出…";
-				SetText(g_hint, L"正在等待当前题库操作完成后退出…");
-			}
-			else if (!err.empty())
-			{
-				nextKind = 3;
-				nextStatusText = L"启动失败";
-				SetText(g_hint, ToWide(err));
+				nextHint = L"正在等待服务与后台任务完成后退出…";
 			}
 			else if (g_stopping)
 			{
 				nextKind = 2;
 				nextStatusText = L"正在下线…";
-				SetText(g_hint, L"正在下线…");
+				nextHint = L"正在下线…";
 			}
-			else if (g_starting)
+			else if (g_starting && !g_stopping && !g_close_pending)
 			{
 				nextKind = 2;
 				nextStatusText = L"正在上线…";
-				SetText(g_hint, L"正在上线…");
+				nextHint = L"正在上线…";
+			}
+			else if (!err.empty())
+			{
+				nextKind = 3;
+				nextStatusText = L"启动失败";
+				nextHint = ToWide(err);
 			}
 			else
 			{
 				nextKind = 0;
 				nextStatusText = L"服务未启动";
-				SetText(g_hint, L"点击「上线」后，前端电脑即可连接。");
+				nextHint = L"点击「上线」后，前端电脑即可连接。";
 			}
 		}
+
+		SetTextIfChanged(g_hint, nextHint);
 
 		if (g_status_kind != nextKind || g_status_text != nextStatusText)
 		{
@@ -449,7 +570,6 @@ namespace
 			InvalidateRect(g_status, nullptr, FALSE);
 		}
 
-		const ULONGLONG now = GetTickCount64();
 		const int copyIds[3] = { IDC_BTN_COPY_LOCAL, IDC_BTN_COPY_LAN, IDC_BTN_COPY_PIN };
 		const wchar_t* copyLabels[3] = { L"复制", L"复制地址", L"复制 PIN" };
 		for (int i = 0; i < 3; ++i)
@@ -464,31 +584,71 @@ namespace
 		}
 	}
 
-	void DoStart(HWND)
+	void DoStart(HWND hwnd)
 	{
-		if (server_core::is_running() || g_starting)
+		if (server_core::is_running() || g_starting || g_stopping || g_close_pending)
 			return;
 
+		ReapFinishedServerThreads();
+		if (g_server_thread.joinable() || g_stop_thread.joinable())
+			return;
+
+		server_core::prepare_start();
 		g_starting = true;
-		g_stopping = false;
-		SetText(g_hint, L"正在上线…");
+		ApplyServerState(hwnd);
 		AppendLog(L"=== 正在启动服务 ===");
 
-		std::thread([]() {
-			server_core::start();
+		try
+		{
+			g_server_thread = std::thread([hwnd]() {
+				server_core::start();
+				g_starting = false;
+				if (hwnd) PostMessageW(hwnd, WM_APP_SERVER_STATE, 0, 0);
+			});
+		}
+		catch (const std::exception& e)
+		{
 			g_starting = false;
-		}).detach();
+			AppendLog(L"启动服务线程失败：" + ToWide(e.what()));
+			ApplyServerState(hwnd);
+		}
 	}
 
-	void DoStop()
+	void DoStop(HWND hwnd)
 	{
 		if (g_stopping) return;
+		if (g_stop_thread.joinable())
+			g_stop_thread.join();
 		g_stopping = true;
+		ApplyServerState(hwnd);
 		AppendLog(L"=== 正在停止服务 ===");
-		std::thread([]() {
-			server_core::stop();
+		try
+		{
+			g_stop_thread = std::thread([hwnd]() {
+				server_core::stop();
+				g_stopping = false;
+				if (hwnd) PostMessageW(hwnd, WM_APP_SERVER_STATE, 0, 0);
+			});
+		}
+		catch (const std::exception& e)
+		{
 			g_stopping = false;
-		}).detach();
+			AppendLog(L"停止服务线程失败：" + ToWide(e.what()));
+			server_core::stop();
+			ApplyServerState(hwnd);
+		}
+	}
+
+	void TryFinalizeClose(HWND hwnd)
+	{
+		if (!g_close_pending)
+			return;
+		if (g_op_running || g_starting || g_stopping || server_core::is_running())
+			return;
+		if (g_op_thread.joinable()) g_op_thread.join();
+		if (g_stop_thread.joinable()) g_stop_thread.join();
+		if (g_server_thread.joinable()) g_server_thread.join();
+		DestroyWindow(hwnd);
 	}
 
 	void RefreshMatches(HWND hwnd)
@@ -498,16 +658,34 @@ namespace
 		int count = 0, failed = 0;
 		try
 		{
-			for (const auto& guid : load_competition_list("data/competitions/list.json"))
+			std::vector<std::string> seen_upper;
+			for (const auto& raw_guid : load_competition_list("data/competitions/list.json"))
 			{
-				if (!is_valid_competition_guid(guid))
+				if (!is_valid_competition_guid(raw_guid))
 				{
 					++failed;
 					continue;
 				}
-				std::ifstream input("data/competitions/" + guid + "/competition.json");
-				auto record = json::parse(input, nullptr, false);
-				if (!record.is_object() || !record.contains("name") || !record["name"].is_string())
+				const std::string guid = normalize_competition_guid(raw_guid);
+				if (std::find(seen_upper.begin(), seen_upper.end(), guid) != seen_upper.end())
+					continue;
+				seen_upper.push_back(guid);
+				const std::string comp_path = "data/competitions/" + guid + "/competition.json";
+				if (!file_exists_utf8(comp_path))
+				{
+					++failed;
+					continue;
+				}
+				json record;
+				{
+					auto comp_mutex = get_competition_mutex(guid);
+					std::lock_guard<std::mutex> comp_lock(*comp_mutex);
+					std::ifstream input(comp_path);
+					record = json::parse(input, nullptr, false);
+				}
+				if (!record.is_object()
+					|| !record.contains("name") || !record["name"].is_string() || record["name"].get<std::string>().empty()
+					|| !record.contains("teams") || !record["teams"].is_array() || record["teams"].empty())
 				{
 					++failed;
 					continue;
@@ -579,9 +757,10 @@ namespace
 		place(IDC_BTN_COPY_LAN, rightEdge - 90, 181, 90, 32, service);
 
 		place(IDC_STATIC_PIN, x, 231, 84, 28, service);
-		g_box_pin = { S(x + 90), S(224), S(rightEdge - 98), S(266) };
-		place(IDC_LOGIN_PIN, x + 100, 230, (std::max)(60, inner - 90 - 98 - 20), 29, service);
-		place(IDC_BTN_COPY_PIN, rightEdge - 90, 229, 90, 32, service);
+		g_box_pin = { S(x + 90), S(224), S(rightEdge - 194), S(266) };
+		place(IDC_LOGIN_PIN, x + 100, 230, (std::max)(60, inner - 90 - 194 - 20), 29, service);
+		place(IDC_BTN_COPY_PIN, rightEdge - 186, 229, 88, 32, service);
+		place(IDC_BTN_RESET_AUTH, rightEdge - 90, 229, 90, 32, service);
 		place(IDC_HINT, x, 282, inner, 24, service);
 
 		// 题库管理卡片
@@ -597,8 +776,10 @@ namespace
 		place(BankList, x + 3, 183, (std::max)(60, inner - 6), (std::max)(40, h - 344), problems);
 		if (problems) FitBankColumns(GetDlgItem(hwnd, BankList));
 		place(IDC_STATS, x, h - 150, inner, 24, problems);
-		for (int i = 0; i < 4; ++i)
-			place(IDC_BTN_CONVERT + i, x + i * (inner + 8) / 4, h - 114, (inner - 24) / 4, 34, problems);
+		const int gap = 8;
+		const int btnW = (std::max)(60, (inner - gap * 4) / 5);
+		for (int i = 0; i < 5; ++i)
+			place(IDC_BTN_CONVERT + i, x + i * (btnW + gap), h - 114, (i == 4) ? (inner - 4 * (btnW + gap)) : btnW, 34, problems);
 		place(IDC_STATIC_PB2, x, h - 71, inner, 38, problems);
 
 		// 日志卡片
@@ -636,11 +817,11 @@ namespace
 		static const int titleIds[] = { Brand, IDC_TITLE };
 		static const int sectIds[]  = { MatchTitle, SettingsTitle, IDC_STATIC_SVC, IDC_STATIC_PB1, IDC_STATIC_LOG };
 		static const int smallIds[] = { BrandCaption, MatchHint, SettingsHint, IDC_STATUS, IDC_BTN_COPY_LOCAL,
-			IDC_BTN_COPY_LAN, IDC_BTN_COPY_PIN, IDC_HINT, BankClearSearch, IDC_STATIC_PB2 };
+			IDC_BTN_COPY_LAN, IDC_BTN_COPY_PIN, IDC_BTN_RESET_AUTH, IDC_HINT, BankClearSearch, IDC_STATIC_PB2 };
 		static const int uiIds[]    = { NavService, NavProblems, NavMatches, NavSettings, MatchOpen, MatchRefresh,
 			MatchList, AutoScroll, IDC_STATIC_URL1, IDC_STATIC_URL2, IDC_STATIC_PIN, IDC_BTN_START, IDC_BTN_STOP,
 			IDC_BTN_BROWSER, BankSearchLabel, BankSearch, BankFilter, BankEdit, BankAdd, BankList,
-			IDC_BTN_CONVERT, IDC_BTN_MERGE, IDC_BTN_DEDUP, IDC_BTN_BACKUP };
+			IDC_BTN_CONVERT, IDC_BTN_MERGE, IDC_BTN_DEDUP, IDC_BTN_BACKUP, IDC_BTN_RESTORE };
 		static const int monoIds[]  = { IDC_URL_LOCAL, IDC_URL_LAN, IDC_LOG };
 		static const int statIds[]  = { IDC_STATS };
 		static const int pinIds[]   = { IDC_LOGIN_PIN };
@@ -793,6 +974,7 @@ namespace
 			g_btn_copy_local = Mk(hwnd, L"BUTTON", L"复制", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_COPY_LOCAL, fonts.smallFont);
 			g_btn_copy_lan = Mk(hwnd, L"BUTTON", L"复制地址", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_COPY_LAN, fonts.smallFont);
 			g_btn_copy_pin = Mk(hwnd, L"BUTTON", L"复制 PIN", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_COPY_PIN, fonts.smallFont);
+			g_btn_reset_auth = Mk(hwnd, L"BUTTON", L"重置 PIN", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_RESET_AUTH, fonts.smallFont);
 
 			g_hint = Mk(hwnd, L"STATIC", L"点击「上线」后，前端电脑即可连接。", SS_LEFT, 0, 0, 0, 0, IDC_HINT, fonts.smallFont);
 
@@ -832,15 +1014,18 @@ namespace
 			g_btn_merge = Mk(hwnd, L"BUTTON", L"合并题库…", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_MERGE, fonts.ui);
 			g_btn_dedup = Mk(hwnd, L"BUTTON", L"去除重复题", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_DEDUP, fonts.ui);
 			g_btn_backup = Mk(hwnd, L"BUTTON", L"立即备份", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_BACKUP, fonts.ui);
+			g_btn_restore = Mk(hwnd, L"BUTTON", L"从备份恢复", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_RESTORE, fonts.ui);
 
 			// ---- 日志卡片 ----
 			Mk(hwnd, L"STATIC", L"运行日志", SS_LEFT, 0, 0, 0, 0, IDC_STATIC_LOG, fonts.sect);
 			g_log = Mk(hwnd, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | ES_LEFT,
 				0, 0, 0, 0, IDC_LOG, fonts.mono);
+			SendMessageW(g_log, EM_SETLIMITTEXT, 262144, 0);
 
 			LayoutControls(hwnd);
 			ApplyServerState(hwnd);
 			AppendLog(L"Responder 管理程序已启动。");
+			SetTimer(hwnd, kUiRefreshTimerId, 150, nullptr);
 			return 0;
 		}
 
@@ -857,9 +1042,10 @@ namespace
 			UINT dpi = HIWORD(wp);
 			if (dpi == 0) dpi = GetWindowDpi(hwnd);
 			SetDpiScale(dpi / 96.0);
-			DestroyFonts();
+			GuiFonts oldFonts = Fonts();
 			CreateFonts();
 			ApplyFonts(hwnd);
+			DestroyFontSet(oldFonts);
 			UpdateWindowIcons(hwnd, dpi);
 			if (const RECT* rc = reinterpret_cast<const RECT*>(lp))
 			{
@@ -996,6 +1182,7 @@ namespace
 			int id = LOWORD(wp);
 			if (id >= NavService && id <= NavSettings && HIWORD(wp) == BN_CLICKED)
 			{
+				if (g_close_pending) return 0;
 				currentPage = id;
 				SetText(GetDlgItem(hwnd, IDC_TITLE), pageNames[id - NavService]);
 				if (id == NavMatches) RefreshMatches(hwnd);
@@ -1008,6 +1195,7 @@ namespace
 			{
 			case BankAdd:
 			case BankEdit:
+				if (HIWORD(wp) != BN_CLICKED) return 0;
 				OpenQuestion(hwnd, id == BankAdd);
 				return 0;
 			case BankFilter:
@@ -1030,13 +1218,18 @@ namespace
 					InvalidateRect(hwnd, &g_box_search, FALSE);
 				}
 				if (HIWORD(wp) == EN_CHANGE && currentPage == NavProblems && !g_op_running && !g_close_pending)
-					RefreshBank(hwnd);
+					SetTimer(hwnd, kSearchDebounceTimerId, 150, nullptr);
 				return 0;
 			case BankClearSearch:
+				if (HIWORD(wp) != BN_CLICKED) return 0;
+				KillTimer(hwnd, kSearchDebounceTimerId);
 				SetDlgItemTextW(hwnd, BankSearch, L"");
 				SetFocus(GetDlgItem(hwnd, BankSearch));
+				if (currentPage == NavProblems && !g_op_running && !g_close_pending)
+					RefreshBank(hwnd);
 				return 0;
 			case MatchRefresh:
+				if (HIWORD(wp) != BN_CLICKED) return 0;
 				RefreshMatches(hwnd);
 				return 0;
 			case AutoScroll:
@@ -1048,27 +1241,46 @@ namespace
 				}
 				return 0;
 			case IDC_BTN_START:
-				if (!g_close_pending) DoStart(hwnd);
+				if (HIWORD(wp) == BN_CLICKED && !g_close_pending) DoStart(hwnd);
 				return 0;
 			case IDC_BTN_STOP:
-				if (!g_close_pending) DoStop();
+				if (HIWORD(wp) == BN_CLICKED && !g_close_pending) DoStop(hwnd);
 				return 0;
 			case IDC_BTN_COPY_LOCAL:
-				if (CopyTextToClipboard(hwnd, GetText(g_url_local)))
+				if (HIWORD(wp) == BN_CLICKED && CopyTextToClipboard(hwnd, GetText(g_url_local)))
 					TriggerCopyFeedback(hwnd, 0, IDC_BTN_COPY_LOCAL);
 				return 0;
 			case IDC_BTN_COPY_LAN:
-				if (CopyTextToClipboard(hwnd, GetText(g_url_lan)))
+				if (HIWORD(wp) == BN_CLICKED && CopyTextToClipboard(hwnd, GetText(g_url_lan)))
 					TriggerCopyFeedback(hwnd, 1, IDC_BTN_COPY_LAN);
 				return 0;
 			case IDC_BTN_COPY_PIN:
-				if (CopyTextToClipboard(hwnd, GetText(g_pin)))
+				if (HIWORD(wp) == BN_CLICKED && CopyTextToClipboard(hwnd, GetText(g_pin)))
 					TriggerCopyFeedback(hwnd, 2, IDC_BTN_COPY_PIN);
+				return 0;
+			case IDC_BTN_RESET_AUTH:
+				if (HIWORD(wp) == BN_CLICKED && !g_close_pending)
+				{
+					auth::revoke_all_sessions();
+					auth::reset_login_rate_limit();
+					std::string new_pin;
+					{
+						std::lock_guard<std::mutex> pin_lock(authentic_pin_mutex);
+						authentic_pin = generate_random_token(6, "0123456789");
+						new_pin = authentic_pin;
+					}
+					std::cout << "[Auth] Admin reset PIN, revoked all sessions, and cleared login rate limits." << std::endl;
+					logging::write_console_only("New PIN code: " + new_pin);
+					g_last_shown_pin.clear();
+					ApplyServerState(hwnd);
+					AppendLog(L"已重置登录 PIN，并强制下线所有已登录浏览器会话及解除登录锁定。");
+				}
 				return 0;
 			case MatchOpen:
 			case IDC_BTN_BROWSER:
 			{
-				std::wstring url = L"http://127.0.0.1:" + std::to_wstring(server_core::PORT);
+				if (HIWORD(wp) != BN_CLICKED) return 0;
+				std::wstring url = L"http://127.0.0.1:" + std::to_wstring(server_core::port());
 				if (id == MatchOpen) url += L"/main";
 				ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 				return 0;
@@ -1076,40 +1288,108 @@ namespace
 			case IDC_BTN_CONVERT:
 			case IDC_BTN_MERGE:
 			{
-				if (g_op_running || g_close_pending) return 0;
+				if (HIWORD(wp) != BN_CLICKED || g_op_running || g_close_pending) return 0;
 				std::string file = PickTextFile(hwnd);
 				if (file.empty()) return 0;
-				if (!StageUploadFile(file))
+				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
+				std::string staged_file;
+				if (!StageUploadFile(file, staged_file))
 				{
-					MessageBoxW(hwnd, L"无法复制题库文件。请选择可读取的源文件，并避开程序的 upload.txt 暂存文件。", L"错误", MB_ICONERROR);
+					MessageBoxW(hwnd, L"无法复制题库文件。请选择可读取的源文件，并确保磁盘可写。", L"错误", MB_ICONERROR);
 					return 0;
 				}
+				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
 				if (g_op_thread.joinable()) g_op_thread.join();
 				g_op_running = true;
 				SetOperationButtonsEnabled(FALSE);
 				AppendLog(L"已载入文件：" + ToWide(file));
-				g_op_thread = std::thread(RunProblemOperation, id, hwnd);
+				try
+				{
+					g_op_thread = std::thread(RunProblemOperation, id, hwnd, std::move(staged_file));
+				}
+				catch (const std::exception& e)
+				{
+					g_op_running = false;
+					SetOperationButtonsEnabled(TRUE);
+					AppendLog(L"启动题库操作线程失败：" + ToWide(e.what()));
+				}
 				return 0;
 			}
 			case IDC_BTN_DEDUP:
 			case IDC_BTN_BACKUP:
+			case IDC_BTN_RESTORE:
 			{
-				if (g_op_running || g_close_pending) return 0;
+				if (HIWORD(wp) != BN_CLICKED || g_op_running || g_close_pending) return 0;
 				if (id == IDC_BTN_DEDUP)
 				{
 					if (MessageBoxW(hwnd,
-						L"将对当前题库去除重复题并重新编号。\n操作前会自动备份到 data\\problems_backup\\。\n\n确定继续？",
+						L"将对当前题库去除重复题并重新编号。\n校验通过后会自动备份到 data\\problems_backup\\。\n\n确定继续？",
 						L"确认", MB_ICONQUESTION | MB_YESNO) != IDYES)
 						return 0;
 				}
-				if (g_op_running || g_close_pending) return 0;
+				if (id == IDC_BTN_RESTORE)
+				{
+					if (MessageBoxW(hwnd,
+						L"将使用最新的有效备份恢复当前题库（data\\problems_backup\\ 或历史快照）。\n\n确定继续？",
+						L"确认从备份恢复", MB_ICONWARNING | MB_YESNO) != IDYES)
+						return 0;
+				}
+				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
 				if (g_op_thread.joinable()) g_op_thread.join();
 				g_op_running = true;
 				SetOperationButtonsEnabled(FALSE);
-				g_op_thread = std::thread(RunProblemOperation, id, hwnd);
+				try
+				{
+					g_op_thread = std::thread(RunProblemOperation, id, hwnd, std::string{});
+				}
+				catch (const std::exception& e)
+				{
+					g_op_running = false;
+					SetOperationButtonsEnabled(TRUE);
+					AppendLog(L"启动题库操作线程失败：" + ToWide(e.what()));
+				}
 				return 0;
 			}
 			}
+			return 0;
+		}
+
+		case WM_TIMER:
+		{
+			if (wp == kSearchDebounceTimerId)
+			{
+				KillTimer(hwnd, kSearchDebounceTimerId);
+				if (currentPage == NavProblems && !g_op_running && !g_close_pending)
+					RefreshBank(hwnd);
+				return 0;
+			}
+			if (wp == kUiRefreshTimerId)
+			{
+				DrainLogToWindow();
+				ReapFinishedServerThreads();
+				ApplyServerState(hwnd);
+				if (!g_op_running)
+				{
+					if (g_op_thread.joinable())
+						g_op_thread.join();
+					if (!g_close_pending && !IsWindowEnabled(g_btn_backup))
+					{
+						SetOperationButtonsEnabled(TRUE);
+						if (currentPage == NavProblems) RefreshBank(hwnd);
+					}
+				}
+				TryFinalizeClose(hwnd);
+				return 0;
+			}
+			break;
+		}
+
+		case WM_APP_SERVER_STATE:
+		{
+			DrainLogToWindow();
+			ReapFinishedServerThreads();
+			ApplyServerState(hwnd);
+			TryFinalizeClose(hwnd);
 			return 0;
 		}
 
@@ -1122,7 +1402,7 @@ namespace
 				DrainLogToWindow();
 				if (g_close_pending)
 				{
-					DestroyWindow(hwnd);
+					TryFinalizeClose(hwnd);
 					return 0;
 				}
 				if (!IsWindowEnabled(g_btn_backup))
@@ -1136,37 +1416,48 @@ namespace
 
 		case WM_CLOSE:
 		{
-			if (g_close_pending)
+			static bool s_closePromptOpen = false;
+			if (g_close_pending || s_closePromptOpen)
 				return 0;
 			if (server_core::is_running())
 			{
-				if (MessageBoxW(hwnd, L"服务正在运行，退出将自动下线。确定退出？",
-					L"确认退出", MB_ICONQUESTION | MB_YESNO) != IDYES)
+				s_closePromptOpen = true;
+				const int choice = MessageBoxW(hwnd, L"服务正在运行，退出将自动下线。确定退出？",
+					L"确认退出", MB_ICONQUESTION | MB_YESNO);
+				s_closePromptOpen = false;
+				if (choice != IDYES || g_close_pending)
 					return 0;
-				server_core::stop();
 			}
-			if (g_op_running)
-			{
-				g_close_pending = true;
-				SetOperationButtonsEnabled(FALSE);
-				EnableWindow(g_btn_start, FALSE);
-				EnableWindow(g_btn_stop, FALSE);
-				EnableWindow(g_btn_browser, FALSE);
-				EnableWindow(GetDlgItem(hwnd, MatchOpen), FALSE);
-				SetText(g_hint, L"正在等待当前题库操作完成后退出…");
-				AppendLog(L"正在等待当前题库操作完成后再退出…");
-				return 0;
-			}
-			if (g_op_thread.joinable())
-				g_op_thread.join();
-			DestroyWindow(hwnd);
+			g_close_pending = true;
+			KillTimer(hwnd, kSearchDebounceTimerId);
+			for (int nav = NavService; nav <= NavSettings; ++nav)
+				EnableWindow(GetDlgItem(hwnd, nav), FALSE);
+			SetOperationButtonsEnabled(FALSE);
+			EnableWindow(g_btn_start, FALSE);
+			EnableWindow(g_btn_stop, FALSE);
+			EnableWindow(g_btn_browser, FALSE);
+			EnableWindow(GetDlgItem(hwnd, MatchOpen), FALSE);
+			if ((server_core::is_running() || g_starting || g_server_thread.joinable()) && !g_stopping)
+				DoStop(hwnd);
+			ApplyServerState(hwnd);
+			if (g_op_running || g_starting || g_stopping || server_core::is_running())
+				AppendLog(L"正在等待服务下线及当前任务完成后退出…");
+			TryFinalizeClose(hwnd);
 			return 0;
 		}
 
 		case WM_DESTROY:
+			KillTimer(hwnd, kUiRefreshTimerId);
+			KillTimer(hwnd, kSearchDebounceTimerId);
+			server_core::stop();
 			if (g_op_thread.joinable())
 				g_op_thread.join();
+			if (g_stop_thread.joinable())
+				g_stop_thread.join();
+			if (g_server_thread.joinable())
+				g_server_thread.join();
 			DestroyFonts();
+			DestroyWindowIcons();
 			PostQuitMessage(0);
 			return 0;
 		}
@@ -1191,6 +1482,8 @@ int RunGui()
 		GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
 	HICON hSmIcon = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_RESPONDER), IMAGE_ICON,
 		GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+	const bool ownBigIcon = (hBigIcon != nullptr);
+	const bool ownSmIcon = (hSmIcon != nullptr);
 	if (!hBigIcon) hBigIcon = reinterpret_cast<HICON>(LoadImageW(nullptr, IDI_APPLICATION, IMAGE_ICON, 0, 0, LR_SHARED));
 	if (!hSmIcon) hSmIcon = hBigIcon;
 
@@ -1204,8 +1497,21 @@ int RunGui()
 	wc.lpszClassName = L"ResponderManagerWnd";
 	wc.hIcon = hBigIcon;
 	wc.hIconSm = hSmIcon;
+	auto cleanupIconsAndBrush = [&]() {
+		if (wc.hbrBackground)
+		{
+			DeleteObject(wc.hbrBackground);
+			wc.hbrBackground = nullptr;
+		}
+		if (ownSmIcon && hSmIcon && hSmIcon != hBigIcon) DestroyIcon(hSmIcon);
+		if (ownBigIcon && hBigIcon) DestroyIcon(hBigIcon);
+		hSmIcon = nullptr;
+		hBigIcon = nullptr;
+	};
 	if (!RegisterClassExW(&wc))
 	{
+		DestroyFonts();
+		cleanupIconsAndBrush();
 		if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
 		MessageBoxW(nullptr, L"窗口类注册失败。", L"错误", MB_ICONERROR);
 		return 1;
@@ -1232,6 +1538,9 @@ int RunGui()
 		WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, ww, wh, nullptr, nullptr, wc.hInstance, nullptr);
 	if (!hwnd)
 	{
+		UnregisterClassW(wc.lpszClassName, wc.hInstance);
+		DestroyFonts();
+		cleanupIconsAndBrush();
 		if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
 		MessageBoxW(nullptr, L"窗口创建失败。", L"错误", MB_ICONERROR);
 		return 1;
@@ -1242,44 +1551,23 @@ int RunGui()
 	ShowWindow(hwnd, SW_SHOW);
 	UpdateWindow(hwnd);
 
-	MSG msg;
-	int exitCode = 0;
-	for (;;)
+	MSG msg{};
+	BOOL gm = 0;
+	while ((gm = GetMessageW(&msg, nullptr, 0, 0)) > 0)
 	{
-		DWORD r = MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-		if (r == WAIT_TIMEOUT)
-		{
-			DrainLogToWindow();
-			ApplyServerState(hwnd);
-			if (!g_op_running)
-			{
-				if (g_op_thread.joinable())
-					g_op_thread.join();
-				if (g_close_pending)
-				{
-					DestroyWindow(hwnd);
-					continue;
-				}
-				if (!IsWindowEnabled(g_btn_backup))
-				{
-					SetOperationButtonsEnabled(TRUE);
-					if (currentPage == NavProblems) RefreshBank(hwnd);
-				}
-			}
+		const HWND focusedCtrl = GetFocus();
+		const HWND bankListWnd = GetDlgItem(hwnd, BankList);
+		const bool bypassDialogEnter =
+			(msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && bankListWnd && focusedCtrl == bankListWnd);
+		if (!bypassDialogEnter && msg.message == WM_KEYDOWN && (msg.wParam == VK_TAB || msg.wParam == VK_RETURN) && IsDialogMessageW(hwnd, &msg))
 			continue;
-		}
-		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
-		{
-			if (msg.message == WM_QUIT)
-			{
-				exitCode = static_cast<int>(msg.wParam);
-				if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
-				return exitCode;
-			}
-			if (msg.message == WM_KEYDOWN && (msg.wParam == VK_TAB || msg.wParam == VK_RETURN) && IsDialogMessageW(hwnd, &msg))
-				continue;
-			TranslateMessage(&msg);
-			DispatchMessageW(&msg);
-		}
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
 	}
+	int exitCode = (gm == 0) ? static_cast<int>(msg.wParam) : 1;
+	UnregisterClassW(wc.lpszClassName, wc.hInstance);
+	DestroyWindowIcons();
+	cleanupIconsAndBrush();
+	if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
+	return exitCode;
 }

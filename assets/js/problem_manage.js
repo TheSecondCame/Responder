@@ -15,4 +15,25 @@
         radios[i].addEventListener('change', syncFileRequirement);
     }
     syncFileRequirement();
+
+    var restoreForm = document.getElementById('restoreBackupForm');
+    if (restoreForm) {
+        restoreForm.addEventListener('submit', function (e) {
+            if (typeof Swal !== 'undefined' && typeof Swal.fire === 'function') {
+                e.preventDefault();
+                Swal.fire({
+                    title: '确认从备份恢复题库？',
+                    text: '将使用最新有效备份替换当前题库（如存在未结束或已抽题的比赛将被拦截）。',
+                    icon: 'warning',
+                    showCancelButton: true,
+                    confirmButtonText: '确认恢复',
+                    cancelButtonText: '取消'
+                }).then(function (res) {
+                    if (res && res.isConfirmed) {
+                        restoreForm.submit();
+                    }
+                });
+            }
+        });
+    }
 })();

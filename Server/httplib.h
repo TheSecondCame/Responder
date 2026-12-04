@@ -1197,6 +1197,8 @@ public:
   Server &set_idle_interval(const std::chrono::duration<Rep, Period> &duration);
 
   Server &set_payload_max_length(size_t length);
+  Server &set_max_connections_per_ip(size_t max_remote, size_t max_loopback = 0);
+  Server &set_reject_on_overload_503(bool enabled);
 
   bool bind_to_port(const std::string &host, int port, int socket_flags = 0);
   int bind_to_any_port(const std::string &host, int socket_flags = 0);
@@ -1338,6 +1340,12 @@ private:
   Headers default_headers_;
   std::function<ssize_t(Stream &, Headers &)> header_writer_ =
       detail::write_headers;
+
+  size_t max_connections_per_ip_ = 0;
+  size_t max_loopback_connections_ = 0;
+  bool reject_on_overload_503_ = false;
+  mutable std::mutex active_ip_mutex_;
+  std::unordered_map<std::string, size_t> active_ip_connections_;
 };
 
 class Result {
@@ -8710,6 +8718,18 @@ inline Server &Server::set_keep_alive_timeout(time_t sec) {
   return *this;
 }
 
+inline Server &Server::set_max_connections_per_ip(size_t max_remote,
+                                                  size_t max_loopback) {
+  max_connections_per_ip_ = max_remote;
+  max_loopback_connections_ = max_loopback;
+  return *this;
+}
+
+inline Server &Server::set_reject_on_overload_503(bool enabled) {
+  reject_on_overload_503_ = enabled;
+  return *this;
+}
+
 inline Server &Server::set_read_timeout(time_t sec, time_t usec) {
   read_timeout_sec_ = sec;
   read_timeout_usec_ = usec;
@@ -9317,14 +9337,67 @@ inline bool Server::listen_internal() {
 
   {
     std::unique_ptr<TaskQueue> task_queue(new_task_queue());
+    struct LingeringSocket {
+      socket_t sock;
+      std::chrono::steady_clock::time_point deadline;
+    };
+    std::vector<LingeringSocket> lingering_sockets;
+    constexpr size_t kMaxLingeringSockets = 64;
+
+    auto drain_lingering_once = [](socket_t s) -> bool {
+      char drain_buf[1024];
+      for (int r = 0; r < 4; ++r) {
+#ifdef _WIN32
+        auto n = ::recv(s, drain_buf, static_cast<int>(sizeof(drain_buf)), 0);
+#else
+        auto n = ::recv(s, drain_buf, sizeof(drain_buf), 0);
+#endif
+        if (n == 0) { return true; }
+        if (n < 0) {
+#ifdef _WIN32
+          const int err = WSAGetLastError();
+          return err != WSAEWOULDBLOCK && err != WSAEINTR;
+#else
+          return errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR;
+#endif
+        }
+      }
+      return false;
+    };
+
+    auto sweep_lingering = [&](bool force_close_all) {
+      if (lingering_sockets.empty()) { return; }
+      const auto now = std::chrono::steady_clock::now();
+      size_t write_idx = 0;
+      for (size_t i = 0; i < lingering_sockets.size(); ++i) {
+        auto &entry = lingering_sockets[i];
+        const bool should_close =
+            force_close_all || (now >= entry.deadline) || drain_lingering_once(entry.sock);
+        if (should_close) {
+          detail::close_socket(entry.sock);
+        } else {
+          lingering_sockets[write_idx++] = entry;
+        }
+      }
+      lingering_sockets.resize(write_idx);
+    };
 
     while (svr_sock_ != INVALID_SOCKET) {
+      sweep_lingering(false);
 #ifndef _WIN32
-      if (idle_interval_sec_ > 0 || idle_interval_usec_ > 0) {
+      if (!lingering_sockets.empty() || idle_interval_sec_ > 0 ||
+          idle_interval_usec_ > 0) {
 #endif
-        auto val = detail::select_read(svr_sock_, idle_interval_sec_,
-                                       idle_interval_usec_);
+        time_t sel_sec = idle_interval_sec_;
+        time_t sel_usec = idle_interval_usec_;
+        if (!lingering_sockets.empty() &&
+            ((sel_sec == 0 && sel_usec == 0) || sel_sec > 0 || sel_usec > 20000)) {
+          sel_sec = 0;
+          sel_usec = 20000;
+        }
+        auto val = detail::select_read(svr_sock_, sel_sec, sel_usec);
         if (val == 0) { // Timeout
+          sweep_lingering(false);
           task_queue->on_idle();
           continue;
         }
@@ -9366,14 +9439,84 @@ inline bool Server::listen_internal() {
       detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO,
                                   write_timeout_sec_, write_timeout_usec_);
 
-      if (!task_queue->enqueue(
-              [this, sock]() { process_and_close_socket(sock); })) {
-        output_error_log(Error::ResourceExhaustion, nullptr);
+      auto reject_503_and_close = [&]() {
+        if (reject_on_overload_503_) {
+          static constexpr const char k503[] =
+              "HTTP/1.1 503 Service Unavailable\r\n"
+              "Content-Type: text/plain;charset=utf-8\r\n"
+              "Retry-After: 1\r\n"
+              "Connection: close\r\n"
+              "Content-Length: 19\r\n\r\n"
+              "Service Unavailable";
+#ifdef _WIN32
+          ::send(sock, k503, static_cast<int>(sizeof(k503) - 1), 0);
+          ::shutdown(sock, SD_SEND);
+#else
+          ::send(sock, k503, sizeof(k503) - 1, 0);
+          ::shutdown(sock, SHUT_WR);
+#endif
+          output_error_log(Error::ResourceExhaustion, nullptr);
+          detail::set_nonblocking(sock, true);
+          if (drain_lingering_once(sock)) {
+            detail::close_socket(sock);
+          } else {
+            if (lingering_sockets.size() >= kMaxLingeringSockets) {
+              detail::close_socket(lingering_sockets.front().sock);
+              lingering_sockets.erase(lingering_sockets.begin());
+            }
+            lingering_sockets.push_back(
+                {sock, std::chrono::steady_clock::now() + std::chrono::milliseconds(250)});
+          }
+          return;
+        }
         detail::shutdown_socket(sock);
+        output_error_log(Error::ResourceExhaustion, nullptr);
         detail::close_socket(sock);
+      };
+
+      std::string peer_ip;
+      bool tracked_ip = false;
+      if (max_connections_per_ip_ > 0 || max_loopback_connections_ > 0) {
+        int peer_port = 0;
+        detail::get_remote_ip_and_port(sock, peer_ip, peer_port);
+        const bool is_loopback = (peer_ip == "127.0.0.1" || peer_ip == "::1");
+        const size_t limit =
+            is_loopback ? max_loopback_connections_ : max_connections_per_ip_;
+        if (limit > 0 && !peer_ip.empty()) {
+          std::lock_guard<std::mutex> lk(active_ip_mutex_);
+          auto &cnt = active_ip_connections_[peer_ip];
+          if (cnt >= limit) {
+            reject_503_and_close();
+            continue;
+          }
+          ++cnt;
+          tracked_ip = true;
+        }
+      }
+
+      auto release_ip = [this, tracked_ip, peer_ip]() {
+        if (!tracked_ip || peer_ip.empty()) { return; }
+        std::lock_guard<std::mutex> lk(active_ip_mutex_);
+        auto it = active_ip_connections_.find(peer_ip);
+        if (it != active_ip_connections_.end()) {
+          if (it->second <= 1) {
+            active_ip_connections_.erase(it);
+          } else {
+            --it->second;
+          }
+        }
+      };
+
+      if (!task_queue->enqueue([this, sock, release_ip]() {
+            auto ip_guard = detail::scope_exit(release_ip);
+            process_and_close_socket(sock);
+          })) {
+        release_ip();
+        reject_503_and_close();
       }
     }
 
+    sweep_lingering(true);
     task_queue->shutdown();
   }
 
@@ -9824,7 +9967,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
         res.content_provider_ = nullptr;
         res.status = StatusCode::NotFound_404;
         output_error_log(Error::OpenFile, &req);
-        return write_response(strm, close_connection, req, res);
+        connection_closed = true;
+        return write_response(strm, close_connection || connection_closed, req, res);
       }
 
       auto content_type = res.file_content_content_type_;
@@ -9846,14 +9990,21 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       res.content_length_ = 0;
       res.content_provider_ = nullptr;
       res.status = StatusCode::RangeNotSatisfiable_416;
-      return write_response(strm, close_connection, req, res);
+      connection_closed = true;
+      return write_response(strm, close_connection || connection_closed, req, res);
     }
 
-    return write_response_with_content(strm, close_connection, req, res);
+    if (res.get_header_value("Connection") == "close" || 400 <= res.status) {
+      connection_closed = true;
+    }
+    return write_response_with_content(strm, close_connection || connection_closed, req, res);
   } else {
     if (res.status == -1) { res.status = StatusCode::NotFound_404; }
 
-    return write_response(strm, close_connection, req, res);
+    if (res.get_header_value("Connection") == "close" || 400 <= res.status) {
+      connection_closed = true;
+    }
+    return write_response(strm, close_connection || connection_closed, req, res);
   }
 }
 

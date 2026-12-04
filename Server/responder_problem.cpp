@@ -6,10 +6,12 @@
 #include "responder_problem.h"
 #include "problem_bank_service.h"
 #include "functions.h"
+#include "encoding.h"
 #include <Windows.h>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <unordered_set>
@@ -100,6 +102,16 @@ namespace
 		return false;
 	}
 
+	bool has_non_whitespace(const std::string& s)
+	{
+		for (unsigned char ch : s)
+		{
+			if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+				return true;
+		}
+		return false;
+	}
+
 	bool read_string_array(const json& j, const char* key, std::vector<std::string>& out, const std::string& filename, std::ostream& log)
 	{
 		out.clear();
@@ -113,7 +125,14 @@ namespace
 		{
 			if (item.is_string())
 			{
-				out.push_back(item.get<std::string>());
+				const std::string val = item.get<std::string>();
+				if (!is_valid_utf8(val) || !has_non_whitespace(val))
+				{
+					all_ok = false;
+					log << "[WARN] Empty or invalid UTF-8 string element in \"" << key << "\" in " << filename << std::endl;
+					continue;
+				}
+				out.push_back(val);
 			}
 			else
 			{
@@ -146,6 +165,7 @@ namespace
 				{
 					all_ok = false;
 					log << "[WARN] Duplicate problem id " << pid << " in index field \"" << key << "\"" << std::endl;
+					continue;
 				}
 				out.emplace_back(pid, used);
 			}
@@ -176,6 +196,12 @@ namespace
 		else
 		{
 			jsbuf["content"].get_to(content);
+			if (!is_valid_utf8(content) || !has_non_whitespace(content))
+			{
+				all_ok = false;
+				content.clear();
+				log << "[WARN] Empty or invalid UTF-8 \"content\" in problem file: " << filename << std::endl;
+			}
 		}
 		if (!jsbuf.contains("answer") || !jsbuf["answer"].is_string())
 		{
@@ -185,6 +211,12 @@ namespace
 		else
 		{
 			jsbuf["answer"].get_to(answer);
+			if (!is_valid_utf8(answer) || !has_non_whitespace(answer))
+			{
+				all_ok = false;
+				answer.clear();
+				log << "[WARN] Empty or invalid UTF-8 \"answer\" in problem file: " << filename << std::endl;
+			}
 		}
 		if (!jsbuf.contains("complexity") || !try_get_int(jsbuf["complexity"], complexity) || complexity < 0 || complexity > 3)
 		{
@@ -311,6 +343,11 @@ bool problem_choice::load(std::string filename, std::ostream& log)
 	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
 	if (!read_string_array(jsbuf, "options", options, filename, log))
 		all_ok = false;
+	if (options.size() != 4)
+	{
+		all_ok = false;
+		log << "[WARN] Invalid \"options\" count (expected 4) in choice problem file: " << filename << std::endl;
+	}
 	return all_ok;
 }
 void problem_choice::save(std::string filename)
@@ -351,6 +388,11 @@ bool problem_info::load(std::string filename, std::ostream& log)
 	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
 	if (!read_string_array(jsbuf, "info", info, filename, log))
 		all_ok = false;
+	if (info.size() != 4)
+	{
+		all_ok = false;
+		log << "[WARN] Invalid \"info\" count (expected 4) in info problem file: " << filename << std::endl;
+	}
 	return all_ok;
 }
 void problem_info::save(std::string filename)
@@ -370,6 +412,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 	choice_problems.clear();
 	completion_problems.clear();
 	info_problems.clear();
+	integrity_ok = false;
 
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
@@ -399,53 +442,90 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		all_ok = false;
 	for (const auto& choice : _list)
 	{
-		choice_problems.push_back(std::make_pair(problem_choice(), choice.second));
-		if (!choice_problems.back().first.load(make_problem_path("choice_", choice.first), log))
+		if (choice.first <= 0)
+		{
+			log << "[WARN] Invalid choice problem id in index: " << choice.first << "." << std::endl;
+			all_ok = false;
+			continue;
+		}
+		problem_choice item;
+		const bool item_loaded = item.load(make_problem_path("choice_", choice.first), log);
+		if (!item_loaded)
+			all_ok = false;
+		if (!item_loaded || item.id <= 0 || !has_non_whitespace(item.content) || !has_non_whitespace(item.answer) || item.options.size() != 4)
 		{
 			all_ok = false;
+			continue;
 		}
-		else if (choice_problems.back().first.id != choice.first)
+		if (item.id != choice.first)
 		{
 			log << "[WARN] Problem id mismatch in choice_" << choice.first << ".json (actual id="
-				<< choice_problems.back().first.id << ")." << std::endl;
+				<< item.id << ")." << std::endl;
 			all_ok = false;
+			continue;
 		}
+		choice_problems.emplace_back(std::move(item), choice.second);
 	}
 
 	if (!read_index_entries(jsbuf, "completion_problems", _list, log))
 		all_ok = false;
 	for (const auto& completion : _list)
 	{
-		completion_problems.push_back(std::make_pair(problem_completion(), completion.second));
-		if (!completion_problems.back().first.load(make_problem_path("completion_", completion.first), log))
+		if (completion.first <= 0)
+		{
+			log << "[WARN] Invalid completion problem id in index: " << completion.first << "." << std::endl;
+			all_ok = false;
+			continue;
+		}
+		problem_completion item;
+		const bool item_loaded = item.load(make_problem_path("completion_", completion.first), log);
+		if (!item_loaded)
+			all_ok = false;
+		if (!item_loaded || item.id <= 0 || !has_non_whitespace(item.content) || !has_non_whitespace(item.answer))
 		{
 			all_ok = false;
+			continue;
 		}
-		else if (completion_problems.back().first.id != completion.first)
+		if (item.id != completion.first)
 		{
 			log << "[WARN] Problem id mismatch in completion_" << completion.first << ".json (actual id="
-				<< completion_problems.back().first.id << ")." << std::endl;
+				<< item.id << ")." << std::endl;
 			all_ok = false;
+			continue;
 		}
+		completion_problems.emplace_back(std::move(item), completion.second);
 	}
 
 	if (!read_index_entries(jsbuf, "info_problems", _list, log))
 		all_ok = false;
 	for (const auto& info : _list)
 	{
-		info_problems.push_back(std::make_pair(problem_info(), info.second));
-		if (!info_problems.back().first.load(make_problem_path("info_", info.first), log))
+		if (info.first <= 0)
+		{
+			log << "[WARN] Invalid info problem id in index: " << info.first << "." << std::endl;
+			all_ok = false;
+			continue;
+		}
+		problem_info item;
+		const bool item_loaded = item.load(make_problem_path("info_", info.first), log);
+		if (!item_loaded)
+			all_ok = false;
+		if (!item_loaded || item.id <= 0 || !has_non_whitespace(item.content) || !has_non_whitespace(item.answer) || info.first <= 0 || item.info.size() != 4)
 		{
 			all_ok = false;
+			continue;
 		}
-		else if (info_problems.back().first.id != info.first)
+		if (item.id != info.first)
 		{
 			log << "[WARN] Problem id mismatch in info_" << info.first << ".json (actual id="
-				<< info_problems.back().first.id << ")." << std::endl;
+				<< item.id << ")." << std::endl;
 			all_ok = false;
+			continue;
 		}
+		info_problems.emplace_back(std::move(item), info.second);
 	}
 
+	integrity_ok = all_ok;
 	return all_ok;
 }
 void problem_list::save(std::string filename)
@@ -454,17 +534,29 @@ void problem_list::save(std::string filename)
 	std::vector<std::pair<int, int>> _list;
 
 	for (const auto& choice : choice_problems)
+	{
+		if (choice.first.id <= 0)
+			throw std::runtime_error("Refusing to save choice problem with invalid id <= 0.");
 		_list.push_back(std::make_pair(choice.first.id, choice.second));
+	}
 	jsbuf["choice_problems"] = _list;
 	_list.clear();
 
 	for (const auto& completion : completion_problems)
+	{
+		if (completion.first.id <= 0)
+			throw std::runtime_error("Refusing to save completion problem with invalid id <= 0.");
 		_list.push_back(std::make_pair(completion.first.id, completion.second));
+	}
 	jsbuf["completion_problems"] = _list;
 	_list.clear();
 
 	for (const auto& info : info_problems)
+	{
+		if (info.first.id <= 0)
+			throw std::runtime_error("Refusing to save info problem with invalid id <= 0.");
 		_list.push_back(std::make_pair(info.first.id, info.second));
+	}
 	jsbuf["info_problems"] = _list;
 
 	write_problem_json(filename, jsbuf);
@@ -475,7 +567,7 @@ void problem_list::delete_duplicates()
 	bank_ops::deduplicate_problem_list(*this);
 }
 
-bool problem_list::convert(std::string filename_in, std::string folder_out, std::ostream& log)
+bool problem_list::convert(std::string filename_in, std::string folder_out, std::ostream& log, const std::function<bool()>& before_publish)
 {
 	log << "Converting problems from " << filename_in << " to " << folder_out << " ..." << std::endl;
 
@@ -492,9 +584,15 @@ bool problem_list::convert(std::string filename_in, std::string folder_out, std:
 		if (!parsed_ok)
 			return false;
 
+		if (bank_ops::total_problem_count(new_pl) == 0)
+		{
+			log << "Conversion aborted: input file did not contain any valid problems." << std::endl;
+			return false;
+		}
+
 		new_pl.delete_duplicates(); // 删除重复题目（根据题目内容和选项/信息判断）
 
-		if (!publish_problem_bank(new_pl, folder_out, log))
+		if (!publish_problem_bank(new_pl, folder_out, log, before_publish))
 			return false;
 
 		log << "Successfully converted problems and saved to " << folder_out << std::endl;
@@ -514,7 +612,7 @@ bool problem_list::convert(std::string filename_in, std::string folder_out, std:
 	}
 }
 
-bool problem_list::merge(std::string filename_in, std::string folder_out, std::ostream& log)
+bool problem_list::merge(std::string filename_in, std::string folder_out, std::ostream& log, const std::function<bool()>& before_publish)
 {
 	log << "Merging problems from " << filename_in << " into " << folder_out << " ..." << std::endl;
 
@@ -582,10 +680,15 @@ bool problem_list::merge(std::string filename_in, std::string folder_out, std::o
 		fin.close();
 		if (!parsed_ok)
 			return false;
+		if (bank_ops::total_problem_count(incoming) == 0)
+		{
+			log << "Merge aborted: input file did not contain any valid problems." << std::endl;
+			return false;
+		}
 
 		bank_ops::merge_problem_lists(new_pl, incoming, log);
 
-		if (!publish_problem_bank(new_pl, folder_out, log))
+		if (!publish_problem_bank(new_pl, folder_out, log, before_publish))
 			return false;
 
 		log << "Successfully merged problems and saved to " << folder_out << std::endl;
@@ -605,7 +708,7 @@ bool problem_list::merge(std::string filename_in, std::string folder_out, std::o
 	}
 }
 
-bool problem_list::deduplicate(std::string folder_out, std::ostream& log, int* out_before, int* out_after)
+bool problem_list::deduplicate(std::string folder_out, std::ostream& log, int* out_before, int* out_after, const std::function<bool()>& before_publish)
 {
 	namespace fs = std::filesystem;
 	const fs::path target_dir = utf8_to_fs_path(strip_trailing_separators(folder_out));
@@ -633,7 +736,7 @@ bool problem_list::deduplicate(std::string folder_out, std::ostream& log, int* o
 		handler.completion_problems.size() +
 		handler.info_problems.size());
 
-	if (!publish_problem_bank(handler, folder_out, log))
+	if (!publish_problem_bank(handler, folder_out, log, before_publish))
 		return false;
 
 	if (out_before) *out_before = before;
@@ -654,7 +757,7 @@ void responder_problem_output_handler::output_to_folder(std::string output_folde
 	write_bank_to_path(*this, folder);
 }
 
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log)
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish)
 {
 	namespace fs = std::filesystem;
 	std::error_code ec;
@@ -805,6 +908,31 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 	{
 		log << "Publish verification failed: staged file count mismatch (expected=" << expected_files
 			<< ", actual=" << staged_files << ")." << std::endl;
+		cleanup_tmp();
+		return false;
+	}
+
+	// Verify staged problem bank using the real problem_list::load integrity check BEFORE touching dst or backups.
+	{
+		problem_list verified_bank;
+		std::ostringstream verify_log;
+		const bool verified_ok = verified_bank.load(fs_path_to_utf8(tmp_index), verify_log, fs_path_to_utf8(tmp));
+		if (!verified_ok
+			|| verified_bank.choice_problems.size() != bank.choice_problems.size()
+			|| verified_bank.completion_problems.size() != bank.completion_problems.size()
+			|| verified_bank.info_problems.size() != bank.info_problems.size())
+		{
+			log << "Publish verification failed: staged problem bank failed full loader validation." << std::endl;
+			if (!verify_log.str().empty())
+				log << verify_log.str();
+			cleanup_tmp();
+			return false;
+		}
+	}
+
+	if (before_publish && !before_publish())
+	{
+		log << "Publish aborted: pre-publish backup or validation hook failed." << std::endl;
 		cleanup_tmp();
 		return false;
 	}

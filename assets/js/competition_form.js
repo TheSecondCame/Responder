@@ -15,6 +15,50 @@ document.addEventListener('DOMContentLoaded', function () {
 
     let teamCount = parseInt(newComForm.getAttribute('data-initial-team-count') || '0', 10) || 0;
 
+    function renumberTeamRows() {
+        const rows = Array.from(teamContainer.querySelectorAll('tr'));
+        teamCount = rows.length;
+        newComForm.setAttribute('data-initial-team-count', String(teamCount));
+        rows.forEach((row, idx) => {
+            const num = idx + 1;
+            const b = row.querySelector('td b');
+            if (b) b.textContent = String(num);
+            const input = row.querySelector('input[type="text"]');
+            if (input) {
+                input.name = `teamName${num}`;
+                input.placeholder = `请输入第 ${num} 个队伍名称`;
+            }
+            const kbd = row.querySelector('kbd');
+            if (kbd) kbd.textContent = String.fromCharCode(65 + idx);
+            const removeBtn = row.querySelector('.remove-team-btn');
+            if (removeBtn) removeBtn.setAttribute('aria-label', `删除队伍 ${num}`);
+        });
+    }
+
+    function createRemoveCell() {
+        const td = document.createElement('td');
+        td.className = 'text-end';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-outline-danger btn-sm remove-team-btn';
+        btn.setAttribute('aria-label', '删除该队伍');
+        btn.innerHTML = '<i class="bi bi-trash"></i>';
+        td.appendChild(btn);
+        return td;
+    }
+
+    teamContainer.addEventListener('click', function (event) {
+        const removeBtn = event.target && typeof event.target.closest === 'function'
+            ? event.target.closest('.remove-team-btn')
+            : null;
+        if (!removeBtn) return;
+        const row = removeBtn.closest('tr');
+        if (row && row.parentNode === teamContainer) {
+            teamContainer.removeChild(row);
+            renumberTeamRows();
+        }
+    });
+
     addTeamBtn.addEventListener('click', function () {
         if (teamCount < maxTeams) {
             teamCount++;
@@ -45,7 +89,9 @@ document.addEventListener('DOMContentLoaded', function () {
             newRow.appendChild(newCell0);
             newRow.appendChild(newCell);
             newRow.appendChild(newCell2);
+            newRow.appendChild(createRemoveCell());
             teamContainer.appendChild(newRow);
+            renumberTeamRows();
             teamInput.focus();
         } else {
             notyf.error('最多只能添加 4 个队伍');

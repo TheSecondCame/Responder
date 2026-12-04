@@ -3,13 +3,50 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-function createHarness(initialGlobals = {}) {
+function createHarness(initialGlobals = {}, options = {}) {
+    const displayHtml = fs.readFileSync(path.join(__dirname, '..', 'assets', 'templates', 'competition_display.html'), 'utf8');
+    const templateDomIds = new Set([...displayHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    const dynamicIdPatterns = [
+        /^problemMeta$/,
+        /^team-score$/,
+        /^eliminated-toggle$/,
+        /^swal-.+$/,
+        /^teamscore\d+$/,
+        /^btn1\d+$/,
+        /^btn2\d+$/,
+        /^btnEdit\d+$/
+    ];
+    function isKnownDisplayDomId(id) {
+        return templateDomIds.has(id) || dynamicIdPatterns.some((re) => re.test(id));
+    }
+
+    let fixedNowMs = typeof options.initialNowMs === 'number' ? options.initialNowMs : null;
+    let nowOffsetMs = 0;
+    function getNowMs() {
+        return fixedNowMs !== null ? fixedNowMs : (Date.now() + nowOffsetMs);
+    }
+    const HostDate = Date;
+    class HarnessDate extends HostDate {
+        constructor(...args) {
+            if (args.length === 0) {
+                super(getNowMs());
+            } else {
+                super(...args);
+            }
+        }
+        static now() {
+            return getNowMs();
+        }
+    }
+
     const elements = new Map();
     const timers = new Map();
+    const timeouts = new Map();
     let nextTimerId = 1;
     const requests = [];
     const notyfErrors = [];
     const notyfSuccesses = [];
+    const beaconCalls = [];
 
     function makeElement(id) {
         const listeners = {};
@@ -44,6 +81,9 @@ function createHarness(initialGlobals = {}) {
     }
 
     function getEl(id) {
+        if (!isKnownDisplayDomId(id)) {
+            throw new Error(`Unknown DOM element id requested in display harness: "${id}"`);
+        }
         if (!elements.has(id)) {
             elements.set(id, makeElement(id));
         }
@@ -72,7 +112,10 @@ function createHarness(initialGlobals = {}) {
             }
             return getEl(id);
         },
-        querySelector() {
+        querySelector(selector) {
+            if (selector === '.swal2-container' || selector === '.modal.show') {
+                return null;
+            }
             return document.documentElement;
         },
         querySelectorAll(selector) {
@@ -100,8 +143,14 @@ function createHarness(initialGlobals = {}) {
     const context = {
         window,
         document,
-        navigator: {},
+        navigator: {
+            sendBeacon(url, data) {
+                beaconCalls.push({ url, data });
+                return true;
+            }
+        },
         console,
+        Date: HarnessDate,
         Math,
         Number,
         parseInt,
@@ -113,8 +162,14 @@ function createHarness(initialGlobals = {}) {
         Promise,
         URLSearchParams,
         encodeURIComponent,
-        setTimeout(fn) { return nextTimerId++; },
-        clearTimeout() {},
+        setTimeout(fn, ms) {
+            const id = nextTimerId++;
+            timeouts.set(id, { fn, ms: Number(ms) || 0 });
+            return id;
+        },
+        clearTimeout(id) {
+            timeouts.delete(id);
+        },
         setInterval(fn, ms) {
             const id = nextTimerId++;
             timers.set(id, fn);
@@ -230,8 +285,13 @@ function createHarness(initialGlobals = {}) {
         vm.runInContext(jsCode, context, { filename: fileName });
     }
 
-    for (const fn of docListeners['DOMContentLoaded'] || []) {
-        fn();
+    function runDomContentLoaded() {
+        for (const fn of docListeners['DOMContentLoaded'] || []) {
+            fn();
+        }
+    }
+    if (!options.deferDomContentLoaded) {
+        runDomContentLoaded();
     }
 
     return {
@@ -240,12 +300,50 @@ function createHarness(initialGlobals = {}) {
         requests,
         notyfErrors,
         notyfSuccesses,
+        beaconCalls,
         timers,
+        timeouts,
+        runDomContentLoaded,
+        setNow(ms) {
+            fixedNowMs = ms;
+        },
+        advanceTime(ms) {
+            if (fixedNowMs !== null) {
+                fixedNowMs += ms;
+            } else {
+                nowOffsetMs += ms;
+            }
+        },
+        getNow() {
+            return getNowMs();
+        },
+        fireDocEvent(type) {
+            for (const fn of docListeners[type] || []) {
+                if (typeof fn === 'function') fn({});
+            }
+        },
+        fireWindowEvent(type) {
+            for (const fn of winListeners[type] || []) {
+                if (typeof fn === 'function') fn({});
+            }
+        },
         setAjaxHandler(fn) { ajaxHandler = fn; },
-        tickTimerOnce() {
+        tickTimerOnce(advanceMs = 1000) {
+            if (fixedNowMs !== null) {
+                fixedNowMs += advanceMs;
+            } else {
+                nowOffsetMs += advanceMs;
+            }
             const fns = Array.from(timers.values());
             for (const fn of fns) {
                 if (typeof fn === 'function') fn();
+            }
+        },
+        flushTimeouts() {
+            const pending = Array.from(timeouts.entries());
+            timeouts.clear();
+            for (const [, entry] of pending) {
+                if (typeof entry.fn === 'function') entry.fn();
             }
         }
     };
@@ -1329,6 +1427,978 @@ async function testResponderWindowCountdownAndTimeout() {
     assert.strictEqual(hf.context.Seconds, 15);
 }
 
+async function testIssue46RoundFlowModeAndSortingBugs() {
+    // 1) Team 1 only surviving must NOT report all teams eliminated; all -1 must stop cleanly
+    {
+        const h = createHarness({ Teams: ['Alpha', 'Beta', 'Gamma'], scores: [10, -1, -1] });
+        h.context.IsAutoScoring = 1;
+        h.context.ResponderTimerMode = 0;
+        h.context.timeBefore = 0;
+        h.setAjaxHandler(() => ({ ok: true, error: '', data: { html: makeProblemHtml(501, 0) } }));
+        h.context.ResponderDisplay.flow.RoundFlow();
+        assert.strictEqual(h.notyfErrors.length, 0);
+        assert.strictEqual(h.context.SelectedTeam, 1);
+        assert.strictEqual(h.context.Round_Team, 1);
+    }
+    {
+        const hAllElim = createHarness({ Teams: ['Alpha', 'Beta'], scores: [-1, -1] });
+        hAllElim.context.IsAutoScoring = 1;
+        hAllElim.context.ResponderTimerMode = 0;
+        hAllElim.context.ResponderDisplay.flow.RoundFlow();
+        assert.strictEqual(hAllElim.context.IsRoundFlowRunning, 0);
+        assert(hAllElim.notyfErrors.some((m) => m.includes('所有队伍都被淘汰')));
+    }
+
+    // 2) Winner-takes-all discard decrements Team_Problems_Count back to 0
+    {
+        const h = createHarness();
+        h.context.IsAutoScoring = 1;
+        h.context.ResponderTimerMode = 0;
+        h.context.IsWinnerTakesAll = 1;
+        h.context.timeBefore = 0;
+        h.setAjaxHandler(() => ({ ok: true, error: '', data: { html: makeProblemHtml(502, 0) } }));
+        h.context.ResponderDisplay.flow.RoundFlow();
+        assert.strictEqual(h.context.Team_Problems_Count, 1);
+        h.context.Swal.fire = async () => ({ isConfirmed: true });
+        h.getEl('discardCurrentQuestion').dispatchEvent('click');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.strictEqual(h.context.Team_Problems_Count, 0);
+    }
+
+    // 3) wireSetResponderDialog / syncAutoScoringInputs must preserve roundLocked on complexity & WTA toggles
+    {
+        const h = createHarness();
+        h.context.Round_Team = 1; // mid-round
+        h.context.IsAutoScoring = 1;
+        h.context.ResponderTimerMode = 0;
+        let capturedOpts = null;
+        h.context.Swal.fire = (opts) => { capturedOpts = opts; return Promise.resolve({ isConfirmed: false }); };
+        h.context.ResponderDisplay.flow.SetResponder();
+        assert(capturedOpts && typeof capturedOpts.didOpen === 'function');
+        const autoToggle = h.getEl('swal-auto-scoring');
+        const compToggle = h.getEl('swal-auto-complexity');
+        const wtaToggle = h.getEl('swal-winner-takes-all');
+        autoToggle.checked = true;
+        h.getEl('swal-early-responder-warning').checked = false;
+        capturedOpts.didOpen();
+        assert.strictEqual(compToggle.disabled, true);
+        assert.strictEqual(wtaToggle.disabled, true);
+        autoToggle.checked = false;
+        autoToggle.dispatchEvent('change');
+        assert.strictEqual(compToggle.disabled, true);
+        assert.strictEqual(wtaToggle.disabled, true);
+        autoToggle.checked = true;
+        autoToggle.dispatchEvent('change');
+        assert.strictEqual(compToggle.disabled, true);
+        assert.strictEqual(wtaToggle.disabled, true);
+    }
+
+    // 4) Team permutation remaps SelectedTeam and active Round_Team (and keeps finished rounds finished)
+    {
+        const h = createHarness({ Teams: ['Alpha', 'Beta', 'Gamma'], scores: [5, 20, 10] });
+        h.context.Round_Team = 1;
+        h.context.SelectedTeam = 1;
+        h.context.IsRoundFlowRunning = 1;
+        h.context.isConfirmPending = true;
+        h.context.ResponderDisplay.scoring.sortTeamsByScoresDesc();
+        assert.deepStrictEqual(Array.from(h.context.Teams), ['Beta', 'Gamma', 'Alpha']);
+        assert.strictEqual(h.context.SelectedTeam, 3);
+        assert.strictEqual(h.context.Round_Team, 3);
+        h.context.ResponderDisplay.scoring.autoScoring_Correct();
+        assert.strictEqual(h.context.scores[2], 6);
+        assert.strictEqual(h.context.scores[0], 20);
+    }
+
+    // 5) Manual mode problem draw resets timer & SelectedTeam unconditionally
+    {
+        const h = createHarness();
+        h.context.IsAutoScoring = 0;
+        h.context.ResponderTimerMode = 0;
+        h.context.SelectedTeam = 2;
+        h.context.Seconds = 4;
+        h.setAjaxHandler(() => ({ ok: true, error: '', data: { html: makeProblemHtml(503, 0) } }));
+        h.context.ResponderDisplay.flow.Problem(0);
+        assert.strictEqual(h.context.SelectedTeam, 0);
+        assert.strictEqual(h.context.Seconds, h.context.defaultTime);
+    }
+
+    // 6) Round mode with timeAfter == 0 stops info auto-next timer when ending round flow immediately
+    {
+        const h = createHarness();
+        h.context.IsAutoScoring = 1;
+        h.context.ResponderTimerMode = 0;
+        h.context.timeBefore = 0;
+        h.context.timeAfter = 0;
+        h.context.DefaultType = 2;
+        h.setAjaxHandler(() => ({ ok: true, error: '', data: { html: makeProblemHtml(504, 2) } }));
+        h.context.ResponderDisplay.flow.RoundFlow();
+        assert.strictEqual(h.context.IsRoundFlowRunning, 0);
+        assert.strictEqual(h.context.AutoInfoTimerID, undefined);
+    }
+}
+
+async function testIssue47DrawScoringKeysTimerAndForms() {
+    // 1) isDrawing single-flight lock + async RequestTargetComplexity
+    {
+        const h = createHarness();
+        let complexityCb = null;
+        let complexityCalls = 0;
+        let drawCalls = 0;
+        h.context.IsAutoScoring = 1;
+        h.context.ResponderTimerMode = 0;
+        h.context.IsAutoComplexity = 1;
+        h.context.IsRoundFlowRunning = 1;
+        h.context.Round_Team_Cnt = 1;
+        h.context.Team_Problems_Count = 0;
+        h.context.$.ajax = function (opts) {
+            if (opts.url.startsWith('/main/competition/display/problem')) {
+                assert.strictEqual(opts.async, true, 'Both complexity and draw requests must be async');
+            } else {
+                return Promise.resolve({ ok: true });
+            }
+            if (opts.url.includes('requestcomplexity=1')) {
+                complexityCalls++;
+                complexityCb = opts.success;
+                return Promise.resolve({});
+            }
+            drawCalls++;
+            opts.success({ ok: true, data: { html: makeProblemHtml(601, 0) } });
+            return Promise.resolve({});
+        };
+
+        h.context.ResponderDisplay.flow.Problem(0);
+        assert.strictEqual(h.context.DisplayState.isDrawing, true);
+        assert.strictEqual(h.getEl('nextproblem').disabled, true);
+        // Second click while complexity request is in flight must be ignored
+        h.context.ResponderDisplay.flow.Problem(0);
+        assert.strictEqual(complexityCalls, 1);
+        assert.strictEqual(drawCalls, 0);
+
+        complexityCb({ ok: true, data: { complexity: 2 } });
+        assert.strictEqual(drawCalls, 1);
+        assert.strictEqual(h.context.TargetComplexity, '2');
+        assert.strictEqual(h.context.DisplayState.isDrawing, false);
+    }
+
+    // 2) scoreQueue serializes score POSTs FIFO and rolls back on failure
+    {
+        const h = createHarness({ Teams: ['Alpha', 'Beta'], scores: [10, 5], team_keys: [0, 1] });
+        const pendingCallbacks = [];
+        h.context.$.ajax = function (opts) {
+            pendingCallbacks.push(opts);
+            return Promise.resolve({});
+        };
+        h.context.ResponderDisplay.scoring.score_add(0); // 11
+        h.context.ResponderDisplay.scoring.score_add(0); // 12
+        assert.strictEqual(pendingCallbacks.length, 1, 'Second score POST must wait in queue');
+        assert(pendingCallbacks[0].url.includes('score=11'));
+
+        pendingCallbacks[0].success({ ok: true, data: { score: 11 } });
+        assert.strictEqual(pendingCallbacks.length, 2, 'Queued score POST flushes after first completes');
+        assert(pendingCallbacks[1].url.includes('score=12'));
+
+        // Simulate failure on score=12 -> rolls back to last committed 11
+        pendingCallbacks[1].error({ status: 400 });
+        assert.strictEqual(h.context.scores[0], 11);
+        assert.strictEqual(h.getEl('teamscore0').innerHTML, 11);
+    }
+
+    // 3) score_edit rejects invalid decimals/empty strings and -1 without checkbox
+    {
+        const h = createHarness({ Teams: ['Alpha'], scores: [5], team_keys: [0] });
+        let capturedOpts = null;
+        h.context.Swal.fire = (opts) => { capturedOpts = opts; return Promise.resolve({ isConfirmed: false }); };
+        const validationMsgs = [];
+        h.context.Swal.showValidationMessage = (msg) => { validationMsgs.push(msg); };
+        h.context.ResponderDisplay.scoring.score_edit(0);
+        h.getEl('eliminated-toggle').checked = false;
+        h.getEl('team-score').value = '-1';
+        assert.strictEqual(capturedOpts.preConfirm(), false);
+        h.getEl('team-score').value = '3.5';
+        assert.strictEqual(capturedOpts.preConfirm(), false);
+        h.getEl('eliminated-toggle').checked = true;
+        assert.deepStrictEqual({ ...capturedOpts.preConfirm() }, { score: -1, eliminated: true });
+        assert(validationMsgs.length >= 2);
+    }
+
+    // 4) buttonNextProblem warns if isConfirmPending === true
+    {
+        const h = createHarness();
+        let warnTitle = null;
+        h.context.IsShowAnswer = 1;
+        h.context.isConfirmPending = true;
+        h.context.Swal.fire = (opts) => { warnTitle = opts.title; return Promise.resolve({ isConfirmed: false }); };
+        h.context.ResponderDisplay.flow.buttonNextProblem();
+        assert.strictEqual(warnTitle, '尚有待确认的自动计分');
+    }
+
+    // 5) F5 restore preserves early_warning_counts aligned with team_order (no double permutation)
+    {
+        const now = Math.floor(Date.now() / 1000);
+        const h = createHarness({
+            Teams: ['Alpha', 'Beta', 'Gamma'],
+            scores: [5, 20, 10],
+            team_keys: [0, 1, 2],
+            has_initial_session: true,
+            server_now: now,
+            initial_session: {
+                mode: 'responder',
+                auto_scoring: true,
+                team_order: [1, 2, 0], // Beta, Gamma, Alpha
+                early_warning_counts: [4, 2, 1], // already in display order: Beta=4, Gamma=2, Alpha=1
+                current_type: -1,
+                current_id: 0
+            }
+        });
+        assert.deepStrictEqual(Array.from(h.context.Teams), ['Beta', 'Gamma', 'Alpha']);
+        assert.deepStrictEqual(Array.from(h.context.DisplayState.EarlyWarningCount), [4, 2, 1]);
+    }
+
+    // 6) handleKeyDown filters modifiers, inputs, eliminated teams in early warning, and post-await mode change
+    {
+        let resolver = null;
+        const h = createHarness({
+            Teams: ['Alpha', 'Beta'],
+            scores: [-1, 5],
+            team_keys: [0, 1],
+            Swal: {
+                isVisible() { return false; },
+                fire() { return new Promise((r) => { resolver = r; }); }
+            }
+        });
+        h.context.IsAutoScoring = 1;
+        h.context.ResponderTimerMode = 1;
+        h.context.IsEarlyResponderWarning = 1;
+        h.context.timeBefore = 3;
+        h.context.ResponderFlow();
+        assert.strictEqual(h.context.IsResponderFlowRunning, 1);
+
+        // Ignored due to ctrlKey or INPUT tag
+        await h.context.document.onkeydown({ keyCode: 66, ctrlKey: true });
+        assert.strictEqual(h.context.EarlyWarningCount[1], 0);
+        await h.context.document.onkeydown({ keyCode: 66, target: { tagName: 'INPUT' } });
+        assert.strictEqual(h.context.EarlyWarningCount[1], 0);
+
+        // Eliminated Team A (65) ignored in early warning
+        await h.context.document.onkeydown({ keyCode: 65 });
+        assert.strictEqual(h.context.EarlyWarningCount[0], 0);
+        assert.strictEqual(h.context.IsResponderFlowRunning, 1);
+
+        // Alive Team B (66) triggers early warning; switch mode before modal closes -> must NOT restart ResponderFlow
+        const keyPromise = h.context.document.onkeydown({ keyCode: 66 });
+        assert.strictEqual(h.context.EarlyWarningCount[1], 1);
+        h.context.ResponderTimerMode = 0;
+        resolver({ isConfirmed: false });
+        await keyPromise;
+        assert.strictEqual(h.context.IsResponderFlowRunning, 0);
+    }
+
+    // 7) Countdown deadline resync + <= 0 guard + timer mode preservation in applyResponderSettings + 409 sync alert
+    {
+        const h = createHarness({ server_now: 2000 });
+        h.context.IsAutoScoring = 0;
+        h.context.ResponderTimerMode = 0;
+        h.context.defaultTime = 42;
+        h.context.timeBefore = 3;
+        h.context.Seconds = 42;
+        h.context.Interval_Start();
+        assert.strictEqual(h.context.IsStarted, 1);
+        h.context.DisplayState.timerDeadlineMs = Date.now() + 2000;
+        h.context.ResponderDisplay.timer.resyncCountdownFromDeadline();
+        assert(h.context.Seconds >= 1 && h.context.Seconds <= 2);
+        h.context.DisplayState.timerDeadlineMs = Date.now() - 500;
+        h.context.ResponderDisplay.timer.resyncCountdownFromDeadline();
+        assert.strictEqual(h.context.Seconds, 0);
+        assert.strictEqual(h.context.IsStarted, 0);
+
+        // Stop & set time back to defaultTime; applying settings in timer mode must keep defaultTime
+        h.context.Seconds = 42;
+        h.context.IsStarted = 0;
+        h.context.DisplayState.IsAutoScoring = 0;
+        h.context.DisplayState.ResponderTimerMode = 0;
+        h.context.Swal.fire = () => Promise.resolve({
+            isConfirmed: true,
+            value: {
+                before: 5,
+                respondingTime: 10,
+                after: 8,
+                autoScoring: 0,
+                earlyResponderWarning: 0,
+                autoComplexity: 0,
+                winnerTakesAll: 0,
+                addValue: 1,
+                subValue: 1,
+                earlyResponderWarningCount: 3,
+                earlyResponderWarningSubValue: 1
+            }
+        });
+        h.context.ResponderDisplay.flow.SetResponder();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.strictEqual(h.context.timeBefore, 5);
+        assert.strictEqual(h.context.Seconds, 42);
+
+        const prevErrors = h.notyfErrors.length;
+        h.setAjaxHandler((opts) => {
+            if (opts.url === '/main/competition/display/session') {
+                return { __httpError: true, status: 409, body: { ok: false, error: "competition isn't ongoing" } };
+            }
+            return { ok: true, data: {} };
+        });
+        h.context.ResponderDisplay.sync.syncSession();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert(h.notyfErrors.length > prevErrors);
+    }
+
+    // 8) aria-pressed fullscreen toggle + competition_form.js team delete/renumbering
+    {
+        const h = createHarness();
+        const fsBtn = h.getEl('fullscreenToggle');
+        h.context.document.fullscreenElement = {};
+        h.context.ResponderDisplay.ui.syncFullscreenButton();
+        assert.strictEqual(fsBtn.getAttribute('aria-pressed'), 'true');
+        h.context.document.fullscreenElement = null;
+        h.context.ResponderDisplay.ui.syncFullscreenButton();
+        assert.strictEqual(fsBtn.getAttribute('aria-pressed'), 'false');
+    }
+    {
+        // Lightweight DOM harness for competition_form.js add/remove/renumbering
+        const listeners = {};
+        const formListeners = {};
+        const rows = [];
+        function makeNode(tag) {
+            const node = {
+                tagName: tag.toUpperCase(),
+                children: [],
+                attributes: {},
+                classList: {
+                    _set: new Set(),
+                    add(...c) { c.forEach((x) => this._set.add(x)); },
+                    remove(...c) { c.forEach((x) => this._set.delete(x)); },
+                    contains(x) { return this._set.has(x); }
+                },
+                className: '',
+                textContent: '',
+                innerHTML: '',
+                value: '',
+                name: '',
+                placeholder: '',
+                type: '',
+                autocomplete: '',
+                required: false,
+                focus() {},
+                getAttribute(k) { return this.attributes[k] || null; },
+                setAttribute(k, v) { this.attributes[k] = String(v); },
+                appendChild(child) {
+                    child.parentNode = this;
+                    this.children.push(child);
+                    if (child === undefined) return;
+                    if (this === teamContainer) rows.push(child);
+                    return child;
+                },
+                removeChild(child) {
+                    const i = this.children.indexOf(child);
+                    if (i >= 0) this.children.splice(i, 1);
+                    const r = rows.indexOf(child);
+                    if (r >= 0) rows.splice(r, 1);
+                },
+                addEventListener(t, fn) {
+                    if (this === newComForm) {
+                        if (!formListeners[t]) formListeners[t] = [];
+                        formListeners[t].push(fn);
+                    } else {
+                        if (!listeners[t]) listeners[t] = [];
+                        listeners[t].push(fn);
+                    }
+                },
+                querySelector(sel) {
+                    if (sel === 'td b') return this.children[0] && this.children[0].children[0];
+                    if (sel === 'input[type="text"]') return this.children[1] && this.children[1].children[0];
+                    if (sel === 'kbd') return this.children[2] && this.children[2].children[0];
+                    return null;
+                },
+                querySelectorAll(sel) {
+                    return sel === 'tr' ? rows.slice() : [];
+                }
+            };
+            return node;
+        }
+        const addTeamBtn = makeNode('button');
+        const teamContainer = makeNode('tbody');
+        const newComForm = makeNode('form');
+        newComForm.setAttribute('data-initial-team-count', '0');
+        newComForm.checkValidity = () => true;
+        newComForm.submit = () => {};
+        const docForm = {
+            getElementById(id) {
+                if (id === 'addTeamBtn') return addTeamBtn;
+                if (id === 'teamContainer') return teamContainer;
+                if (id === 'newComForm') return newComForm;
+                return null;
+            },
+            createElement: makeNode,
+            addEventListener(t, fn) {
+                if (t === 'DOMContentLoaded') docForm._ready = fn;
+            }
+        };
+        const formCtx = {
+            document: docForm,
+            Notyf: function () { return { error() {}, success() {} }; },
+            Array,
+            String,
+            Number,
+            parseInt
+        };
+        vm.createContext(formCtx);
+        vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'competition_form.js'), 'utf8'), formCtx);
+        docForm._ready();
+
+        // Add 3 teams, delete the middle row, verify renumbering to 1..2 and keys A..B
+        const addClick = listeners['click'][1];
+        const containerClick = listeners['click'][0];
+        addClick({});
+        addClick({});
+        addClick({});
+        assert.strictEqual(rows.length, 3);
+        const middleRow = rows[1];
+        const removeBtn = middleRow.children[3].children[0];
+        removeBtn.closest = (sel) => (sel === 'tr' ? middleRow : (sel === '.remove-team-btn' ? removeBtn : null));
+        containerClick({ target: removeBtn });
+        assert.strictEqual(rows.length, 2);
+        assert.strictEqual(rows[1].children[1].children[0].name, 'teamName2');
+        assert.strictEqual(rows[1].children[2].children[0].textContent, 'B');
+        assert.strictEqual(newComForm.getAttribute('data-initial-team-count'), '2');
+    }
+
+    // 9) Timer mode setTimeout (3s delay -> Interval_Finish) executes cleanly via flushTimeouts()
+    {
+        const h = createHarness();
+        h.context.IsAutoScoring = 0;
+        h.context.ResponderTimerMode = 0;
+        h.context.defaultTime = 18;
+        h.context.IntervalMode = 0;
+        h.context.Seconds = 1;
+        h.context.IsStarted = 1;
+        h.context.Interval_Counting();
+        assert.strictEqual(h.context.Seconds, 0);
+        assert.strictEqual(h.timeouts.size, 1);
+        h.flushTimeouts();
+        assert.strictEqual(h.context.Seconds, 18);
+    }
+}
+
+async function testCodeReviewFixesPart5() {
+    const now = Math.floor(Date.now() / 1000);
+
+    // 1) High #3: Paused responder/round timer restores visible resume button and resumes cleanly
+    for (const modeCfg of [
+        { mode: 'responder', autoScoring: true, timerMode: 3, btnId: 'ResponderResumeTimer' },
+        { mode: 'round', autoScoring: true, timerMode: 0, btnId: 'RoundResumeTimer' }
+    ]) {
+        const h = createHarness({
+            server_now: now,
+            last_problem_type: 0,
+            last_problem_id: 1,
+            has_initial_session: true,
+            initial_problem_html: makeProblemHtml(1, 0),
+            initial_session: {
+                mode: modeCfg.mode,
+                auto_scoring: modeCfg.autoScoring,
+                responder_flow_running: modeCfg.mode === 'responder',
+                round_flow_running: modeCfg.mode === 'round',
+                round_answering: modeCfg.mode === 'round',
+                selected_team: 1,
+                problem_number: 1,
+                timer_started_at: 0,
+                timer_duration: 15,
+                timer_paused: true,
+                timer_remaining: 7,
+                timer_mode: modeCfg.timerMode
+            }
+        });
+        assert.strictEqual(h.getEl(modeCfg.btnId).style.display, 'inline-flex', `${modeCfg.btnId} must show when paused timer restores`);
+        assert.strictEqual(h.context.IsStarted, 1);
+        assert.strictEqual(h.context.IsPaused, 1);
+        assert.strictEqual(h.context.Seconds, 7);
+
+        h.requests.length = 0;
+        h.context.resumePausedFlowTimer();
+        await h.context.sessionSyncChain;
+        assert.strictEqual(h.getEl(modeCfg.btnId).style.display, 'none', `${modeCfg.btnId} must hide after resuming`);
+        assert.strictEqual(h.context.IsPaused, 0);
+        assert.ok(h.timers.size >= 1, 'Countdown interval must restart on resume');
+        assert.ok(h.requests.some((r) => r.data && r.data.timer_action === 'start' && Number(r.data.timer_duration) === 7));
+    }
+
+    // 2) High #4: score_edit uses titleText (not HTML-parsed title) to block stored XSS
+    {
+        let capturedOpts = null;
+        const xssTeam = '<img src=x onerror=alert(1)>';
+        const h = createHarness({
+            Teams: [xssTeam, 'Beta'],
+            scores: [5, 0],
+            team_keys: [0, 1],
+            Swal: {
+                fire(opts) {
+                    capturedOpts = opts;
+                    return Promise.resolve({ isConfirmed: false });
+                }
+            }
+        });
+        h.context.score_edit(0);
+        assert.ok(capturedOpts);
+        assert.strictEqual(capturedOpts.title, undefined, 'Must not pass team name via HTML-parsed title');
+        assert.strictEqual(capturedOpts.titleText, `${xssTeam} 分数设置`);
+    }
+
+    // 3) High #5: Double-click autoScoring_Correct only scores once & closing confirmAns resets isConfirmPending
+    {
+        const h = createHarness({
+            Teams: ['Alpha', 'Beta'],
+            scores: [0, 0],
+            team_keys: [0, 1]
+        });
+        h.context.ResponderDisplay.state.DisplayState.IsAutoScoring = 1;
+        h.context.ResponderDisplay.state.DisplayState.ResponderTimerMode = 1;
+        h.context.ResponderDisplay.state.DisplayState.autoAddValue = 10;
+        h.context.ResponderDisplay.state.DisplayState.autoSubValue = 5;
+        h.context.ResponderDisplay.state.DisplayState.SelectedTeam = 1;
+        h.context.ResponderDisplay.state.DisplayState.CurrentProblemID = 1;
+
+        h.context.ShowAnswer();
+        assert.strictEqual(h.context.ResponderDisplay.state.DisplayState.isConfirmPending, true);
+        h.context.autoScoring_Correct();
+        h.context.autoScoring_Correct();
+        assert.strictEqual(h.context.scores[0], 10, 'Second click must be ignored once confirmAns consumed');
+
+        h.context.ShowAnswer();
+        assert.strictEqual(h.context.ResponderDisplay.state.DisplayState.isConfirmPending, true);
+        h.getEl('confirmAns').dispatchEvent('hidden.bs.toast');
+        assert.strictEqual(h.context.ResponderDisplay.state.DisplayState.isConfirmPending, false);
+        h.context.autoScoring_Incorrect();
+        assert.strictEqual(h.context.scores[0], 10, 'Dismissing confirmAns toast must disarm autoScoring_Incorrect');
+    }
+
+    // 4) High #6: Early pagehide before restoreSessionOnLoad finishes must NOT overwrite server session.json
+    {
+        const h = createHarness({
+            has_initial_session: false
+        }, { deferDomContentLoaded: true });
+        h.fireWindowEvent('pagehide');
+        assert.strictEqual(h.beaconCalls.length, 0, 'Must suppress sendBeacon before restore finishes');
+        h.runDomContentLoaded();
+        h.fireWindowEvent('pagehide');
+        assert.strictEqual(h.beaconCalls.length, 1, 'Must send unload beacon once session restored');
+    }
+
+    // 5) Medium #1: Expired time_responding session does not stick in Responding = 1
+    {
+        const h = createHarness({
+            server_now: now,
+            last_problem_type: 0,
+            last_problem_id: 1,
+            has_initial_session: true,
+            initial_problem_html: makeProblemHtml(1, 0),
+            initial_session: {
+                mode: 'responder',
+                auto_scoring: true,
+                responder_flow_running: true,
+                responding: true,
+                time_responding: 10,
+                timer_started_at: now - 30,
+                timer_duration: 10,
+                timer_paused: false,
+                timer_remaining: 0,
+                timer_mode: 3
+            }
+        });
+        await h.context.sessionSyncChain;
+        assert.strictEqual(h.context.ResponderDisplay.state.DisplayState.Responding, 0);
+        assert.strictEqual(h.context.ResponderDisplay.state.DisplayState.IsResponderFlowRunning, 0);
+        assert.ok(h.requests.some((r) => r.data && r.data.timer_action === 'stop'));
+    }
+
+    // 6) Medium #2, #3, #4, #5, #6 & Low:
+    //    - Interval_Start ignores Seconds <= 0
+    //    - RequestTargetComplexity aborts draw if flow stopped mid-flight
+    //    - ShowAnswer stops ResponderFlow even in manual-scoring mode
+    //    - submitEndCompetition waits for pending scoreQueue flush
+    //    - score_add_custom clamps to 10000 and resetResponderAndTimer clears EarlyResponding
+    {
+        const h = createHarness({
+            Teams: ['Alpha', 'Beta'],
+            scores: [9995, 0],
+            team_keys: [0, 1]
+        });
+        const ds = h.context.ResponderDisplay.state.DisplayState;
+
+        // Interval_Start with 0s is a no-op
+        ds.IsStarted = 0;
+        ds.Seconds = 0;
+        h.context.Interval_Start();
+        assert.strictEqual(ds.IsStarted, 0);
+
+        // score_add_custom caps at 10000
+        h.context.score_add_custom(0, 20);
+        assert.strictEqual(h.context.scores[0], 10000);
+
+        // resetResponderAndTimer clears EarlyResponding
+        ds.EarlyResponding = 1;
+        h.context.resetResponderAndTimer();
+        assert.strictEqual(ds.EarlyResponding, 0);
+
+        // ShowAnswer stops ResponderFlow even when IsAutoScoring == 0
+        ds.IsAutoScoring = 0;
+        ds.ResponderTimerMode = 1;
+        ds.IsResponderFlowRunning = 1;
+        ds.Responding = 1;
+        ds.CurrentProblemID = 1;
+        h.context.ShowAnswer();
+        assert.strictEqual(ds.IsResponderFlowRunning, 0);
+
+        // RequestTargetComplexity aborted if RoundFlow stops before async response completes
+        let capturedComplexitySuccess = null;
+        let drawRequests = 0;
+        h.setAjaxHandler((opts) => {
+            if (opts.url.includes('requestcomplexity=1')) {
+                capturedComplexitySuccess = opts.success;
+                return {};
+            }
+            if (opts.url.startsWith('/main/competition/display/problem') && !opts.url.includes('reshow')) {
+                drawRequests++;
+            }
+            return { ok: true, error: '', data: {} };
+        });
+        // Prevent auto-invoke of opts.success by replacing $.ajax just for this async check
+        const origAjax = h.context.$.ajax;
+        h.context.$.ajax = function (opts) {
+            if (opts.url.includes('requestcomplexity=1')) {
+                capturedComplexitySuccess = opts.success;
+                return Promise.resolve({});
+            }
+            return origAjax(opts);
+        };
+        ds.IsAutoScoring = 1;
+        ds.ResponderTimerMode = 0;
+        ds.IsAutoComplexity = 1;
+        ds.Round_Team_Cnt = 1;
+        ds.IsRoundFlowRunning = 1;
+        h.context.Problem(0);
+        assert.ok(capturedComplexitySuccess);
+        // Stop round flow while complexity lookup is in flight
+        h.context.RoundFlow();
+        assert.strictEqual(ds.IsRoundFlowRunning, 0);
+        capturedComplexitySuccess({ ok: true, error: '', data: { complexity: 2 } });
+        assert.strictEqual(drawRequests, 0, 'Aborted RequestTargetComplexity must not draw a problem');
+        assert.strictEqual(ds.isDrawing, false, 'Abort must unlock isDrawing');
+    }
+
+    // 7) submitEndCompetition drains scoreQueue before issuing /enddisplay
+    {
+        const events = [];
+        let finishScoreAjax = null;
+        const h = createHarness({
+            Teams: ['Alpha', 'Beta'],
+            scores: [0, 0],
+            team_keys: [0, 1],
+            location: { href: '' }
+        });
+        h.context.$.ajax = function (opts) {
+            if (opts.url.startsWith('/main/competition/display/scores')) {
+                events.push('score_start');
+                finishScoreAjax = () => {
+                    events.push('score_done');
+                    if (typeof opts.success === 'function') opts.success({ ok: true });
+                };
+                return Promise.resolve({ ok: true });
+            }
+            if (opts.url.startsWith('/main/competition/display/enddisplay')) {
+                events.push('enddisplay');
+                if (typeof opts.success === 'function') opts.success({ ok: true, data: {} });
+                return Promise.resolve({ ok: true });
+            }
+            return Promise.resolve({ ok: true, data: {} });
+        };
+        h.context.score_add(0);
+        assert.deepStrictEqual(events, ['score_start']);
+        h.context.submitEndCompetition(0);
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(events, ['score_start'], 'enddisplay must wait until scoreQueue finishes');
+        finishScoreAjax();
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(events, ['score_start', 'score_done', 'enddisplay']);
+    }
+}
+
+async function testAuditFixesH4M1ToM8L9() {
+    // 1) H4: HTTP 401 redirects to /start, stops timers & clears onbeforeunload; HTTP 403 alerts & rolls back
+    {
+        const h = createHarness({
+            Teams: ['A', 'B'],
+            scores: [10, 10],
+            team_keys: [0, 1],
+            location: { href: '/main/competition/display?guid=G1' }
+        });
+        h.context.onbeforeunload = () => 'stay';
+        h.context.$.ajax = function (opts) {
+            if (typeof opts.error === 'function') opts.error({ status: 401 });
+        };
+        h.context.Problem(0);
+        assert.strictEqual(h.context.location.href, '/start');
+        assert.strictEqual(h.context.onbeforeunload, undefined);
+        assert.strictEqual(h.context.ResponderDisplay.state.DisplayState.hasAuthRedirected, true);
+
+        const h403 = createHarness({
+            Teams: ['A', 'B'],
+            scores: [10, 10],
+            team_keys: [0, 1],
+            location: { href: '/main/competition/display?guid=G1' }
+        });
+        h403.context.$.ajax = function (opts) {
+            if (typeof opts.error === 'function') opts.error({ status: 403 });
+        };
+        h403.context.score_add(0);
+        assert.strictEqual(h403.context.location.href, '/main/competition/display?guid=G1');
+        assert.strictEqual(h403.context.scores[0], 10);
+        assert(h403.notyfErrors.some((m) => m.includes('403')));
+    }
+
+    // 2) M1 & M3: Mode switch confirms if isConfirmPending and clears IsRoundDelayed / Team_Problems_Count on exit
+    {
+        const swalResponses = [];
+        const h = createHarness({
+            Teams: ['A', 'B'],
+            scores: [0, 0],
+            team_keys: [0, 1],
+            Swal: {
+                fire() {
+                    return Promise.resolve(swalResponses.shift() || { isConfirmed: false });
+                }
+            }
+        });
+        const st = h.context.ResponderDisplay.state.DisplayState;
+        st.isConfirmPending = true;
+        st.ResponderTimerMode = 1;
+        swalResponses.push({ isConfirmed: false });
+        h.context.buttonSwitchTimerMode();
+        await Promise.resolve();
+        assert.strictEqual(st.ResponderTimerMode, 1, 'declining confirmation must keep mode');
+        assert.strictEqual(st.isConfirmPending, true);
+
+        swalResponses.push({ isConfirmed: true });
+        h.context.buttonSwitchTimerMode();
+        await Promise.resolve();
+        assert.strictEqual(st.ResponderTimerMode, 0);
+        assert.strictEqual(st.isConfirmPending, false);
+        assert.strictEqual(st.IsRoundDelayed, 1);
+        st.Team_Problems_Count = 3;
+        h.context.SwitchTimerMode(1);
+        assert.strictEqual(st.IsRoundDelayed, 0);
+        assert.strictEqual(st.Team_Problems_Count, 0);
+    }
+
+    // 3) M2: Manual timer reaching 0 re-enables IntervalSet immediately; Interval_Start at 0 keeps finish timer; showSecondInput clears it
+    {
+        const h = createHarness();
+        const st = h.context.ResponderDisplay.state.DisplayState;
+        st.ResponderTimerMode = 0;
+        st.IsAutoScoring = 0;
+        st.IntervalMode = 0;
+        st.IsResponderFlowRunning = 0;
+        st.IsRoundFlowRunning = 0;
+        st.Seconds = 1;
+        h.context.Interval_Start();
+        assert.strictEqual(h.getEl('IntervalSet').disabled, true);
+        h.tickTimerOnce();
+        assert.strictEqual(st.Seconds, 0);
+        assert.strictEqual(h.getEl('IntervalSet').disabled, false, 'IntervalSet must re-enable immediately at 0');
+        assert.strictEqual(h.timeouts.size, 1);
+
+        h.context.Interval_Start();
+        assert.strictEqual(h.timeouts.size, 1);
+
+        h.context.showSecondInput();
+        assert.strictEqual(h.timeouts.size, 0);
+    }
+
+    // 4) M4, M5 & M8: flowEpoch guards late draw response, ajax includes timeout:10000 + draw_token + expected_last_*
+    {
+        const h = createHarness({ Teams: ['A', 'B'], scores: [0, 0], team_keys: [0, 1] });
+        let capturedOpts = null;
+        h.context.$.ajax = function (opts) {
+            capturedOpts = opts;
+        };
+        h.context.Problem(0);
+        assert(capturedOpts, '$.ajax must be called');
+        assert.strictEqual(capturedOpts.timeout, 10000);
+        assert(String(capturedOpts.data.draw_token || '').startsWith('draw_'));
+        assert.strictEqual(capturedOpts.data.expected_last_type, -1);
+        assert.strictEqual(capturedOpts.data.expected_last_id, 0);
+
+        h.context.SwitchTimerMode(0);
+        capturedOpts.success({ ok: true, data: { type: 0, id: 77, html: makeProblemHtml(77, 0) } });
+        const st = h.context.ResponderDisplay.state.DisplayState;
+        assert.strictEqual(st.CurrentProblemID, 0, 'late response must NOT mount problem in new mode');
+        assert.strictEqual(h.getEl('problemarea').style.display, 'none');
+        assert.strictEqual(st.LastProblemID, 77, 'server drawn ID still preserved for reshow');
+    }
+
+    // 5) M7 & L9: HTTP 409 competition paused locks display read-only; Notyf escapes HTML; btn1 disabled at 10000
+    {
+        const h = createHarness({ Teams: ['A', 'B'], scores: [9999, 0], team_keys: [0, 1] });
+        h.context.setteambuttons(0);
+        assert.strictEqual(h.getEl('btn10').disabled, false);
+        h.context.scores[0] = 10000;
+        h.context.setteambuttons(0);
+        assert.strictEqual(h.getEl('btn10').disabled, true, 'btn1 must disable at upper score bound 10000');
+
+        h.context.ResponderDisplay.ui.notifyError('<img src=x onerror=alert(1)>');
+        assert(h.notyfErrors.some((m) => m.includes('&lt;img') && !m.includes('<img')));
+
+        h.context.$.ajax = function (opts) {
+            if (typeof opts.error === 'function') {
+                opts.error({ status: 409, responseJSON: { ok: false, error: "competition isn't ongoing" } });
+            }
+        };
+        h.context.scores[1] = 0;
+        h.context.score_add(1);
+        assert.strictEqual(h.context.scores[1], 0, 'score rolled back on 409');
+        assert.strictEqual(h.context.ResponderDisplay.state.DisplayState.isReadOnlyPaused, true);
+        assert.strictEqual(h.getEl('nextproblem').disabled, true);
+    }
+}
+
+async function testTimerDeadlineResyncInterleavingWithFixedClock() {
+    const base = 1700000000000;
+    {
+        // Reviewer repro: pageshow/visibilitychange resync followed by delayed interval tick must not double-deduct
+        const h = createHarness({}, { initialNowMs: base });
+        const ctx = h.context;
+        ctx.IsAutoScoring = 0;
+        ctx.ResponderTimerMode = 0;
+        ctx.defaultTime = 10;
+        ctx.Interval_setTime(10);
+
+        ctx.Interval_Start();
+        assert.strictEqual(ctx.DisplayState.timerDeadlineMs, base + 10000);
+        assert.strictEqual(ctx.Seconds, 10);
+
+        h.setNow(base + 1100);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 9);
+
+        h.setNow(base + 2050);
+        h.fireWindowEvent('pageshow');
+        assert.strictEqual(ctx.Seconds, 8);
+
+        h.setNow(base + 2100);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 8, 'delayed tick after pageshow must keep 8s (7.90s left), not 7s');
+
+        // Repeat with visibilitychange (!hidden vs hidden) interleaving
+        h.setNow(base + 4020);
+        ctx.document.hidden = true;
+        h.fireDocEvent('visibilitychange');
+        assert.strictEqual(ctx.Seconds, 8, 'hidden visibilitychange must not resync');
+        ctx.document.hidden = false;
+        h.fireDocEvent('visibilitychange');
+        assert.strictEqual(ctx.Seconds, 6);
+
+        h.setNow(base + 4080);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 6, 'delayed tick after visibilitychange must not double-deduct');
+
+        // Second pageshow + delayed tick interleaving
+        h.setNow(base + 6010);
+        h.fireWindowEvent('pageshow');
+        assert.strictEqual(ctx.Seconds, 4);
+        h.setNow(base + 6090);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 4);
+
+        // Just before deadline (100ms left): must remain 1s and running (no early finish)
+        h.setNow(base + 9900);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 1);
+        assert.strictEqual(ctx.IsStarted, 1);
+        assert.strictEqual(h.getEl('NowTime').innerHTML, '00:01');
+
+        // At exact deadline: reaches 0 and completes cleanly
+        h.setNow(base + 10000);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 0);
+        assert.strictEqual(ctx.IsStarted, 0);
+        assert.strictEqual(ctx.DisplayState.timerDeadlineMs, 0);
+    }
+
+    {
+        // Responder buzz-in window (IntervalMode = 3) with visibilitychange + delayed tick before deadline
+        const h = createHarness({ Teams: ['A', 'B'], scores: [0, 0], team_keys: [0, 1] }, { initialNowMs: base });
+        h.setAjaxHandler((opts) => {
+            if (opts.url.startsWith('/main/competition/display/problem')) {
+                return { ok: true, error: '', data: { type: 0, id: 401, html: makeProblemHtml(401, 0) } };
+            }
+            return { ok: true, error: '', data: {} };
+        });
+        const ctx = h.context;
+        ctx.IsAutoScoring = 1;
+        ctx.ResponderTimerMode = 1;
+        ctx.DefaultType = 0;
+        ctx.timeBefore = 0;
+        ctx.timeResponding = 5;
+        ctx.timeAfter = 10;
+        ctx.IsAutoNextInfo = 0;
+
+        ctx.buttonNextProblem();
+        await ctx.sessionSyncChain;
+        assert.strictEqual(ctx.Responding, 1);
+        assert.strictEqual(ctx.IntervalMode, 3);
+        assert.strictEqual(ctx.Seconds, 5);
+        assert.strictEqual(ctx.DisplayState.timerDeadlineMs, base + 5000);
+
+        h.setNow(base + 2020);
+        ctx.document.hidden = false;
+        h.fireDocEvent('visibilitychange');
+        assert.strictEqual(ctx.Seconds, 3);
+
+        h.setNow(base + 2080);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 3);
+        assert.strictEqual(ctx.Responding, 1);
+
+        h.setNow(base + 4900);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 1);
+        assert.strictEqual(ctx.Responding, 1);
+
+        h.setNow(base + 5000);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 0);
+        assert.strictEqual(ctx.Responding, 0);
+        assert.strictEqual(h.getEl('NowInfo').innerHTML, '等待开始');
+    }
+
+    {
+        // Without active timerDeadlineMs, Interval_Counting falls back cleanly to step-by-step decrement
+        const h = createHarness({}, { initialNowMs: base });
+        const ctx = h.context;
+        ctx.IsAutoScoring = 0;
+        ctx.ResponderTimerMode = 0;
+        ctx.defaultTime = 15;
+        ctx.IntervalMode = 0;
+        ctx.DisplayState.timerDeadlineMs = 0;
+        ctx.IsStarted = 1;
+        ctx.Interval_setTime(3);
+
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 2);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 1);
+        ctx.Interval_Counting();
+        assert.strictEqual(ctx.Seconds, 0);
+        assert.strictEqual(ctx.IsStarted, 0);
+    }
+}
+
 (async () => {
     await testAutoRoundFailureRecoveryAndNextTeam();
     await testAutoRoundF5RefreshBeforeRetry();
@@ -1343,6 +2413,11 @@ async function testResponderWindowCountdownAndTimeout() {
     await testScoringSortDescAndAsc();
     await testInfoAutoNextInRoundResponderAndRestore();
     await testResponderWindowCountdownAndTimeout();
+    await testIssue46RoundFlowModeAndSortingBugs();
+    await testIssue47DrawScoringKeysTimerAndForms();
+    await testCodeReviewFixesPart5();
+    await testAuditFixesH4M1ToM8L9();
+    await testTimerDeadlineResyncInterleavingWithFixedClock();
     console.log('All JS display flow tests passed.');
 })().catch((err) => {
     console.error(err);

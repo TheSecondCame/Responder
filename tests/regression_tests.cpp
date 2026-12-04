@@ -1,8 +1,14 @@
+#ifdef NDEBUG
+#error "regression_tests requires assertions enabled; compile without -DNDEBUG."
+#endif
+
 #include <winsock2.h>
 #include <Windows.h>
 #include <aclapi.h>
 #include <atomic>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -23,13 +29,74 @@
 #include "template_engine.h"
 #include "logging.h"
 #include "problem_upload.h"
+#include "server_core.h"
 
-std::string authentic_token = "CONCURRENCY_TEST_TOKEN_50_CHARS_0123456789ABCDEFGH";
-std::string authentic_pin = "123456";
-problem_list pl;
-problem_list pl_unused;
+#define REQUIRE(cond) \
+    do { \
+        if (!(cond)) { \
+            std::fprintf(stderr, "REQUIRE failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__); \
+            std::abort(); \
+        } \
+    } while (false)
+
+extern std::string authentic_pin;
+extern problem_list pl;
+extern problem_list pl_unused;
+
+static std::string GetTestSessionToken()
+{
+    static std::string token;
+    if (token.empty() || !auth::validate_session(token))
+        token = auth::create_session("127.0.0.1");
+    return token;
+}
 
 namespace fs = std::filesystem;
+
+static void ClearReadOnlyRecursive(const fs::path& root)
+{
+    std::error_code ec;
+    if (!fs::exists(root, ec))
+        return;
+    SetFileAttributesW(root.c_str(), FILE_ATTRIBUTE_NORMAL);
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+    {
+        SetFileAttributesW(it->path().c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
+}
+
+struct TempTestDir
+{
+    fs::path path;
+    explicit TempTestDir(fs::path p) : path(std::move(p))
+    {
+        ClearReadOnlyRecursive(path);
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path, ec);
+    }
+    ~TempTestDir()
+    {
+        ClearReadOnlyRecursive(path);
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+struct ScopedCurrentDir
+{
+    fs::path prev;
+    ScopedCurrentDir() : prev(fs::current_path()) {}
+    explicit ScopedCurrentDir(const fs::path& target) : prev(fs::current_path())
+    {
+        fs::current_path(target);
+    }
+    ~ScopedCurrentDir()
+    {
+        std::error_code ec;
+        fs::current_path(prev, ec);
+    }
+};
 
 static json ParseJsonApiResponse(const httplib::Result& res)
 {
@@ -63,23 +130,30 @@ static void TestProblemUpload(const fs::path& workdir)
     const fs::path alias = workdir / "upload-alias.txt";
     const std::string contents(150000, 'Q');
     WriteText(source, contents);
-    assert(SetFileAttributesW(source.c_str(), FILE_ATTRIBUTE_READONLY));
+    const BOOL ro_set = SetFileAttributesW(source.c_str(), FILE_ATTRIBUTE_READONLY);
+    REQUIRE(ro_set);
 
-    assert(StageProblemUpload(source, destination));
-    assert(ReadAllText(source) == contents);
-    assert(ReadAllText(destination) == contents);
-    assert(GetFileAttributesW(source.c_str()) & FILE_ATTRIBUTE_READONLY);
-    assert(!(GetFileAttributesW(destination.c_str()) & FILE_ATTRIBUTE_READONLY));
-    assert(fs::remove(destination));
+    const bool staged1 = StageProblemUpload(source, destination);
+    REQUIRE(staged1);
+    REQUIRE(ReadAllText(source) == contents);
+    REQUIRE(ReadAllText(destination) == contents);
+    REQUIRE((GetFileAttributesW(source.c_str()) & FILE_ATTRIBUTE_READONLY) != 0);
+    REQUIRE((GetFileAttributesW(destination.c_str()) & FILE_ATTRIBUTE_READONLY) == 0);
+    const bool removed1 = fs::remove(destination);
+    REQUIRE(removed1);
 
     // A second import must work after cleaning up the read-only source's copy.
-    assert(StageProblemUpload(source, destination));
-    assert(!StageProblemUpload(destination, destination));
+    const bool staged2 = StageProblemUpload(source, destination);
+    REQUIRE(staged2);
+    const bool same_path_rejected = StageProblemUpload(destination, destination);
+    REQUIRE(!same_path_rejected);
     fs::create_hard_link(destination, alias);
-    assert(!StageProblemUpload(alias, destination));
-    assert(ReadAllText(destination) == contents);
-    assert(ReadAllText(alias) == contents);
-    assert(!StageProblemUpload(workdir / "missing.txt", destination));
+    const bool alias_rejected = StageProblemUpload(alias, destination);
+    REQUIRE(!alias_rejected);
+    REQUIRE(ReadAllText(destination) == contents);
+    REQUIRE(ReadAllText(alias) == contents);
+    const bool missing_rejected = StageProblemUpload(workdir / "missing.txt", destination);
+    REQUIRE(!missing_rejected);
     assert(ReadAllText(destination) == contents);
     assert(!StageProblemUpload(source, workdir / "missing-directory" / "upload.txt"));
 
@@ -356,7 +430,9 @@ static void TestSessionWriteFailurePreservesPreviousAndRetries(const fs::path& w
 
 static void TestPauseFinishSyncRace(const fs::path& workdir)
 {
-    fs::create_directories(workdir / "data" / "competitions");
+    const fs::path case_dir = workdir / "pause_finish_race_isolated";
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd_guard(case_dir);
     const std::string guid = "test-race-guid";
 
     for (int iter = 0; iter < 50; ++iter) {
@@ -398,8 +474,11 @@ static void TestPauseFinishSyncRace(const fs::path& workdir)
             competition c;
             c.load(guid);
             c.competition_status = target_status;
-            competition_session::clear(guid);
             c.save();
+            if (target_status == competition::PAUSED)
+                competition_session::pause_if_present(guid, c.teams.size());
+            else
+                competition_session::clear(guid);
         });
 
         start.store(true, std::memory_order_release);
@@ -409,10 +488,22 @@ static void TestPauseFinishSyncRace(const fs::path& workdir)
         competition final_c;
         final_c.load(guid);
         assert(final_c.competition_status == target_status);
-        fs::path session_path = workdir / "data" / "competitions" / guid / "session.json";
-        assert(!fs::exists(session_path));
+        fs::path session_path = case_dir / "data" / "competitions" / guid / "session.json";
+        if (target_status == competition::FINISHED)
+        {
+            assert(!fs::exists(session_path));
+        }
+        else if (fs::exists(session_path))
+        {
+            competition_session paused_s;
+            assert(paused_s.load(guid, final_c.teams.size()));
+            assert(paused_s.timer_started_at == 0);
+        }
 
-        // Post-pause/finish delayed sync under per-competition lock must observe non-ONGOING and leave session absent
+        // Post-pause/finish delayed sync under per-competition lock must observe non-ONGOING and leave session unchanged
+        std::string before_delayed;
+        if (fs::exists(session_path))
+            before_delayed = ReadAllText(session_path);
         {
             auto comp_mtx = get_competition_mutex(guid);
             std::lock_guard<std::mutex> lock(*comp_mtx);
@@ -420,7 +511,53 @@ static void TestPauseFinishSyncRace(const fs::path& workdir)
             delayed_c.load(guid);
             assert(delayed_c.competition_status != competition::ONGOING);
         }
-        assert(!fs::exists(session_path));
+        if (target_status == competition::FINISHED)
+            assert(!fs::exists(session_path));
+        else if (!before_delayed.empty())
+            assert(ReadAllText(session_path) == before_delayed);
+    }
+
+    // Real HTTP handler verification: concurrent /display/session racing against /display/pause & /display/enddisplay
+    {
+        const std::string http_guid = "AAAA1111-2222-3333-4444-555566667777";
+        competition hc;
+        hc.guid = http_guid;
+        hc.name = "HttpPauseFinishRace";
+        hc.teams = { { "T1", 'A' }, { "T2", 'B' } };
+        hc.team_scores = { 0, 0 };
+        hc.competition_status = competition::ONGOING;
+        REQUIRE(hc.save());
+        competition_session::clear(http_guid);
+
+        competition_display_session_handler cdsh;
+        competition_pause_handler cph;
+        competition_enddisplay_handler cdeh;
+        httplib::Server svr;
+        cdsh.set_handler(svr);
+        cph.set_handler(svr);
+        cdeh.set_handler(svr);
+        const int port = svr.bind_to_any_port("127.0.0.1");
+        REQUIRE(port > 0);
+        std::thread server_thread([&]() { svr.listen_after_bind(); });
+        struct Stopper {
+            httplib::Server& s;
+            std::thread& t;
+            ~Stopper() { s.stop(); if (t.joinable()) t.join(); }
+        } stopper{ svr, server_thread };
+        svr.wait_until_ready();
+
+        httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
+        httplib::Client cli("127.0.0.1", port);
+        REQUIRE(cli.Post(("/main/competition/display/pause?guid=" + http_guid).c_str(), hdrs, "", "application/x-www-form-urlencoded")->status == 200);
+        auto rDelayed = cli.Post("/main/competition/display/session", hdrs, "guid=" + http_guid + "&timer_action=start&timer_duration=15", "application/x-www-form-urlencoded");
+        REQUIRE(rDelayed && rDelayed->status == 409);
+
+        hc.competition_status = competition::ONGOING;
+        REQUIRE(hc.save());
+        REQUIRE(cli.Post(("/main/competition/display/enddisplay?guid=" + http_guid + "&action=1").c_str(), hdrs, "", "application/x-www-form-urlencoded")->status == 200);
+        auto rDelayedAfterFinish = cli.Post("/main/competition/display/session", hdrs, "guid=" + http_guid + "&timer_action=start&timer_duration=15", "application/x-www-form-urlencoded");
+        REQUIRE(rDelayedAfterFinish && rDelayedAfterFinish->status == 409);
+        REQUIRE(!fs::exists(case_dir / "data" / "competitions" / http_guid / "session.json"));
     }
 }
 
@@ -625,7 +762,7 @@ static void TestConcurrentRequestContextRouting()
                 cli.set_keep_alive(true);
                 cli.set_connection_timeout(5, 0);
                 cli.set_read_timeout(5, 0);
-                httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+                httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
 
                 // Establish connection before barrier so all 8 workers hit handlers concurrently
                 httplib::Result warmup(nullptr, httplib::Error::Connection);
@@ -641,7 +778,13 @@ static void TestConcurrentRequestContextRouting()
                     ++failures;
                     std::lock_guard<std::mutex> lk(err_mutex);
                     if (err_samples.size() < 5)
-                        err_samples.push_back("warmup GET failed: err=" + std::to_string(static_cast<int>(warmup.error())));
+                    {
+                        const int st = warmup ? warmup->status : 0;
+                        const std::string preview = warmup ? warmup->body.substr(0, 160) : std::string();
+                        err_samples.push_back("warmup GET failed: status=" + std::to_string(st)
+                            + " err=" + std::to_string(static_cast<int>(warmup.error()))
+                            + " body=" + preview);
+                    }
                 }
 
                 ready_count.fetch_add(1, std::memory_order_acq_rel);
@@ -821,7 +964,7 @@ static void TestCompetitionStateMachineAndErrorPages(const fs::path& workdir)
     svr.wait_until_ready();
 
     httplib::Client cli("127.0.0.1", port);
-    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+    httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
 
     // #8: Error pages return informative HTML + proper status codes instead of blank pages
     auto rNotExistDetail = cli.Get("/main/competition/detail?guid=not-exist", hdrs);
@@ -1217,7 +1360,7 @@ static void TestDeleteReturnProblemsWriteFailureAndRetry(const fs::path& workdir
     svr.wait_until_ready();
 
     httplib::Client cli("127.0.0.1", port);
-    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+    httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
 
     auto rCreate = cli.Post("/main/competition/new", hdrs,
         "name=ReturnFailTest&description=Desc&choiceCount=2&completionCount=0&infoCount=0&teamName1=Alpha&teamName2=Beta",
@@ -1437,7 +1580,8 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
     } cwd_guard{ fs::current_path() };
     fs::current_path(case_dir);
 
-    // 1) Malformed problem & competition JSON arrays must not throw json::type_error
+    // 1) Malformed problem & competition JSON arrays must not throw json::type_error,
+    //    and choice entries with <4 valid options fail integrity checks instead of loading partial options.
     {
         WriteText(case_dir / "data" / "problems" / "problem_list.json",
             R"({"choice_problems":[["bad_id",0],[1,0]],"completion_problems":"not-array","info_problems":[[1]]})");
@@ -1446,10 +1590,8 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
         std::ostringstream log;
         problem_list malformed_pl;
         assert(!malformed_pl.load("data/problems/problem_list.json", log));
-        assert(malformed_pl.choice_problems.size() == 1);
-        assert(malformed_pl.choice_problems[0].first.content == "Safe Q");
-        assert(malformed_pl.choice_problems[0].first.options.size() == 1);
-        assert(malformed_pl.choice_problems[0].first.options[0] == "OptC");
+        assert(!malformed_pl.integrity_ok);
+        assert(malformed_pl.choice_problems.empty());
         assert(malformed_pl.completion_problems.empty());
         assert(malformed_pl.info_problems.empty());
 
@@ -1471,6 +1613,9 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
         "OptB\n"
         "OptC\n"
         "OptD\n"
+        "A\n\n"
+        "1 1\n"
+        "CompStem <img src=x onerror=alert(2)>\n"
         "A & <B>\n");
     assert(problem_list::convert(bank_txt.string(), "data/problems/"));
 
@@ -1506,7 +1651,7 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
     svr.wait_until_ready();
 
     httplib::Client cli("127.0.0.1", port);
-    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+    httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
 
     const std::string comp_name = "Match</script><img src=x onerror=alert(1)>&\"Test\"";
     const std::string comp_desc = "Desc<script>alert(2)</script>";
@@ -1516,7 +1661,7 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
     const std::string body =
         "name=" + EncodeFormComponent(comp_name) +
         "&description=" + EncodeFormComponent(comp_desc) +
-        "&choiceCount=1&completionCount=0&infoCount=0" +
+        "&choiceCount=1&completionCount=1&infoCount=0" +
         "&teamName1=" + EncodeFormComponent(team1) +
         "&teamName2=" + EncodeFormComponent(team2);
 
@@ -1572,7 +1717,15 @@ static void TestHtmlEscapingAndMalformedJsonSafety(const fs::path& workdir)
         assert_no_raw_xss(drawn_html);
         assert(drawn_html.find("Stem &lt;img src=x onerror=alert(1)&gt; &amp; &quot;Q&quot;") != std::string::npos);
         assert(drawn_html.find("OptA &lt;script&gt;1&lt;/script&gt;") != std::string::npos);
-        assert(drawn_html.find("A &amp; &lt;B&gt;") != std::string::npos);
+    }
+
+    auto rDrawComp = cli.Post(("/main/competition/display/problem?guid=" + guid + "&type=1").c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    {
+        auto jDrawComp = ParseJsonApiResponse(rDrawComp);
+        assert(rDrawComp->status == 200 && jDrawComp["ok"] == true);
+        const std::string comp_html = jDrawComp["data"]["html"].get<std::string>();
+        assert_no_raw_xss(comp_html);
+        assert(comp_html.find("A &amp; &lt;B&gt;") != std::string::npos);
     }
 
     httplib::UploadFormDataItems upload_items = {
@@ -1634,7 +1787,7 @@ static void TestStrictBankValidationOnMergeAndDedup(const fs::path& workdir)
     svr.wait_until_ready();
 
     httplib::Client cli("127.0.0.1", port);
-    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+    httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
 
     auto assert_memory_intact = [&]() {
         assert(pl.choice_problems.size() == 1 && pl.choice_problems[0].first.content == "OLD_CHOICE");
@@ -1657,12 +1810,12 @@ static void TestStrictBankValidationOnMergeAndDedup(const fs::path& workdir)
         auto rMerge = cli.Post("/main/problems", hdrs, upload_items);
         assert(rMerge && rMerge->status == 200);
         assert(rMerge->body.find("alert-danger") != std::string::npos);
-        assert(rMerge->body.find("操作未完成，原有题库保持不变") != std::string::npos);
+        assert(rMerge->body.find("操作未完成，原有题库与备份均保持不变") != std::string::npos);
 
         auto rDedup = cli.Post("/main/problems", hdrs, "action=dedup", "application/x-www-form-urlencoded");
         assert(rDedup && rDedup->status == 200);
         assert(rDedup->body.find("alert-danger") != std::string::npos);
-        assert(rDedup->body.find("操作未完成，原有题库保持不变") != std::string::npos);
+        assert(rDedup->body.find("操作未完成，原有题库与备份均保持不变") != std::string::npos);
 
         assert(!fs::exists(case_dir / "data" / "problems_tmp"));
         assert(!fs::exists(case_dir / "data" / "problems_old"));
@@ -1753,10 +1906,9 @@ static void TestBankOpsParseAndMerge()
     std::ostringstream log;
     problem_list parsed;
 
-    // Covers all 3 types, invalid complexity clamping, malformed header line skipping, empty lines, and CRLF
+    // Covers all 3 types, invalid complexity clamping, blank lines, and CRLF
     const std::string valid_crlf =
         "\r\n"
-        "not_a_header garbage line\r\n"
         "9 0\r\n"
         "Choice Stem\r\n"
         "OptA\r\n"
@@ -1789,7 +1941,30 @@ static void TestBankOpsParseAndMerge()
     assert(parsed.info_problems.size() == 1);
     assert(parsed.info_problems[0].first.complexity == 3);
     assert(parsed.info_problems[0].first.info == std::vector<std::string>({ "Clue1", "Clue2", "Clue3", "Clue4" }));
-    assert(log.str().find("Skipping line") != std::string::npos);
+
+    // Malformed header, blank lines inside block, trailing header tokens, or invalid choice answer must abort immediately (H1)
+    {
+        std::ostringstream err_log;
+        problem_list p_hdr;
+        std::istringstream s_hdr("not_a_header garbage line\r\n1 0\r\nStem\r\nA\r\nB\r\nC\r\nD\r\nA\r\n");
+        assert(!bank_ops::parse_problems_stream(s_hdr, p_hdr, err_log, false));
+        assert(p_hdr.choice_problems.empty());
+
+        problem_list p_blank;
+        std::istringstream s_blank("1 0\r\nStem\r\nOptA\r\n\r\nOptC\r\nOptD\r\nA\r\n");
+        assert(!bank_ops::parse_problems_stream(s_blank, p_blank, err_log, false));
+        assert(p_blank.choice_problems.empty());
+
+        problem_list p_extra;
+        std::istringstream s_extra("1 0 extra_token\r\nComp Stem\r\n42\r\n");
+        assert(!bank_ops::parse_problems_stream(s_extra, p_extra, err_log, false));
+        assert(p_extra.completion_problems.empty());
+
+        problem_list p_ans;
+        std::istringstream s_ans("1 0\r\nChoice Bad Ans\r\nOptA\r\nOptB\r\nOptC\r\nOptD\r\nZ\r\n");
+        assert(!bank_ops::parse_problems_stream(s_ans, p_ans, err_log, false));
+        assert(p_ans.choice_problems.empty());
+    }
 
     // Truncated choice block must fail cleanly instead of inserting partial item
     problem_list bad_parsed;
@@ -1946,6 +2121,17 @@ static void TestCompetitionRankingAndScoresParsing()
     assert(ranking[3].team_name == "NegTeam" && ranking[3].score == -5 && ranking[3].ranking == 4);
     assert(ranking[4].team_name == "ElimOne" && ranking[4].score == -1 && ranking[4].ranking == -1);
 
+    // Short team_scores vector must safely default missing teams to 0
+    competition short_c;
+    short_c.teams = { { "T1", 'A' }, { "T2", 'B' }, { "T3", 'C' } };
+    short_c.team_scores = { 10 };
+    competition_result_info::teamlist short_ranking;
+    competition_result_info::get_ranking(short_c, short_ranking);
+    REQUIRE(short_ranking.size() == 3);
+    REQUIRE(short_ranking[0].team_name == "T1" && short_ranking[0].score == 10 && short_ranking[0].ranking == 1);
+    REQUIRE(short_ranking[1].team_name == "T2" && short_ranking[1].score == 0 && short_ranking[1].ranking == 2);
+    REQUIRE(short_ranking[2].team_name == "T3" && short_ranking[2].score == 0 && short_ranking[2].ranking == 2);
+
     std::ostringstream log;
     std::vector<int> parsed;
     std::istringstream good_ss(" 12 \r\n-1\r\n\t0\r\n");
@@ -1977,24 +2163,74 @@ static void TestTemplateEngineAndJsonApiContract()
     assert(frame_html.find("/assets/js/sweetalert2.js") != std::string::npos);
     assert(frame_html.find("sweetalert.min.js") == std::string::npos);
 
-    // Verify 401 unauthorized response on is_json_api handler returns structured JSON
+    // Verify 401 unauthorized response across all 10 is_json_api handlers returns structured JSON
     competition_start_handler csh;
+    competition_pause_handler cph;
+    competition_resume_handler crh;
+    competition_finish_handler cfh;
+    competition_enddisplay_handler cdeh;
+    competition_display_scores_handler cdscores;
+    competition_display_problem_handler cdph;
+    competition_display_session_handler cdsh;
+    competition_delete_handler cdh;
+    competition_copy_handler cch;
+
     httplib::Server svr;
     csh.set_handler(svr);
+    cph.set_handler(svr);
+    crh.set_handler(svr);
+    cfh.set_handler(svr);
+    cdeh.set_handler(svr);
+    cdscores.set_handler(svr);
+    cdph.set_handler(svr);
+    cdsh.set_handler(svr);
+    cdh.set_handler(svr);
+    cch.set_handler(svr);
+
     int port = svr.bind_to_any_port("127.0.0.1");
     assert(port > 0);
     std::thread server_thread([&]() { svr.listen_after_bind(); });
     svr.wait_until_ready();
 
     httplib::Client cli("127.0.0.1", port);
-    auto rUnauth = cli.Post("/main/competition/display/start?guid=00000000-0000-0000-0000-000000000000", "", "application/x-www-form-urlencoded");
+    const char* api_routes[] = {
+        "/main/competition/display/start?guid=00000000-0000-0000-0000-000000000000",
+        "/main/competition/display/pause?guid=00000000-0000-0000-0000-000000000000",
+        "/main/competition/display/resume?guid=00000000-0000-0000-0000-000000000000",
+        "/main/competition/display/finish?guid=00000000-0000-0000-0000-000000000000",
+        "/main/competition/display/enddisplay?guid=00000000-0000-0000-0000-000000000000&action=0",
+        "/main/competition/display/scores?guid=00000000-0000-0000-0000-000000000000&team=0&score=1",
+        "/main/competition/display/problem?guid=00000000-0000-0000-0000-000000000000&type=0",
+        "/main/competition/display/session",
+        "/main/competition/delete?guid=00000000-0000-0000-0000-000000000000",
+        "/main/competition/copy?guid=00000000-0000-0000-0000-000000000000"
+    };
+    for (const char* route : api_routes)
     {
+        auto rUnauth = cli.Post(route, "", "application/x-www-form-urlencoded");
         auto j = ParseJsonApiResponse(rUnauth);
-        assert(rUnauth->status == 401 && j["ok"] == false && j["error"] == "unauthorized");
+        REQUIRE(rUnauth->status == 401 && j["ok"] == false && j["error"] == "unauthorized");
     }
 
     svr.stop();
     server_thread.join();
+
+    // Verify template auto-discovery still succeeds when running from a deeply nested directory without set_template_dir
+    {
+        const fs::path nested = fs::current_path() / "nested" / "a" / "b" / "c" / "d";
+        fs::create_directories(nested);
+        ScopedCurrentDir nested_cwd(nested);
+        set_template_dir(fs::path{});
+        const std::string fallback_rendered = render_template("layout_index.html", {
+            { "PAGE_TITLE", "NestedLayout" },
+            { "BREADCRUMB_HTML", "" },
+            { "CONTENT", "<div>OK</div>" }
+        });
+        REQUIRE(fallback_rendered.find("NestedLayout") != std::string::npos);
+#ifdef RESPONDER_ASSETS_DIR
+        set_template_dir(fs::path(RESPONDER_ASSETS_DIR) / "templates");
+#endif
+    }
 }
 
 static void TestDrawProblemPersistFailurePreservesPoolsAndRetries(const fs::path& workdir)
@@ -2118,6 +2354,8 @@ static void TestDrawProblemPersistFailurePreservesPoolsAndRetries(const fs::path
         assert(unit_live.choice_problems[0].second == 1);
         assert(unit_unused.choice_problems.empty());
         assert(comp_used.choice_problems.size() == 1 && comp_used.choice_problems[0].first.id == 1);
+        std::error_code rm_ec;
+        fs::remove_all(unit_comp_dir, rm_ec);
     }
 
     // 2) Full HTTP POST /main/competition/display/problem failure + retry verification
@@ -2159,7 +2397,7 @@ static void TestDrawProblemPersistFailurePreservesPoolsAndRetries(const fs::path
     svr.wait_until_ready();
 
     httplib::Client cli("127.0.0.1", port);
-    httplib::Headers hdrs = { { "Cookie", "token=" + authentic_token } };
+    httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
 
     auto rCreate = cli.Post("/main/competition/new", hdrs,
         "name=DrawFailComp&description=Desc&choiceCount=1&completionCount=0&infoCount=0&teamName1=Alpha&teamName2=Beta",
@@ -2242,16 +2480,1794 @@ static void TestDrawProblemPersistFailurePreservesPoolsAndRetries(const fs::path
     }
 }
 
+static void TestAuthSecurityAndSessions()
+{
+    // 1. Cookie boundary parsing (must not substring-match my_token as token)
+    assert(get_cookie_value("my_token=evil; token=REAL123", "token") == "REAL123");
+    assert(get_cookie_value("my_token=evil", "token").empty());
+    assert(get_cookie_value("  foo = bar ;  token =  ABC_XYZ ; baz=1 ", "token") == "ABC_XYZ");
+    assert(get_cookie_value("token=; token=SECOND", "token") == "SECOND");
+
+    // 2. CSPRNG token generation
+    const std::string t1 = generate_random_token(48, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
+    const std::string t2 = generate_random_token(48, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
+    assert(t1.size() == 48 && t2.size() == 48 && t1 != t2);
+
+    // 3. Session sliding TTL & revocation
+    auth::revoke_all_sessions();
+    auth::reset_login_rate_limit();
+    auth::set_session_ttl_seconds_for_test(1);
+    const std::string exp_tok = auth::create_session("127.0.0.1");
+    assert(auth::validate_session(exp_tok));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    assert(!auth::validate_session(exp_tok));
+    auth::set_session_ttl_seconds_for_test(0); // restore default 12h
+
+    // 4. End-to-end HTTP auth: PIN rate limit, independent sessions, HttpOnly/SameSite cookie, POST logout, CSRF
+    {
+        std::lock_guard<std::mutex> lk(authentic_pin_mutex);
+        authentic_pin = "654321";
+    }
+    httplib::Server svr;
+    start_page sp;
+    login_handler lh;
+    logout_handler lop;
+    main_page mp;
+    competition_start_handler csh;
+    sp.set_handler(svr);
+    lh.set_handler(svr);
+    lop.set_handler(svr);
+    mp.set_handler(svr);
+    csh.set_handler(svr);
+
+    int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    struct ServerStopper {
+        httplib::Server& s;
+        std::thread& t;
+        ~ServerStopper() {
+            s.stop();
+            if (t.joinable()) t.join();
+        }
+    } stopper{ svr, server_thread };
+    svr.wait_until_ready();
+
+    std::ostringstream log_capture;
+    std::streambuf* prev_cout = std::cout.rdbuf(log_capture.rdbuf());
+    struct CoutRestorer {
+        std::streambuf* prev;
+        ~CoutRestorer() { std::cout.rdbuf(prev); }
+    } restorer{ prev_cout };
+
+    httplib::Client cli("127.0.0.1", port);
+
+    // First 3 wrong PIN attempts -> 401; 4th -> 429 with Retry-After
+    for (int i = 0; i < 3; ++i)
+    {
+        auto rFail = cli.Post("/start", "pin=000000", "application/x-www-form-urlencoded");
+        assert(rFail && rFail->status == 401);
+    }
+    {
+        auto rLock = cli.Post("/start", "pin=000000", "application/x-www-form-urlencoded");
+        assert(rLock && rLock->status == 429);
+        assert(rLock->has_header("Retry-After"));
+        // Subsequent locked attempt does not even allow valid PIN until lockout clears
+        auto rBlockedEvenValid = cli.Post("/start", "pin=654321", "application/x-www-form-urlencoded");
+        assert(rBlockedEvenValid && rBlockedEvenValid->status == 429);
+    }
+    // Failed audit logs must NOT contain plaintext submitted or expected PIN
+    const std::string fail_logs = log_capture.str();
+    assert(fail_logs.find("Failed login attempt") != std::string::npos);
+    assert(fail_logs.find("000000") == std::string::npos);
+    assert(fail_logs.find("654321") == std::string::npos);
+
+    // Reset rate limit (simulating lockout elapsed) and perform two independent logins
+    auth::reset_login_rate_limit();
+    log_capture.str("");
+    log_capture.clear();
+
+    auto rLogin1 = cli.Post("/start", "pin=654321", "application/x-www-form-urlencoded");
+    assert(rLogin1 && rLogin1->status == 302);
+    assert(rLogin1->get_header_value("Location") == "/main");
+    const std::string set_cookie1 = rLogin1->get_header_value("Set-Cookie");
+    assert(set_cookie1.find("HttpOnly") != std::string::npos);
+    assert(set_cookie1.find("SameSite=Lax") != std::string::npos);
+    const std::string token1 = get_cookie_value(set_cookie1, "token");
+    assert(token1.size() >= 32);
+
+    std::string rotated_pin;
+    {
+        std::lock_guard<std::mutex> lk(authentic_pin_mutex);
+        rotated_pin = authentic_pin;
+    }
+    assert(rotated_pin != "654321");
+    // New PIN must NOT be logged to server log stream
+    assert(log_capture.str().find(rotated_pin) == std::string::npos);
+
+    auto rLogin2 = cli.Post("/start", "pin=" + rotated_pin, "application/x-www-form-urlencoded");
+    assert(rLogin2 && rLogin2->status == 302);
+    const std::string token2 = get_cookie_value(rLogin2->get_header_value("Set-Cookie"), "token");
+    assert(token2.size() >= 32 && token2 != token1);
+
+    // GET /start with valid HttpOnly cookie redirects to /main
+    auto rStartAuthed = cli.Get("/start", httplib::Headers{ { "Cookie", "token=" + token1 } });
+    assert(rStartAuthed && rStartAuthed->status == 302);
+    assert(rStartAuthed->get_header_value("Location") == "/main");
+
+    // GET /logout must NOT revoke session (returns 405 Method Not Allowed)
+    auto rGetLogout = cli.Get("/logout", httplib::Headers{ { "Cookie", "token=" + token1 } });
+    assert(rGetLogout && rGetLogout->status == 405);
+    assert(auth::validate_session(token1));
+
+    // CSRF checks: cross-origin Origin / Referer / Sec-Fetch-Site must return 403
+    const std::string host_val = "127.0.0.1:" + std::to_string(port);
+    {
+        auto rCsrfOrigin = cli.Post("/main/competition/display/start?guid=00000000-0000-0000-0000-000000000000",
+            httplib::Headers{
+                { "Cookie", "token=" + token1 },
+                { "Host", host_val },
+                { "Origin", "http://evil.example" }
+            },
+            "", "application/x-www-form-urlencoded");
+        auto j = ParseJsonApiResponse(rCsrfOrigin);
+        assert(rCsrfOrigin->status == 403 && j["ok"] == false && j["error"] == "csrf_forbidden");
+    }
+    {
+        auto rCsrfNull = cli.Post("/main/competition/display/start?guid=00000000-0000-0000-0000-000000000000",
+            httplib::Headers{
+                { "Cookie", "token=" + token1 },
+                { "Host", host_val },
+                { "Origin", "null" }
+            },
+            "", "application/x-www-form-urlencoded");
+        assert(rCsrfNull && rCsrfNull->status == 403);
+    }
+    {
+        auto rCsrfReferer = cli.Post("/logout",
+            httplib::Headers{
+                { "Cookie", "token=" + token1 },
+                { "Host", host_val },
+                { "Referer", "http://evil.example/attack.html" }
+            },
+            "", "application/x-www-form-urlencoded");
+        assert(rCsrfReferer && rCsrfReferer->status == 403);
+        assert(auth::validate_session(token1));
+    }
+    {
+        auto rCsrfFetchSite = cli.Post("/logout",
+            httplib::Headers{
+                { "Cookie", "token=" + token1 },
+                { "Host", host_val },
+                { "Sec-Fetch-Site", "cross-site" }
+            },
+            "", "application/x-www-form-urlencoded");
+        assert(rCsrfFetchSite && rCsrfFetchSite->status == 403);
+        assert(auth::validate_session(token1));
+    }
+    // Same-origin POST /logout revokes token1 while keeping token2 active
+    auto rPostLogout = cli.Post("/logout",
+        httplib::Headers{
+            { "Cookie", "token=" + token1 },
+            { "Host", host_val },
+            { "Origin", "http://" + host_val },
+            { "Sec-Fetch-Site", "same-origin" }
+        },
+        "", "application/x-www-form-urlencoded");
+    assert(rPostLogout && rPostLogout->status == 302);
+    assert(rPostLogout->get_header_value("Location") == "/");
+    assert(rPostLogout->get_header_value("Set-Cookie").find("Max-Age=0") != std::string::npos);
+
+    // token1 is now dead; token2 stays valid
+    assert(!auth::validate_session(token1));
+    assert(auth::validate_session(token2));
+    auto rApiRevoked = cli.Post("/main/competition/display/start?guid=00000000-0000-0000-0000-000000000000",
+        httplib::Headers{ { "Cookie", "token=" + token1 } }, "", "application/x-www-form-urlencoded");
+    assert(rApiRevoked && rApiRevoked->status == 401);
+    auto rMainRevoked = cli.Get("/main", httplib::Headers{ { "Cookie", "token=" + token1 } });
+    assert(rMainRevoked && rMainRevoked->body.find("window.location.href = \"/\"") != std::string::npos);
+    assert(rMainRevoked->get_header_value("Set-Cookie").find("Max-Age=0") != std::string::npos);
+
+    auto rMain2 = cli.Get("/main", httplib::Headers{ { "Cookie", "token=" + token2 } });
+    assert(rMain2 && rMain2->status == 200);
+
+    auth::revoke_all_sessions();
+    auth::reset_login_rate_limit();
+}
+
+static void TestPayloadLimitsAndExceptionHandler()
+{
+    auth::revoke_all_sessions();
+    httplib::Server svr;
+    responder_http::configure_server_defaults(svr);
+
+    login_handler lh;
+    competition_start_handler csh;
+    lh.set_handler(svr);
+    csh.set_handler(svr);
+
+    responder_http::register_json_api_route("/main/competition/display/boom-api");
+    svr.Get("/boom-html", [](const httplib::Request&, httplib::Response&) {
+        throw std::runtime_error("secret_internal_path_C:\\sensitive\\db");
+    });
+    svr.Post("/main/competition/display/boom-api", [](const httplib::Request&, httplib::Response&) {
+        throw std::runtime_error("secret_internal_api_exception");
+    });
+
+    int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    struct ServerStopper {
+        httplib::Server& s;
+        std::thread& t;
+        ~ServerStopper() {
+            s.stop();
+            if (t.joinable()) t.join();
+        }
+    } stopper{ svr, server_thread };
+    svr.wait_until_ready();
+
+    std::ostringstream log_capture;
+    std::streambuf* prev_cout = std::cout.rdbuf(log_capture.rdbuf());
+    struct CoutRestorer {
+        std::streambuf* prev;
+        ~CoutRestorer() { std::cout.rdbuf(prev); }
+    } restorer{ prev_cout };
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_read_timeout(5, 0);
+
+    // 1. Unauthenticated oversized POST on protected JSON route -> 401 immediately BEFORE reading 32MB body
+    {
+        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<u_short>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+        const std::string raw_req =
+            "POST /main/competition/display/start?guid=00000000-0000-0000-0000-000000000000 HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Connection: close\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+            "Content-Length: 33554432\r\n"
+            "\r\n";
+        assert(send(sock, raw_req.data(), static_cast<int>(raw_req.size()), 0) == static_cast<int>(raw_req.size()));
+        std::string raw_resp;
+        char buf[2048];
+        int n = 0;
+        while ((n = recv(sock, buf, sizeof(buf), 0)) > 0)
+            raw_resp.append(buf, static_cast<size_t>(n));
+        closesocket(sock);
+        assert(raw_resp.find("401") != std::string::npos);
+        assert(raw_resp.find("\"unauthorized\"") != std::string::npos);
+    }
+
+    // 2. Oversized POST on /start -> 413 immediately BEFORE reading body
+    {
+        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<u_short>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+        const std::string raw_req =
+            "POST /start HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Connection: close\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+            "Content-Length: 131072\r\n"
+            "\r\n";
+        assert(send(sock, raw_req.data(), static_cast<int>(raw_req.size()), 0) == static_cast<int>(raw_req.size()));
+        std::string raw_resp;
+        char buf[2048];
+        int n = 0;
+        while ((n = recv(sock, buf, sizeof(buf), 0)) > 0)
+            raw_resp.append(buf, static_cast<size_t>(n));
+        closesocket(sock);
+        assert(raw_resp.find("413") != std::string::npos);
+    }
+
+    // 3. Authenticated oversized POST (> 8MB) on JSON API -> 413 JSON
+    const std::string tok = auth::create_session("127.0.0.1");
+    {
+        std::string too_big(9u * 1024u * 1024u, 'B');
+        auto rTooBig = cli.Post("/main/competition/display/start?guid=00000000-0000-0000-0000-000000000000",
+            httplib::Headers{ { "Cookie", "token=" + tok } },
+            too_big, "application/x-www-form-urlencoded");
+        auto j = ParseJsonApiResponse(rTooBig);
+        assert(rTooBig->status == 413 && j["ok"] == false && j["error"] == "payload_too_large");
+    }
+
+    // 4. Unhandled exception on HTML route -> 500 Chinese error page, no EXCEPTION_WHAT leak
+    {
+        auto rHtmlErr = cli.Get("/boom-html");
+        assert(rHtmlErr && rHtmlErr->status == 500);
+        assert(!rHtmlErr->has_header("EXCEPTION_WHAT"));
+        assert(rHtmlErr->body.find("secret_internal_path") == std::string::npos);
+        assert(rHtmlErr->body.find("服务器内部错误") != std::string::npos);
+    }
+
+    // 5. Unhandled exception on JSON API route -> 500 JSON contract, no EXCEPTION_WHAT leak
+    {
+        auto rApiErr = cli.Post("/main/competition/display/boom-api",
+            httplib::Headers{ { "Cookie", "token=" + tok } },
+            "", "application/x-www-form-urlencoded");
+        auto j = ParseJsonApiResponse(rApiErr);
+        assert(rApiErr->status == 500 && j["ok"] == false && j["error"] == "internal_server_error");
+        assert(!rApiErr->has_header("EXCEPTION_WHAT"));
+        assert(rApiErr->body.find("secret_internal_api_exception") == std::string::npos);
+    }
+
+    // Internal details were still logged server-side
+    const std::string logs = log_capture.str();
+    assert(logs.find("secret_internal_path") != std::string::npos);
+    assert(logs.find("secret_internal_api_exception") != std::string::npos);
+
+    auth::revoke_all_sessions();
+}
+
+static void TestBindFailureDecommissionedRecovery()
+{
+    // Bind an occupying server with SO_EXCLUSIVEADDRUSE on an ephemeral port
+    httplib::Server blocker;
+    blocker.set_socket_options([](SOCKET sock) {
+        int opt = 1;
+        setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            reinterpret_cast<const char*>(&opt), sizeof(opt));
+    });
+    const int port = blocker.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread blocker_thread([&]() { blocker.listen_after_bind(); });
+    blocker.wait_until_ready();
+
+    httplib::Server retry_svr;
+    retry_svr.set_socket_options([](SOCKET sock) {
+        int opt = 1;
+        setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            reinterpret_cast<const char*>(&opt), sizeof(opt));
+    });
+    retry_svr.Get("/ping", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("pong", "text/plain");
+    });
+
+    // First attempt while port is occupied must fail (and internally marks is_decommissioned = true)
+    assert(!retry_svr.listen("127.0.0.1", port));
+
+    // Release the occupying port
+    blocker.stop();
+    blocker_thread.join();
+
+    // Without stop(), retry_svr would remain permanently decommissioned;
+    // calling stop() resets is_decommissioned so retry succeeds.
+    retry_svr.stop();
+    std::thread retry_thread([&]() {
+        assert(retry_svr.listen("127.0.0.1", port));
+    });
+    retry_svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    auto res = cli.Get("/ping");
+    assert(res && res->status == 200 && res->body == "pong");
+
+    retry_svr.stop();
+    retry_thread.join();
+}
+
+static void TestIssue43BankProtections(const fs::path& workdir)
+{
+    auto utf8_to_path = [](const std::string& utf8) -> fs::path {
+        if (utf8.empty())
+            return fs::path();
+        int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (wide_len <= 0)
+            return fs::path(utf8);
+        std::wstring wide(static_cast<size_t>(wide_len), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), wide.data(), wide_len);
+        return fs::path(std::move(wide));
+    };
+    auto path_to_utf8 = [](const fs::path& p) -> std::string {
+        const std::wstring w = p.wstring();
+        if (w.empty())
+            return std::string();
+        int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (len <= 0)
+            return p.string();
+        std::string utf8(static_cast<size_t>(len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), utf8.data(), len, nullptr, nullptr);
+        return utf8;
+    };
+
+    const fs::path case_dir = workdir / utf8_to_path("issue43_\xe6\xb5\x8b\xe8\xaf\x95\xe7\x9b\xae\xe5\xbd\x95");
+    const fs::path problems_dir = case_dir / "data" / "problems";
+    const fs::path backup_dir = case_dir / "data" / "problems_backup";
+    const fs::path upload_dir = case_dir / "data" / "upload_tmp";
+    const fs::path comp_dir = case_dir / "data" / "competitions";
+    fs::create_directories(problems_dir);
+    fs::create_directories(upload_dir);
+    fs::create_directories(comp_dir);
+
+    ProblemBankPaths paths;
+    paths.problem_dir = path_to_utf8(problems_dir) + "/";
+    paths.problem_list_file = path_to_utf8(problems_dir / "problem_list.json");
+    paths.backup_dir = path_to_utf8(backup_dir) + "/";
+    paths.upload_dir = path_to_utf8(upload_dir) + "/";
+    paths.upload_file = path_to_utf8(upload_dir / "upload.txt");
+    paths.competitions_dir = path_to_utf8(comp_dir) + "/";
+
+    ProblemBankService svc(paths);
+    assert(svc.make_unique_upload_path("web") != svc.make_unique_upload_path("web"));
+
+    problem_list live;
+    problem_list unused;
+    std::ostringstream log;
+
+    // 1) BOM-prefixed convert succeeds even on UTF-8 Chinese path
+    const fs::path bom_txt = case_dir / utf8_to_path("\xe5\xb8\xa6" "BOM_\xe9\xa2\x98\xe5\xba\x93.txt");
+    WriteText(bom_txt,
+        "\xEF\xBB\xBF"
+        "1 0\r\n"
+        "BOM Choice Stem\r\n"
+        "A\r\nB\r\nC\r\nD\r\nA\r\n\r\n"
+        "2 1\r\nBOM Comp Stem\r\n42\r\n");
+    auto resBom = svc.run_convert_unlocked(path_to_utf8(bom_txt), live, unused, log);
+    assert(resBom.ok);
+    assert(live.choice_problems.size() == 1);
+    assert(live.choice_problems[0].first.content == "BOM Choice Stem");
+    assert(live.completion_problems.size() == 1);
+
+    // 2) Empty / garbage-only txt must NOT wipe existing bank
+    const fs::path empty_txt = case_dir / "empty.txt";
+    WriteText(empty_txt, "not_a_problem_header\n\n");
+    auto resEmpty = svc.run_convert_unlocked(path_to_utf8(empty_txt), live, unused, log);
+    assert(!resEmpty.ok);
+    assert(live.choice_problems.size() == 1);
+    assert(live.completion_problems.size() == 1);
+
+    // 3) Wide-path save_question adds problem cleanly
+    ProblemRecord added{ 0, 0, 1, "Wide Save Stem", "B", { "A", "B", "C", "D" } };
+    const int saved_id = svc.save_question(added, ProblemRecord{ 0, 0, 1, "", "", {} }, live, unused, log);
+    assert(saved_id == 2);
+    assert(live.choice_problems.size() == 2);
+
+    // 4) return_problems_unlocked refuses mismatched problem content (same ID, different stem)
+    {
+        problem_list drawn_elsewhere;
+        problem_choice old_item;
+        old_item.id = 1;
+        old_item.complexity = 1;
+        old_item.content = "DIFFERENT_STALE_CONTENT";
+        old_item.options = { "A", "B", "C", "D" };
+        old_item.answer = "A";
+        drawn_elsewhere.choice_problems.emplace_back(old_item, 1);
+
+        live.choice_problems[0].second = 1;
+        unused = live;
+        unused.remove_used();
+        assert(svc.return_problems_unlocked(drawn_elsewhere, live, unused) == 0);
+        assert(live.choice_problems[0].second == 1);
+        live.choice_problems[0].second = 0;
+        live.save(paths.problem_list_file);
+        unused = live;
+        unused.remove_used();
+    }
+
+    // 5) Blocking competitions guard: ONGOING, PAUSED, or FINISHED-with-drawn-problems block convert & dedup,
+    //    while merge still works; after deleting/clearing the blocking competition, convert & dedup work again.
+    const std::string g1 = "11111111-1111-1111-1111-111111111111";
+    const fs::path g1_dir = comp_dir / g1;
+    fs::create_directories(g1_dir);
+    WriteText(comp_dir / "list.json", json::array({ g1 }).dump());
+    WriteText(g1_dir / "competition.json", json({
+        { "guid", g1 },
+        { "name", "Active Match" },
+        { "competition_status", static_cast<int>(competition::ONGOING) }
+    }).dump());
+    WriteText(g1_dir / "problems.json", json({
+        { "choice_problems", json::array() },
+        { "completion_problems", json::array() },
+        { "info_problems", json::array() }
+    }).dump());
+
+    const fs::path merge_txt = case_dir / "merge_one.txt";
+    WriteText(merge_txt, "1 2\nMerged Info Stem\nL1\nL2\nL3\nL4\nANS\n");
+
+    auto resConvBlocked1 = svc.run_convert_unlocked(path_to_utf8(bom_txt), live, unused, log);
+    assert(!resConvBlocked1.ok && resConvBlocked1.summary.find("禁止执行") != std::string::npos);
+    auto resDedupBlocked1 = svc.run_dedup_unlocked(live, unused, log);
+    assert(!resDedupBlocked1.ok && resDedupBlocked1.summary.find("禁止执行") != std::string::npos);
+    auto resMergeAllowed = svc.run_merge_unlocked(path_to_utf8(merge_txt), live, unused, log);
+    assert(resMergeAllowed.ok && live.info_problems.size() == 1);
+
+    WriteText(g1_dir / "competition.json", json({
+        { "guid", g1 },
+        { "name", "Paused Match" },
+        { "competition_status", static_cast<int>(competition::PAUSED) }
+    }).dump());
+    assert(!svc.run_convert_unlocked(path_to_utf8(bom_txt), live, unused, log).ok);
+    assert(!svc.run_dedup_unlocked(live, unused, log).ok);
+
+    WriteText(g1_dir / "competition.json", json({
+        { "guid", g1 },
+        { "name", "Finished Drawn Match" },
+        { "competition_status", static_cast<int>(competition::FINISHED) }
+    }).dump());
+    WriteText(g1_dir / "problems.json", json({
+        { "choice_problems", json::array({ json::array({ 1, 1 }) }) },
+        { "completion_problems", json::array() },
+        { "info_problems", json::array() }
+    }).dump());
+    assert(!svc.run_convert_unlocked(path_to_utf8(bom_txt), live, unused, log).ok);
+    assert(!svc.run_dedup_unlocked(live, unused, log).ok);
+
+    fs::remove_all(g1_dir);
+    WriteText(comp_dir / "list.json", "[]");
+    auto resDedupUnblocked = svc.run_dedup_unlocked(live, unused, log);
+    assert(resDedupUnblocked.ok);
+
+    // 6) problem_list::load drops broken entries (no id=0 dummy insertion) & save refuses id <= 0
+    {
+        const fs::path bad_dir = case_dir / "bad_bank";
+        fs::create_directories(bad_dir);
+        WriteText(bad_dir / "problem_list.json",
+            R"({"choice_problems":[[0,0],[99,0]],"completion_problems":[],"info_problems":[]})");
+        problem_list broken;
+        std::ostringstream warn_log;
+        assert(!broken.load(path_to_utf8(bad_dir / "problem_list.json"), warn_log, path_to_utf8(bad_dir)));
+        assert(broken.choice_problems.empty());
+
+        problem_list zero_id;
+        zero_id.choice_problems.emplace_back(problem_choice{}, 0);
+        bool save_threw = false;
+        try
+        {
+            zero_id.save(path_to_utf8(bad_dir / "should_fail.json"));
+        }
+        catch (const std::exception&)
+        {
+            save_threw = true;
+        }
+        assert(save_threw);
+    }
+}
+
+static void TestIssue44ListConcurrencyUtf8AndGuidCase(const fs::path& workdir)
+{
+    assert(is_valid_utf8("ValidUTF8_\xe4\xb8\xad\xe6\x96\x87"));
+    assert(!is_valid_utf8("\xFF"));
+    assert(!is_valid_utf8("\xED\xA0\x80"));
+    assert(!is_valid_utf8(std::string("a\0b", 3)));
+
+    const fs::path case_dir = workdir / "issue44_list_guid";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+
+    struct CwdGuard {
+        fs::path prev;
+        ~CwdGuard() {
+            std::error_code ec;
+            fs::current_path(prev, ec);
+        }
+    } cwd_guard{ fs::current_path() };
+    fs::current_path(case_dir);
+
+    // 1) competition::save() returns false on invalid UTF-8 without creating corrupt file
+    {
+        competition invalid_c;
+        invalid_c.guid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+        invalid_c.name = "\xFF";
+        invalid_c.teams = { { "T1", 'A' }, { "T2", 'B' } };
+        assert(!invalid_c.save());
+        assert(!fs::exists(case_dir / "data" / "competitions" / invalid_c.guid / "competition.json"));
+    }
+
+    // 2) Case-insensitive mutex sharing
+    {
+        auto m1 = get_competition_mutex("e9ce221d-2a29-4324-be4a-dd6861a189a7");
+        auto m2 = get_competition_mutex("E9CE221D-2A29-4324-BE4A-DD6861A189A7");
+        assert(m1.get() == m2.get());
+        m1.reset();
+        m2.reset();
+        remove_competition_mutex("E9CE221D-2A29-4324-BE4A-DD6861A189A7");
+    }
+
+    main_page mph;
+    new_competition_handler nch;
+    competition_detail_page cdp;
+    competition_edit_handler ceh;
+    competition_delete_handler cdh;
+    competition_copy_handler cch;
+    competition_start_handler csh;
+
+    httplib::Server svr;
+    mph.set_handler(svr);
+    nch.set_handler(svr);
+    cdp.set_handler(svr);
+    ceh.set_handler(svr);
+    cdh.set_handler(svr);
+    cch.set_handler(svr);
+    csh.set_handler(svr);
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    struct ServerStopper {
+        httplib::Server& svr;
+        std::thread& t;
+        ~ServerStopper() {
+            svr.stop();
+            if (t.joinable()) t.join();
+        }
+    } stopper{ svr, server_thread };
+    svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
+
+    // 3) Invalid UTF-8 (%FF) and discontinuous/invalid teamName keys are rejected before save & list.json
+    {
+        auto rBadUtf8 = cli.Post("/main/competition/new", hdrs,
+            "name=%FF&description=Ok&choiceCount=0&completionCount=0&infoCount=0&teamName1=A&teamName2=B",
+            "application/x-www-form-urlencoded");
+        assert(rBadUtf8 && rBadUtf8->status == 200);
+        assert(rBadUtf8->body.find("创建比赛失败") != std::string::npos);
+
+        auto rGapTeam = cli.Post("/main/competition/new", hdrs,
+            "name=GapTeams&choiceCount=0&completionCount=0&infoCount=0&teamName1=A&teamName3=B",
+            "application/x-www-form-urlencoded");
+        assert(rGapTeam && rGapTeam->status == 200);
+        assert(rGapTeam->body.find("创建比赛失败") != std::string::npos);
+
+        auto rExtraTeam = cli.Post("/main/competition/new", hdrs,
+            "name=ExtraTeam&choiceCount=0&completionCount=0&infoCount=0&teamName1=A&teamName2=B&teamNameFoo=X",
+            "application/x-www-form-urlencoded");
+        assert(rExtraTeam && rExtraTeam->status == 200);
+        assert(rExtraTeam->body.find("创建比赛失败") != std::string::npos);
+
+        assert(load_competition_list("data/competitions/list.json").empty());
+    }
+
+    // 4) 24-concurrent creates and 24-concurrent deletes must not lose updates or leave ghost entries
+    {
+        constexpr int kWorkers = 24;
+        std::vector<std::string> guids(kWorkers);
+        std::vector<std::thread> workers;
+        for (int i = 0; i < kWorkers; ++i)
+        {
+            workers.emplace_back([&, i]() {
+                httplib::Client tcli("127.0.0.1", port);
+                std::string body = "name=Concurrent_" + std::to_string(i)
+                    + "&description=D&choiceCount=0&completionCount=0&infoCount=0&teamName1=T1&teamName2=T2";
+                auto r = tcli.Post("/main/competition/new", hdrs, body, "application/x-www-form-urlencoded");
+                assert(r && r->status == 200);
+                const std::string marker = "guid=";
+                const size_t pos = r->body.find(marker);
+                assert(pos != std::string::npos);
+                const size_t end_pos = r->body.find('"', pos + marker.size());
+                assert(end_pos != std::string::npos);
+                guids[i] = r->body.substr(pos + marker.size(), end_pos - (pos + marker.size()));
+            });
+        }
+        for (auto& t : workers) t.join();
+        assert(load_competition_list("data/competitions/list.json").size() == kWorkers);
+
+        workers.clear();
+        for (int i = 0; i < kWorkers; ++i)
+        {
+            workers.emplace_back([&, i]() {
+                httplib::Client tcli("127.0.0.1", port);
+                auto r = tcli.Post(("/main/competition/delete?guid=" + guids[i]).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+                assert(r && r->status == 200 && ParseJsonApiResponse(r)["ok"] == true);
+            });
+        }
+        for (auto& t : workers) t.join();
+        assert(load_competition_list("data/competitions/list.json").empty());
+    }
+
+    // 5) GUID case-insensitive lookup, copy, delete, save()-failure 500, and main page corrupt entry skip
+    {
+        auto rCreate = cli.Post("/main/competition/new", hdrs,
+            "name=CaseMatch&description=D&choiceCount=0&completionCount=0&infoCount=0&teamName1=Alpha&teamName2=Beta",
+            "application/x-www-form-urlencoded");
+        assert(rCreate && rCreate->status == 200);
+        const std::string marker = "guid=";
+        const size_t pos = rCreate->body.find(marker);
+        const size_t end_pos = rCreate->body.find('"', pos + marker.size());
+        const std::string guid_upper = rCreate->body.substr(pos + marker.size(), end_pos - (pos + marker.size()));
+        std::string guid_lower = guid_upper;
+        for (char& ch : guid_lower)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<char>(ch - 'A' + 'a');
+        }
+
+        // Detail via lowercase GUID works and renders uppercase canonical links
+        auto rDetailLower = cli.Get(("/main/competition/detail?guid=" + guid_lower).c_str(), hdrs);
+        assert(rDetailLower && rDetailLower->status == 200 && rDetailLower->body.find("CaseMatch") != std::string::npos);
+
+        // Save failure on competition_start returns 500 without changing on-disk status
+        const fs::path comp_json_path = case_dir / "data" / "competitions" / guid_upper / "competition.json";
+        assert(SetFileAttributesW(comp_json_path.c_str(), FILE_ATTRIBUTE_READONLY));
+        auto rStartFail = cli.Post(("/main/competition/display/start?guid=" + guid_lower).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+        SetFileAttributesW(comp_json_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        assert(rStartFail && rStartFail->status == 500);
+        assert(ParseJsonApiResponse(rStartFail)["error"] == "failed to save competition");
+
+        // Delete using lowercase GUID removes both folder and uppercase list.json entry
+        auto rDelLower = cli.Post(("/main/competition/delete?guid=" + guid_lower).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+        assert(rDelLower && rDelLower->status == 200 && ParseJsonApiResponse(rDelLower)["ok"] == true);
+        assert(!fs::exists(case_dir / "data" / "competitions" / guid_upper));
+        assert(load_competition_list("data/competitions/list.json").empty());
+
+        // Main page renders actionable corrupt cleanup row (M11) and reports warning hint
+        const std::string bad_guid = "DEAD0000-0000-0000-0000-000000000001";
+        fs::create_directories(case_dir / "data" / "competitions" / bad_guid);
+        WriteText(case_dir / "data" / "competitions" / bad_guid / "competition.json",
+            R"({"name":"","description":"","teams":[],"competition_status":0})");
+        assert(save_competition_list("data/competitions/list.json", { bad_guid }));
+        auto rMain = cli.Get("/main", hdrs);
+        assert(rMain && rMain->status == 200);
+        assert(rMain->body.find(bad_guid) != std::string::npos);
+        assert(rMain->body.find("记录损坏") != std::string::npos);
+        assert(rMain->body.find("强制清理") != std::string::npos);
+        assert(rMain->body.find("/main/competition/display?guid=" + bad_guid) == std::string::npos);
+        assert(rMain->body.find("发现 1 条损坏或无法读取的比赛记录") != std::string::npos);
+    }
+}
+
+static void TestIssue45PauseScoreSentinelAndReshow(const fs::path& workdir)
+{
+    const fs::path case_dir = workdir / "issue45_pause_score_reshow";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+
+    struct CwdGuard {
+        fs::path prev;
+        ~CwdGuard() {
+            std::error_code ec;
+            fs::current_path(prev, ec);
+        }
+    } cwd_guard{ fs::current_path() };
+    fs::current_path(case_dir);
+
+    const fs::path bank_txt = case_dir / "bank45.txt";
+    WriteText(bank_txt,
+        "1 0\nQ1 Drawn\nA\nB\nC\nD\nA\n\n"
+        "1 0\nQ2 Unowned\nA\nB\nC\nD\nB\n");
+    std::ostringstream log;
+    assert(problem_list::convert(bank_txt.string(), "data/problems/", log));
+    assert(pl.load("data/problems/problem_list.json", log));
+    pl_unused = pl;
+    pl_unused.remove_used();
+
+    new_competition_handler nch;
+    competition_start_handler csh;
+    competition_pause_handler cph;
+    competition_resume_handler crh;
+    competition_finish_handler cfh;
+    competition_enddisplay_handler cdeh;
+    competition_display_page cdpage;
+    competition_display_session_handler cdsh;
+    competition_display_problem_handler cdph;
+    competition_display_scores_handler cdscores;
+
+    httplib::Server svr;
+    nch.set_handler(svr);
+    csh.set_handler(svr);
+    cph.set_handler(svr);
+    crh.set_handler(svr);
+    cfh.set_handler(svr);
+    cdeh.set_handler(svr);
+    cdpage.set_handler(svr);
+    cdsh.set_handler(svr);
+    cdph.set_handler(svr);
+    cdscores.set_handler(svr);
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    struct ServerStopper {
+        httplib::Server& svr;
+        std::thread& t;
+        ~ServerStopper() {
+            svr.stop();
+            if (t.joinable()) t.join();
+        }
+    } stopper{ svr, server_thread };
+    svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
+
+    auto rCreate = cli.Post("/main/competition/new", hdrs,
+        "name=Issue45Comp&description=D&choiceCount=1&completionCount=0&infoCount=0&teamName1=Alpha&teamName2=Beta",
+        "application/x-www-form-urlencoded");
+    assert(rCreate && rCreate->status == 200);
+    const std::string marker = "guid=";
+    const size_t pos = rCreate->body.find(marker);
+    const size_t end_pos = rCreate->body.find('"', pos + marker.size());
+    const std::string guid = rCreate->body.substr(pos + marker.size(), end_pos - (pos + marker.size()));
+
+    assert(cli.Post(("/main/competition/display/start?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded")->status == 200);
+
+    // 1) Draw one problem (Q_drawn), reject reshow for the other un-drawn problem (Q_unowned)
+    auto rDraw = cli.Post(("/main/competition/display/problem?guid=" + guid + "&type=0").c_str(), hdrs, "", "application/x-www-form-urlencoded");
+    auto jDraw = ParseJsonApiResponse(rDraw);
+    assert(rDraw->status == 200 && jDraw["ok"] == true);
+    const int drawn_id = jDraw["data"]["id"].get<int>();
+    const int unowned_id = (drawn_id == 1) ? 2 : 1;
+
+    auto rUnowned = cli.Post(("/main/competition/display/problem?guid=" + guid + "&reshow=1&type=0&id=" + std::to_string(unowned_id)).c_str(),
+        hdrs, "", "application/x-www-form-urlencoded");
+    assert(rUnowned && rUnowned->status == 403 && ParseJsonApiResponse(rUnowned)["error"] == "problem not in competition");
+
+    auto rOwned = cli.Post(("/main/competition/display/problem?guid=" + guid + "&reshow=1&type=0&id=" + std::to_string(drawn_id)).c_str(),
+        hdrs, "", "application/x-www-form-urlencoded");
+    assert(rOwned && rOwned->status == 200 && ParseJsonApiResponse(rOwned)["ok"] == true);
+
+    // 2) Scores: reject -2..-10000 with 400; accept 0..10000 and -1 elimination sentinel
+    auto rBadNeg2 = cli.Post(("/main/competition/display/scores?guid=" + guid + "&team=0&score=-2").c_str(),
+        hdrs, "", "application/x-www-form-urlencoded");
+    assert(rBadNeg2 && rBadNeg2->status == 400);
+    auto rBadNeg100 = cli.Post(("/main/competition/display/scores?guid=" + guid + "&team=0&score=-100").c_str(),
+        hdrs, "", "application/x-www-form-urlencoded");
+    assert(rBadNeg100 && rBadNeg100->status == 400);
+    auto rZero = cli.Post(("/main/competition/display/scores?guid=" + guid + "&team=0&score=0").c_str(),
+        hdrs, "", "application/x-www-form-urlencoded");
+    assert(rZero && rZero->status == 200);
+    auto rElim = cli.Post(("/main/competition/display/scores?guid=" + guid + "&team=1&score=-1").c_str(),
+        hdrs, "", "application/x-www-form-urlencoded");
+    assert(rElim && rElim->status == 200 && ParseJsonApiResponse(rElim)["data"]["score"] == -1);
+
+    // 3) True pause preserves session.json, pauses active timer, and restores on resume
+    const std::string state_json = json({ { "round_count", 4 }, { "round_team", 1 }, { "selected_team", 2 } }).dump();
+    auto rSync = cli.Post("/main/competition/display/session", hdrs,
+        "guid=" + guid + "&state=" + EncodeFormComponent(state_json) + "&timer_action=start&timer_duration=20&timer_mode=1",
+        "application/x-www-form-urlencoded");
+    assert(rSync && rSync->status == 200);
+
+    auto rPause = cli.Post(("/main/competition/display/enddisplay?guid=" + guid + "&action=0").c_str(),
+        hdrs, "", "application/x-www-form-urlencoded");
+    assert(rPause && rPause->status == 200);
+
+    const fs::path sess_path = case_dir / "data" / "competitions" / guid / "session.json";
+    assert(fs::exists(sess_path));
+    {
+        competition_session s;
+        assert(s.load(guid, 2));
+        assert(s.round_count == 4 && s.selected_team == 2 && s.current_id == drawn_id);
+        assert(s.timer_paused == true && s.timer_started_at == 0 && s.timer_remaining > 0 && s.timer_remaining <= 20);
+    }
+
+    assert(cli.Post(("/main/competition/display/resume?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded")->status == 200);
+    auto rDisplay = cli.Get(("/main/competition/display?guid=" + guid).c_str(), hdrs);
+    assert(rDisplay && rDisplay->status == 200);
+    assert(rDisplay->body.find("var has_initial_session = true;") != std::string::npos);
+
+    // Finish clears session.json
+    assert(cli.Post(("/main/competition/display/finish?guid=" + guid).c_str(), hdrs, "", "application/x-www-form-urlencoded")->status == 200);
+    assert(!fs::exists(sess_path));
+}
+
+static void TestServerCoreStartStopRace(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "server_core_race";
+    fs::create_directories(case_dir / "assets");
+    ScopedCurrentDir cwd(case_dir);
+
+    const std::string saved_pin = authentic_pin;
+    const problem_list saved_pl = pl;
+    const problem_list saved_unused = pl_unused;
+
+    server_core::initialize();
+    authentic_pin = "123456";
+
+    // Rapid early-stop races must never hang or poison subsequent stop() calls.
+    for (int iter = 0; iter < 12; ++iter)
+    {
+        server_core::prepare_start();
+        std::atomic<bool> start_done{ false };
+        std::thread t_start([&]() {
+            server_core::start();
+            start_done.store(true, std::memory_order_release);
+        });
+
+        if (iter % 3 == 1)
+            Sleep(1);
+        else if (iter % 3 == 2)
+            Sleep(3);
+
+        std::atomic<bool> stop_done{ false };
+        std::thread t_stop([&]() {
+            server_core::stop();
+            stop_done.store(true, std::memory_order_release);
+        });
+
+        const DWORD deadline = GetTickCount() + 5000;
+        while ((!start_done.load(std::memory_order_acquire) || !stop_done.load(std::memory_order_acquire))
+            && GetTickCount() < deadline)
+        {
+            Sleep(5);
+        }
+        assert(stop_done.load(std::memory_order_acquire));
+        assert(start_done.load(std::memory_order_acquire));
+        t_stop.join();
+        t_start.join();
+        assert(!server_core::is_running());
+    }
+
+    // After early stops, a clean start + HTTP request + normal stop must still work without deadlock.
+    server_core::prepare_start();
+    std::atomic<bool> ok_started{ false };
+    std::atomic<bool> exited{ false };
+    std::thread t_srv([&]() {
+        ok_started.store(server_core::start(), std::memory_order_release);
+        exited.store(true, std::memory_order_release);
+    });
+    const DWORD wait_up = GetTickCount() + 2000;
+    while (!server_core::is_running() && !exited.load(std::memory_order_acquire) && GetTickCount() < wait_up)
+        Sleep(5);
+
+    assert(!exited.load(std::memory_order_acquire));
+    assert(server_core::is_running());
+    {
+        httplib::Client cli("127.0.0.1", server_core::PORT);
+        auto res = cli.Get("/start");
+        assert(res && res->status == 200);
+    }
+
+    server_core::stop();
+    const DWORD wait_down = GetTickCount() + 5000;
+    while (!exited.load(std::memory_order_acquire) && GetTickCount() < wait_down)
+        Sleep(5);
+    assert(exited.load(std::memory_order_acquire));
+    assert(ok_started.load(std::memory_order_acquire));
+    if (t_srv.joinable())
+        t_srv.join();
+    assert(!server_core::is_running());
+
+    authentic_pin = saved_pin;
+    pl = saved_pl;
+    pl_unused = saved_unused;
+    auth::revoke_all_sessions();
+    auth::reset_login_rate_limit();
+}
+
+static void TestMetadataOnlyLoadAndSavePreservesProblemsDuringMerge(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "metadata_only_comp";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd(case_dir);
+
+    problem_list empty_pl;
+    empty_pl.save("data/problems/problem_list.json");
+
+    const fs::path src1 = case_dir / "src1.txt";
+    WriteText(src1, "1 0\nMetadata Guard Choice 1\nA\nB\nC\nD\nA\n");
+    const fs::path src2 = case_dir / "src2.txt";
+    WriteText(src2, "1 0\nMetadata Guard Choice 2\nA\nB\nC\nD\nB\n");
+
+    ProblemBankService svc;
+    pl = problem_list{};
+    pl_unused = problem_list{};
+    std::ostringstream log;
+    auto conv = svc.run_convert_unlocked(src1.string(), pl, pl_unused, log);
+    assert(conv.ok);
+
+    competition c;
+    c.guid = competition::generate_guid();
+    c.name = "Metadata Race Match";
+    c.teams = { { "T1", 'A' }, { "T2", 'B' } };
+    c.team_scores = { 0, 0 };
+    c.competition_status = competition::ONGOING;
+    c.choice_count = 1;
+    assert(c.save(true));
+
+    DrawnProblem drawn;
+    assert(svc.draw_for_competition_unlocked(
+        pl, pl_unused, c.problems, "data/competitions/" + c.guid + "/problems.json", 0, 0, drawn, log) == DrawStatus::Ok);
+    c.last_problem_type = drawn.type;
+    c.last_problem_id = drawn.id;
+    assert(c.save(false));
+
+    // Metadata-only load skips reading data/problems/*.json and never overwrites problems.json
+    competition meta_only;
+    meta_only.load(c.guid, false);
+    assert(!meta_only.problems_loaded);
+    assert(meta_only.problems.choice_problems.empty());
+    meta_only.name = "Updated Metadata Name";
+    assert(meta_only.save()); // even default save_problems=true must not overwrite problems.json when skipped
+
+    // Corrupt problems.json -> load(guid, true) records failure and refuses save(true)
+    const fs::path probs_path = case_dir / "data" / "competitions" / c.guid / "problems.json";
+    const std::string saved_probs_json = ReadAllText(probs_path);
+    WriteText(probs_path, "{corrupt json");
+    {
+        competition failed;
+        failed.load(c.guid, true);
+        assert(!failed.problems_loaded);
+        assert(!failed.save(true));
+        assert(ReadAllText(probs_path) == "{corrupt json");
+        assert(failed.save(false));
+        assert(ReadAllText(probs_path) == "{corrupt json");
+    }
+    WriteText(probs_path, saved_probs_json);
+
+    // Full reload still sees drawn choice #1 intact
+    {
+        competition full_check;
+        full_check.load(c.guid, true);
+        assert(full_check.problems_loaded);
+        assert(full_check.name == "Updated Metadata Name");
+        assert(full_check.problems.choice_problems.size() == 1);
+        assert(full_check.problems.choice_problems[0].first.id == drawn.id);
+    }
+
+    // Concurrent metadata load/save (lock_bank=false simulation) + bank merge preserves problems.json
+    std::atomic<bool> merge_failed{ false };
+    std::atomic<bool> meta_failed{ false };
+    std::mutex comp_mtx;
+    std::thread t_meta([&]() {
+        for (int i = 0; i < 20; ++i)
+        {
+            std::lock_guard<std::mutex> lk(comp_mtx);
+            competition m;
+            m.load(c.guid, false);
+            m.name = "Meta Iter " + std::to_string(i);
+            if (!m.save(false))
+                meta_failed.store(true);
+        }
+    });
+    std::thread t_merge([&]() {
+        std::ostringstream mlog;
+        auto mres = svc.run_merge_unlocked(src2.string(), pl, pl_unused, mlog);
+        if (!mres.ok)
+            merge_failed.store(true);
+    });
+    t_meta.join();
+    t_merge.join();
+    assert(!merge_failed.load());
+    assert(!meta_failed.load());
+
+    competition after_concurrent;
+    after_concurrent.load(c.guid, true);
+    assert(after_concurrent.problems_loaded);
+    assert(after_concurrent.problems.choice_problems.size() == 1);
+    assert(after_concurrent.problems.choice_problems[0].first.id == drawn.id);
+    assert(pl.choice_problems.size() == 2);
+}
+
+static void TestPreRoutingConnectionCloseNoDesync()
+{
+    auth::revoke_all_sessions();
+    httplib::Server svr;
+    responder_http::configure_server_defaults(svr);
+    competition_start_handler csh;
+    csh.set_handler(svr);
+    start_page sp;
+    sp.set_handler(svr);
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread srv_t([&]() { svr.listen_after_bind(); });
+    struct StopGuard {
+        httplib::Server& s;
+        std::thread& t;
+        ~StopGuard() { s.stop(); if (t.joinable()) t.join(); }
+    } stopper{ svr, srv_t };
+    svr.wait_until_ready();
+
+    auto send_raw_expect_close = [&](const std::string& raw_req, const char* expected_status) {
+        SOCKET sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(sock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<u_short>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+        DWORD rcv_timeout = 3000;
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_timeout), sizeof(rcv_timeout));
+
+        const int sent = ::send(sock, raw_req.data(), static_cast<int>(raw_req.size()), 0);
+        assert(sent == static_cast<int>(raw_req.size()));
+
+        std::string resp;
+        char buf[4096];
+        bool closed_by_peer = false;
+        while (true)
+        {
+            const int n = ::recv(sock, buf, sizeof(buf), 0);
+            if (n == 0)
+            {
+                closed_by_peer = true;
+                break;
+            }
+            if (n < 0)
+            {
+                const int wsa_err = WSAGetLastError();
+                if (wsa_err == WSAECONNRESET && !resp.empty())
+                {
+                    closed_by_peer = true;
+                    break;
+                }
+                assert(false && "Unexpected recv error or timeout (socket stayed open)");
+            }
+            resp.append(buf, static_cast<size_t>(n));
+        }
+        ::closesocket(sock);
+        assert(closed_by_peer);
+        assert(resp.find(expected_status) != std::string::npos);
+        std::string lower = resp;
+        for (char& ch : lower)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        assert(lower.find("connection: close") != std::string::npos);
+    };
+
+    // Unauthenticated large POST /main/... with unread body must close keep-alive socket cleanly
+    send_raw_expect_close(
+        "POST /main/competition/display/start HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 2000000\r\n\r\nPARTIAL_BODY",
+        "401");
+
+    // Invalid Content-Length must reject 400 with Connection: close
+    send_raw_expect_close(
+        "POST /start HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: not_a_number\r\n\r\n",
+        "400");
+
+    // Oversized /start POST must reject 413 with Connection: close and drain socket cleanly
+    send_raw_expect_close(
+        "POST /start HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 100000\r\n\r\npin=123456",
+        "413");
+}
+
+static void TestMergeNonContiguousIdsValidationAndBlocking(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "merge_sparse_and_blocking";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd(case_dir);
+
+    // 1) Sparse IDs [1, 3] in target -> merge assigns max_id + 1 = 4 (not target.size() + 1 = 3)
+    problem_list target;
+    problem_choice c1; c1.id = 1; c1.complexity = 1; c1.content = "Q1"; c1.options = { "A","B","C","D" }; c1.answer = "A";
+    problem_choice c3; c3.id = 3; c3.complexity = 1; c3.content = "Q3"; c3.options = { "A","B","C","D" }; c3.answer = "C";
+    target.choice_problems.emplace_back(c1, 0);
+    target.choice_problems.emplace_back(c3, 1);
+
+    problem_list incoming;
+    problem_choice inc; inc.id = 1; inc.complexity = 2; inc.content = "Q4"; inc.options = { "A","B","C","D" }; inc.answer = "D";
+    incoming.choice_problems.emplace_back(inc, 0);
+
+    std::ostringstream log;
+    bank_ops::merge_problem_lists(target, incoming, log);
+    assert(target.choice_problems.size() == 3);
+    assert(target.choice_problems[2].first.id == 4);
+
+    // 2) Duplicate IDs inside problem_list.json are skipped cleanly on load (returns false to report integrity warning)
+    {
+        c1.save("data/problems/choice_1.json");
+        WriteText(case_dir / "data" / "problems" / "problem_list.json",
+            R"({"choice_problems":[[1,0],[1,1]],"completion_problems":[],"info_problems":[]})");
+        problem_list dedup_index;
+        std::ostringstream ilog;
+        assert(!dedup_index.load("data/problems/problem_list.json", ilog, "data/problems/"));
+        assert(dedup_index.choice_problems.size() == 1);
+        assert(dedup_index.choice_problems[0].second == 0);
+    }
+
+    // 3) Empty-content txt / invalid UTF-8 rejected cleanly on merge and stream parse
+    {
+        ProblemBankService svc;
+        pl = target;
+        pl_unused = target;
+        pl_unused.remove_used();
+        pl.save("data/problems/problem_list.json");
+        c1.save("data/problems/choice_1.json");
+        c3.save("data/problems/choice_3.json");
+        problem_choice c4 = target.choice_problems[2].first;
+        c4.save("data/problems/choice_4.json");
+
+        const fs::path blank_txt = case_dir / "blank.txt";
+        WriteText(blank_txt, "\n   \r\n");
+        std::ostringstream mlog;
+        auto blank_res = svc.run_merge_unlocked(blank_txt.string(), pl, pl_unused, mlog);
+        assert(!blank_res.ok);
+        assert(pl.choice_problems.size() == 3);
+
+        std::istringstream gbk_header("\xB1\xEA\xCC\xE2\r\n");
+        problem_list parsed;
+        assert(!bank_ops::parse_problems_stream(gbk_header, parsed, mlog, false));
+
+        std::istringstream gbk_body("1 1\nValid Header With \xB1\xEA Body\nAns\n");
+        assert(!bank_ops::parse_problems_stream(gbk_body, parsed, mlog, false));
+    }
+
+    // 4) Empty bank directory allows adding first question without backup failure, and invalid level throws
+    {
+        const fs::path fresh_dir = case_dir / "fresh_bank";
+        fs::create_directories(fresh_dir);
+        ProblemBankPaths fresh_paths;
+        fresh_paths.problem_dir = (fresh_dir / "problems").string() + "/";
+        fresh_paths.problem_list_file = (fresh_dir / "problems" / "problem_list.json").string();
+        fresh_paths.backup_dir = (fresh_dir / "backup").string() + "/";
+        fresh_paths.upload_dir = (fresh_dir / "upload").string() + "/";
+        fresh_paths.upload_file = (fresh_dir / "upload" / "u.txt").string();
+        fresh_paths.competitions_dir = (fresh_dir / "comps").string() + "/";
+        ProblemBankService fresh_svc(fresh_paths);
+
+        problem_list fresh_live, fresh_unused;
+        ProblemRecord invalid_level;
+        invalid_level.type = 1;
+        invalid_level.level = 5;
+        invalid_level.stem = "Bad level";
+        invalid_level.answer = "A";
+        bool threw = false;
+        try {
+            fresh_svc.save_question(invalid_level, ProblemRecord{}, fresh_live, fresh_unused);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        assert(threw);
+
+        ProblemRecord first_q;
+        first_q.type = 1;
+        first_q.level = 2;
+        first_q.stem = "First Completion Question";
+        first_q.answer = "42";
+        const int new_id = fresh_svc.save_question(first_q, ProblemRecord{}, fresh_live, fresh_unused);
+        assert(new_id == 1);
+        assert(fs::exists(fresh_dir / "problems" / "problem_list.json"));
+        assert(fs::exists(fresh_dir / "problems" / "completion_1.json"));
+    }
+
+    // 5) Corrupt competition.json or problems.json fails closed in blocking check (convert & dedup)
+    {
+        const std::string g = competition::generate_guid();
+        const fs::path comp_d = case_dir / "data" / "competitions" / g;
+        fs::create_directories(comp_d);
+        WriteText(case_dir / "data" / "competitions" / "list.json", json::array({ g }).dump());
+        WriteText(comp_d / "competition.json", "{corrupt");
+
+        ProblemBankService svc;
+        problem_list l = target, u = target;
+        u.remove_used();
+        std::ostringstream blog;
+        const fs::path valid_txt = case_dir / "valid.txt";
+        WriteText(valid_txt, "1 1\nNew Q\nAns\n");
+        auto res = svc.run_convert_unlocked(valid_txt.string(), l, u, blog);
+        assert(!res.ok);
+        assert(res.summary.find("阻止") != std::string::npos);
+
+        auto dedup_res = svc.run_dedup_unlocked(l, u, blog);
+        assert(!dedup_res.ok);
+        assert(dedup_res.summary.find("阻止") != std::string::npos);
+    }
+}
+
+static void TestDeleteAndDrawRollbackAtomicity(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "delete_draw_atomicity";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd(case_dir);
+
+    problem_list empty_pl;
+    empty_pl.save("data/problems/problem_list.json");
+    const fs::path src = case_dir / "src.txt";
+    WriteText(src, "1 0\nRollback Atomic Q\nA\nB\nC\nD\nA\n");
+
+    ProblemBankService svc;
+    pl = problem_list{};
+    pl_unused = problem_list{};
+    std::ostringstream log;
+    assert(svc.run_convert_unlocked(src.string(), pl, pl_unused, log).ok);
+
+    competition c;
+    c.guid = competition::generate_guid();
+    c.name = "Atomic Rollback Comp";
+    c.teams = { { "Alpha", 'A' }, { "Beta", 'B' } };
+    c.team_scores = { 0, 0 };
+    c.competition_status = competition::PAUSED;
+    c.choice_count = 1;
+    assert(c.save(true));
+    assert(update_competition_list("data/competitions/list.json", [&](std::vector<std::string>& ids) {
+        ids.push_back(c.guid);
+    }));
+
+    // 1) Draw fails metadata callback -> rolls back both problems.json and problem_list.json on disk
+    {
+        DrawnProblem d;
+        bool threw = false;
+        try {
+            svc.draw_for_competition_unlocked(
+                pl, pl_unused, c.problems, "data/competitions/" + c.guid + "/problems.json",
+                0, 0, d, log, [](int, int) { return false; });
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(pl.choice_problems[0].second == 0);
+        assert(c.problems.choice_problems.empty());
+
+        problem_list disk_pl, disk_comp_pl;
+        assert(disk_pl.load("data/problems/problem_list.json"));
+        assert(disk_pl.choice_problems[0].second == 0);
+        assert(disk_comp_pl.load("data/competitions/" + c.guid + "/problems.json"));
+        assert(disk_comp_pl.choice_problems.empty());
+    }
+
+    // 2) Draw succeeds, then lock competition directory to force /delete move failure -> must keep list.json and used=1 intact
+    {
+        DrawnProblem d;
+        assert(svc.draw_for_competition_unlocked(
+            pl, pl_unused, c.problems, "data/competitions/" + c.guid + "/problems.json",
+            0, 0, d, log) == DrawStatus::Ok);
+        assert(pl.choice_problems[0].second == 1);
+
+        httplib::Server svr;
+        responder_http::configure_server_defaults(svr);
+        competition_delete_handler cdh;
+        cdh.set_handler(svr);
+        const int port = svr.bind_to_any_port("127.0.0.1");
+        assert(port > 0);
+        std::thread srv_t([&]() { svr.listen_after_bind(); });
+        struct StopGuard {
+            httplib::Server& s;
+            std::thread& t;
+            ~StopGuard() { s.stop(); if (t.joinable()) t.join(); }
+        } stopper{ svr, srv_t };
+        svr.wait_until_ready();
+
+        const fs::path comp_dir_path = case_dir / "data" / "competitions" / c.guid;
+        const fs::path locked_file = comp_dir_path / "scores.json";
+        WriteText(locked_file, "[0,0]");
+        HANDLE hDirLock = CreateFileW(
+            comp_dir_path.wstring().c_str(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        assert(hDirLock != INVALID_HANDLE_VALUE);
+
+        httplib::Client cli("127.0.0.1", port);
+        httplib::Headers hdrs = { { "Cookie", "token=" + GetTestSessionToken() } };
+        auto rFail = cli.Post(("/main/competition/delete?guid=" + c.guid).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+        assert(rFail && rFail->status == 500);
+
+        // Must NOT have returned problem or removed list entry when delete failed
+        assert(pl.choice_problems[0].second == 1);
+        const auto list_after_fail = load_competition_list("data/competitions/list.json");
+        assert(list_after_fail.size() == 1);
+
+        CloseHandle(hDirLock);
+
+        // Retry delete now that directory is unlocked -> succeeds and returns problem
+        auto rOk = cli.Post(("/main/competition/delete?guid=" + c.guid).c_str(), hdrs, "", "application/x-www-form-urlencoded");
+        assert(rOk && rOk->status == 200);
+        assert(pl.choice_problems[0].second == 0);
+        assert(load_competition_list("data/competitions/list.json").empty());
+        assert(!fs::exists(case_dir / "data" / "competitions" / c.guid));
+    }
+}
+
+static void TestAuditFixesH1BankSafetyAndRestore(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "audit_h1_bank";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd(case_dir);
+
+    const problem_list saved_pl = pl;
+    const problem_list saved_unused = pl_unused;
+
+    pl = problem_list{};
+    pl_unused = problem_list{};
+    ProblemBankService svc;
+    std::ostringstream log;
+
+    const fs::path good_txt = case_dir / "good.txt";
+    WriteText(good_txt,
+        "1 0\nGood Choice\nA\nB\nC\nD\nA\n\n"
+        "2 1\nGood Comp\n42\n");
+    assert(svc.run_convert_unlocked(good_txt.string(), pl, pl_unused, log).ok);
+    assert(pl.integrity_ok);
+    assert(pl.choice_problems.size() == 1);
+    assert(svc.run_backup_unlocked(log).ok);
+    assert(fs::exists(case_dir / "data" / "problems_backup" / "problem_list.json"));
+
+    // H1: Empty / comment-only txt must fail convert & merge, leaving live bank and backup untouched
+    const fs::path empty_txt = case_dir / "empty.txt";
+    WriteText(empty_txt, "   \r\n\r\n  \n");
+    assert(!svc.run_convert_unlocked(empty_txt.string(), pl, pl_unused, log).ok);
+    assert(!svc.run_merge_unlocked(empty_txt.string(), pl, pl_unused, log).ok);
+    assert(pl.choice_problems.size() == 1);
+    assert(fs::exists(case_dir / "data" / "problems_backup" / "choice_1.json"));
+    assert(ReadAllText(case_dir / "data" / "problems_backup" / "problem_list.json").find("[1,0]") != std::string::npos);
+
+    // H1: Misaligned blank line inside question block must abort convert/merge and preserve live & backup
+    const fs::path bad_txt = case_dir / "misaligned.txt";
+    WriteText(bad_txt, "1 0\nStem\nOptA\n\nOptC\nOptD\nA\n");
+    assert(!svc.run_convert_unlocked(bad_txt.string(), pl, pl_unused, log).ok);
+    assert(!svc.run_merge_unlocked(bad_txt.string(), pl, pl_unused, log).ok);
+    assert(pl.choice_problems.size() == 1);
+
+    // M16: Editing used != 0 problem is blocked; used == 0 succeeds
+    {
+        ProblemRecord draft;
+        draft.type = 0;
+        draft.id = 1;
+        draft.level = 2;
+        draft.stem = "Edited Choice";
+        draft.lines = { "A", "B", "C", "D" };
+        draft.answer = "B";
+        ProblemRecord orig = draft;
+        orig.level = 1;
+        orig.stem = "Good Choice";
+        orig.answer = "A";
+
+        pl.choice_problems[0].second = 1;
+        bool blocked_used = false;
+        try { svc.save_question(draft, orig, pl, pl_unused, log); }
+        catch (const std::exception&) { blocked_used = true; }
+        assert(blocked_used);
+
+        pl.choice_problems[0].second = 0;
+        assert(svc.save_question(draft, orig, pl, pl_unused, log) == 1);
+    }
+
+    // M9 & M15: Corrupted main problem bank triggers integrity_ok == false, blocks draws and edits, and restores from backup
+    {
+        // Delete target question file to corrupt problem_list integrity while backup still intact
+        fs::remove(case_dir / "data" / "problems" / "choice_1.json");
+        problem_list broken;
+        assert(!broken.load("data/problems/problem_list.json"));
+        assert(!broken.integrity_ok);
+        pl = broken;
+        pl_unused = broken;
+        pl_unused.remove_used();
+
+        problem_list comp_probs;
+        DrawnProblem d;
+        assert(svc.draw_for_competition_unlocked(pl, pl_unused, comp_probs,
+            "data/competitions/dummy/problems.json", 0, 0, d, log) == DrawStatus::BankCorrupted);
+
+        ProblemRecord add_rec;
+        add_rec.type = 1;
+        add_rec.id = 0;
+        add_rec.level = 1;
+        add_rec.stem = "Blocked In Maintenance";
+        add_rec.answer = "1";
+        bool blocked_maint = false;
+        try { svc.save_question(add_rec, ProblemRecord{}, pl, pl_unused, log); }
+        catch (const std::exception&) { blocked_maint = true; }
+        assert(blocked_maint);
+
+        auto res_restore = svc.run_restore_unlocked(pl, pl_unused, log);
+        assert(res_restore.ok);
+        assert(pl.integrity_ok);
+        assert(pl.choice_problems.size() == 1);
+    }
+
+    pl = saved_pl;
+    pl_unused = saved_unused;
+}
+
+static void TestAuditFixesH2H3AuthAndPreRouting()
+{
+    auth::revoke_all_sessions();
+    auth::reset_login_rate_limit();
+    const std::string saved_pin = authentic_pin;
+    authentic_pin = "654321";
+
+    // H2: Many failures across multiple attacker IPs must NOT lock out a clean IP
+    for (int ip_idx = 1; ip_idx <= 3; ++ip_idx)
+    {
+        const std::string bad_ip = "203.0.113." + std::to_string(ip_idx);
+        for (int attempt = 0; attempt < 5; ++attempt)
+            auth::record_login_failure(bad_ip);
+        assert(!auth::check_login_rate_limit(bad_ip).allowed);
+    }
+    assert(auth::check_login_rate_limit("198.51.100.55").allowed);
+    auth::reset_login_rate_limit();
+    assert(auth::check_login_rate_limit("203.0.113.1").allowed);
+
+    // M13: Session absolute max_age expires even within sliding TTL, and /logout_all revokes all sessions
+    {
+        auth::set_session_ttl_seconds_for_test(60);
+        auth::set_session_max_age_seconds_for_test(1);
+        const std::string t_max = auth::create_session("127.0.0.1");
+        assert(auth::validate_session(t_max));
+        Sleep(1150);
+        assert(!auth::validate_session(t_max));
+        auth::set_session_max_age_seconds_for_test(0);
+        auth::set_session_ttl_seconds_for_test(0);
+    }
+
+    // M19: Port validation helper
+    assert(!server_core::set_port(0));
+    assert(!server_core::set_port(70000));
+    assert(server_core::set_port(19087));
+    assert(server_core::port() == 19087);
+    assert(server_core::set_port(server_core::PORT));
+
+    // H3 & L11 & M13 (/logout_all) live HTTP verification
+    {
+        httplib::Server svr;
+        responder_http::configure_server_defaults(svr);
+        start_page sp;
+        login_handler lh;
+        logout_all_handler loap;
+        main_page mp;
+        sp.set_handler(svr);
+        lh.set_handler(svr);
+        loap.set_handler(svr);
+        mp.set_handler(svr);
+
+        const int port = svr.bind_to_any_port("127.0.0.1");
+        assert(port > 0);
+        std::thread srv_t([&]() { svr.listen_after_bind(); });
+        struct StopGuard {
+            httplib::Server& s;
+            std::thread& t;
+            ~StopGuard() { s.stop(); if (t.joinable()) t.join(); }
+        } stopper{ svr, srv_t };
+        svr.wait_until_ready();
+
+        auto raw_send_expect = [&](const std::string& raw, const char* expect_line) {
+            SOCKET sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            assert(sock != INVALID_SOCKET);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<u_short>(port));
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            DWORD tv = 3000;
+            ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+            assert(::send(sock, raw.data(), static_cast<int>(raw.size()), 0) == static_cast<int>(raw.size()));
+            std::string resp;
+            char buf[2048];
+            while (true)
+            {
+                const int n = ::recv(sock, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ::closesocket(sock);
+            assert(resp.find(expect_line) != std::string::npos);
+        };
+
+        // H3: Unauthenticated POST/PUT /nonexistent with huge Content-Length rejected 401 before reading body
+        raw_send_expect(
+            "POST /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8388608\r\n\r\nabc",
+            "HTTP/1.1 401");
+        raw_send_expect(
+            "PUT /nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4096\r\n\r\nabc",
+            "HTTP/1.1 401");
+        // H3: Unauthenticated chunked POST /start rejected 413 before reading body
+        raw_send_expect(
+            "POST /start HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            "HTTP/1.1 413");
+
+        httplib::Client cli("127.0.0.1", port);
+        auto rStart = cli.Get("/start");
+        assert(rStart && rStart->status == 200);
+        // L11 security headers
+        assert(rStart->get_header_value("X-Content-Type-Options") == "nosniff");
+        assert(rStart->get_header_value("X-Frame-Options") == "SAMEORIGIN");
+        assert(rStart->get_header_value("Referrer-Policy") == "same-origin");
+        assert(!rStart->get_header_value("Content-Security-Policy").empty());
+
+        // M13: Two valid sessions revoked together by POST /logout_all
+        const std::string s1 = auth::create_session("127.0.0.1");
+        const std::string s2 = auth::create_session("127.0.0.2");
+        assert(auth::validate_session(s1) && auth::validate_session(s2));
+        httplib::Headers h_logout = {
+            { "Cookie", "token=" + s1 },
+            { "Origin", "http://127.0.0.1:" + std::to_string(port) }
+        };
+        auto rAllOut = cli.Post("/logout_all", h_logout, "", "application/x-www-form-urlencoded");
+        assert(rAllOut && (rAllOut->status == 302 || rAllOut->status == 200));
+        assert(!auth::validate_session(s1));
+        assert(!auth::validate_session(s2));
+    }
+
+    // Per-IP overload 503 check
+    {
+        httplib::Server svr;
+        svr.set_max_connections_per_ip(0, 1);
+        svr.set_reject_on_overload_503(true);
+        std::atomic<bool> release{ false };
+        std::atomic<bool> in_handler{ false };
+        svr.Get("/slow", [&](const httplib::Request&, httplib::Response& res) {
+            in_handler.store(true, std::memory_order_release);
+            const DWORD deadline = GetTickCount() + 3000;
+            while (!release.load(std::memory_order_acquire) && GetTickCount() < deadline)
+                Sleep(10);
+            res.set_content("ok", "text/plain");
+        });
+        const int port = svr.bind_to_any_port("127.0.0.1");
+        assert(port > 0);
+        std::thread srv_t([&]() { svr.listen_after_bind(); });
+        svr.wait_until_ready();
+
+        std::thread t1([&]() {
+            httplib::Client c1("127.0.0.1", port);
+            auto r1 = c1.Get("/slow");
+            assert(r1 && r1->status == 200);
+        });
+        const DWORD wait_in = GetTickCount() + 2000;
+        while (!in_handler.load(std::memory_order_acquire) && GetTickCount() < wait_in)
+            Sleep(5);
+        assert(in_handler.load(std::memory_order_acquire));
+
+        httplib::Client c2("127.0.0.1", port);
+        auto r2 = c2.Get("/slow");
+        assert(r2 && r2->status == 503);
+        assert(r2->get_header_value("Retry-After") == "1");
+
+        release.store(true, std::memory_order_release);
+        t1.join();
+        svr.stop();
+        if (srv_t.joinable()) srv_t.join();
+    }
+
+    authentic_pin = saved_pin;
+    auth::revoke_all_sessions();
+    auth::reset_login_rate_limit();
+}
+
+static void TestAuditFixesM8ToM12M17CompetitionAndLogging(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "audit_m8_m17";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd(case_dir);
+
+    const problem_list saved_pl = pl;
+    const problem_list saved_unused = pl_unused;
+
+    pl = problem_list{};
+    pl_unused = problem_list{};
+    ProblemBankService svc;
+    std::ostringstream log;
+    const fs::path src = case_dir / "bank.txt";
+    WriteText(src,
+        "1 0\nQ1\nA\nB\nC\nD\nA\n\n"
+        "1 0\nQ2\nA\nB\nC\nD\nB\n\n"
+        "1 0\nQ3\nA\nB\nC\nD\nC\n");
+    assert(svc.run_convert_unlocked(src.string(), pl, pl_unused, log).ok);
+
+    // M8: Draw idempotency token + stale expected_last_* guard over HTTP
+    {
+        competition c;
+        c.guid = normalize_competition_guid(competition::generate_guid());
+        c.name = "M8 Idempotency";
+        c.teams = { { "T1", 'A' }, { "T2", 'B' } };
+        c.team_scores = { 0, 0 };
+        c.competition_status = competition::ONGOING;
+        c.choice_count = 3;
+        assert(c.save(true));
+        assert(save_competition_list("data/competitions/list.json", { c.guid }));
+
+        auth::revoke_all_sessions();
+        const std::string tok = auth::create_session("127.0.0.1");
+        httplib::Server svr;
+        responder_http::configure_server_defaults(svr);
+        competition_display_problem_handler cdph;
+        competition_delete_handler cdh;
+        cdph.set_handler(svr);
+        cdh.set_handler(svr);
+
+        const int port = svr.bind_to_any_port("127.0.0.1");
+        assert(port > 0);
+        std::thread srv_t([&]() { svr.listen_after_bind(); });
+        struct StopGuard {
+            httplib::Server& s;
+            std::thread& t;
+            ~StopGuard() { s.stop(); if (t.joinable()) t.join(); }
+        } stopper{ svr, srv_t };
+        svr.wait_until_ready();
+
+        httplib::Client cli("127.0.0.1", port);
+        httplib::Headers hdrs = {
+            { "Cookie", "token=" + tok },
+            { "Origin", "http://127.0.0.1:" + std::to_string(port) }
+        };
+        auto rDraw1 = cli.Post("/main/competition/display/problem", hdrs,
+            "guid=" + c.guid + "&type=0&draw_token=tok1&expected_last_type=-1&expected_last_id=0",
+            "application/x-www-form-urlencoded");
+        json j1 = ParseJsonApiResponse(rDraw1);
+        assert(rDraw1->status == 200 && j1["ok"] == true);
+        const int drawn_id = j1["data"]["id"].get<int>();
+
+        // Same draw_token replays without drawing another problem
+        auto rReplay = cli.Post("/main/competition/display/problem", hdrs,
+            "guid=" + c.guid + "&type=0&draw_token=tok1&expected_last_type=-1&expected_last_id=0",
+            "application/x-www-form-urlencoded");
+        json jReplay = ParseJsonApiResponse(rReplay);
+        assert(rReplay->status == 200 && jReplay["ok"] == true && jReplay["data"]["id"].get<int>() == drawn_id);
+        assert(jReplay["data"]["deduplicated"] == true);
+        assert(problem_list::count_unused(pl.choice_problems) == 2);
+
+        // Stale expected_last_* with new draw_token returns 409 stale_display_state
+        auto rStale = cli.Post("/main/competition/display/problem", hdrs,
+            "guid=" + c.guid + "&type=0&draw_token=tok2&expected_last_type=-1&expected_last_id=0",
+            "application/x-www-form-urlencoded");
+        json jStale = ParseJsonApiResponse(rStale);
+        assert(rStale->status == 409 && jStale["ok"] == false && jStale["error"] == "stale_display_state");
+
+        // M11 & L2: Duplicate mixed-case GUID in list.json deduplicates + corrupt entry cleanup with allow_corrupt=1
+        const fs::path bad_dir = case_dir / "data" / "competitions" / "CORRUPT-GUID-1";
+        fs::create_directories(bad_dir);
+        WriteText(bad_dir / "competition.json", "{ invalid json");
+        assert(save_competition_list("data/competitions/list.json", { c.guid, "corrupt-guid-1", "CORRUPT-GUID-1" }));
+        auto deduped = load_competition_list("data/competitions/list.json");
+        assert(deduped.size() == 2);
+
+        auto rDelNeedFlag = cli.Post("/main/competition/delete", hdrs,
+            "guid=CORRUPT-GUID-1&return_problems=0", "application/x-www-form-urlencoded");
+        assert(rDelNeedFlag && rDelNeedFlag->status == 404);
+        auto rDelBadCombo = cli.Post("/main/competition/delete", hdrs,
+            "guid=CORRUPT-GUID-1&return_problems=1&allow_corrupt=1", "application/x-www-form-urlencoded");
+        assert(rDelBadCombo && rDelBadCombo->status == 400);
+        auto rDelOk = cli.Post("/main/competition/delete", hdrs,
+            "guid=CORRUPT-GUID-1&return_problems=0&allow_corrupt=1", "application/x-www-form-urlencoded");
+        assert(rDelOk && rDelOk->status == 200);
+        assert(!fs::exists(bad_dir));
+        assert(load_competition_list("data/competitions/list.json").size() == 1);
+
+        // M10: competition_session::clear returns bool cleanly when missing or deleted
+        assert(competition_session::clear(c.guid));
+        auth::revoke_all_sessions();
+    }
+
+    // M17 & L10: Log rotation, timestamp formatting, and CR/LF sanitization
+    {
+        const fs::path log_dir = case_dir / "log_rotation";
+        fs::create_directories(log_dir);
+        ScopedCurrentDir log_cwd(log_dir);
+        logging::shutdown();
+        logging::clear();
+        logging::set_max_log_file_bytes_for_test(140);
+        logging::setup(1);
+        for (int i = 0; i < 12; ++i)
+            logging::append("line_" + std::to_string(i) + "\r\ninject_payload_" + std::string(16, 'x'));
+        logging::shutdown();
+        logging::set_max_log_file_bytes_for_test(0);
+
+        assert(fs::exists(log_dir / "server.log"));
+        assert(fs::exists(log_dir / "server.log.1"));
+        assert(fs::exists(log_dir / "server.log.2"));
+        assert(fs::exists(log_dir / "server.log.3"));
+        const std::string active_log = ReadAllText(log_dir / "server.log");
+        assert(active_log.find("[20") != std::string::npos);
+        assert(active_log.find(" inject_payload_") != std::string::npos);
+        assert(active_log.find("\ninject_payload_") == std::string::npos);
+    }
+
+    pl = saved_pl;
+    pl_unused = saved_unused;
+}
+
 int main()
 {
     SetConsoleOutputCP(CP_UTF8);
+    authentic_pin = "123456";
     fs::path orig_cwd = fs::current_path();
     if (fs::is_directory(orig_cwd / "assets" / "templates"))
         set_template_dir(orig_cwd / "assets" / "templates");
-    fs::path temp_dir = fs::temp_directory_path() / ("responder_test_" + std::to_string(GetCurrentProcessId()));
-    fs::remove_all(temp_dir);
-    fs::create_directories(temp_dir);
-    fs::current_path(temp_dir);
+#ifdef RESPONDER_ASSETS_DIR
+    else if (fs::is_directory(fs::path(RESPONDER_ASSETS_DIR) / "templates"))
+        set_template_dir(fs::path(RESPONDER_ASSETS_DIR) / "templates");
+#endif
+    TempTestDir temp_guard(fs::temp_directory_path() / ("responder_test_" + std::to_string(GetCurrentProcessId())));
+    const fs::path temp_dir = temp_guard.path;
+    ScopedCurrentDir main_cwd(temp_dir);
 
     TestProblemUpload(temp_dir);
     TestProblemListLifecycle(temp_dir);
@@ -2276,10 +4292,20 @@ int main()
     TestCompetitionRankingAndScoresParsing();
     TestTemplateEngineAndJsonApiContract();
     TestDrawProblemPersistFailurePreservesPoolsAndRetries(temp_dir);
-
-    fs::current_path(orig_cwd);
-    std::error_code ec;
-    fs::remove_all(temp_dir, ec);
+    TestAuthSecurityAndSessions();
+    TestPayloadLimitsAndExceptionHandler();
+    TestBindFailureDecommissionedRecovery();
+    TestIssue43BankProtections(temp_dir);
+    TestIssue44ListConcurrencyUtf8AndGuidCase(temp_dir);
+    TestIssue45PauseScoreSentinelAndReshow(temp_dir);
+    TestMetadataOnlyLoadAndSavePreservesProblemsDuringMerge(temp_dir);
+    TestPreRoutingConnectionCloseNoDesync();
+    TestMergeNonContiguousIdsValidationAndBlocking(temp_dir);
+    TestDeleteAndDrawRollbackAtomicity(temp_dir);
+    TestServerCoreStartStopRace(temp_dir);
+    TestAuditFixesH1BankSafetyAndRestore(temp_dir);
+    TestAuditFixesH2H3AuthAndPreRouting();
+    TestAuditFixesM8ToM12M17CompetitionAndLogging(temp_dir);
 
     std::cout << "All regression tests passed." << std::endl;
     return 0;

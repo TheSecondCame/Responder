@@ -20,15 +20,21 @@
 using json = nlohmann::json;
 
 inline std::mutex competition_session_mutex;
+std::string normalize_competition_guid(const std::string& guid);
 std::shared_ptr<std::mutex> get_competition_mutex(const std::string& guid);
+void remove_competition_mutex(const std::string& guid);
 
-std::vector<std::string> load_competition_list(std::string filename); // return guid list
-void save_competition_list(std::string filename, const std::vector<std::string>& guid_list);
+std::vector<std::string> load_competition_list(std::string filename, bool* out_ok = nullptr); // return guid list
+bool save_competition_list(std::string filename, const std::vector<std::string>& guid_list);
+bool update_competition_list(const std::string& filename, const std::function<void(std::vector<std::string>&)>& fn);
 
 struct competition_session
 {
 	int current_type = -1;            // 0=选择, 1=填空, 2=信息, -1=无当前题
 	int current_id = 0;               // 当前题目 ID (>0 表示有效)
+	std::string last_draw_token;      // 最近一次服务端抽题幂等令牌（不随客户端同步覆盖）
+	int last_draw_type = -1;          // 与 last_draw_token 对应的题型
+	int last_draw_id = 0;             // 与 last_draw_token 对应的题号
 	std::int64_t shown_at = 0;        // 抽题时间戳 (Unix 秒)
 
 	int round_team = 0;               // 轮答当前队 (1-based)
@@ -85,7 +91,8 @@ struct competition_session
 	bool save(const std::string& guid) const;
 	static bool update(const std::string& guid, size_t team_count,
 		const std::function<void(competition_session&, bool)>& fn);
-	static void clear(const std::string& guid);
+	static bool pause_if_present(const std::string& guid, size_t team_count);
+	static bool clear(const std::string& guid);
 };
 
 class competition
@@ -111,10 +118,13 @@ public:
 	int last_problem_type = -1;
 	int last_problem_id = 0;
 
-	problem_list problems;        // 已使用的题目
+	problem_list problems;              // 已使用的题目
+	bool problems_loaded = false;       // 记录本次加载是否完整成功读取了 problems.json
+	bool problems_load_attempted = false; // 记录本次是否调用了带题库的 load
+	bool problems_load_skipped = false;   // 记录是否以仅元数据模式加载（禁止回写 problems.json）
 
-	void load(std::string guid);
-	void save();
+	void load(std::string guid, bool load_problems = true);
+	bool save(bool save_problems = true);
 	bool save_scores() const;
 
 	static std::string generate_guid();

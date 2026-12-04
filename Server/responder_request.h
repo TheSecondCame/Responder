@@ -10,14 +10,60 @@
 #include "json.hpp"
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 std::string generate_random_token(size_t length, std::string charset);
+std::string get_cookie_value(const std::string& cookie_header, const std::string& cookie_name);
+std::string get_token(const httplib::Request& req);
+
+namespace auth
+{
+	struct LoginRateLimitResult
+	{
+		bool allowed = true;
+		int retry_after_seconds = 0;
+		int ip_failures = 0;
+		int global_failures = 0;
+	};
+
+	std::string create_session(const std::string& client_ip = "");
+	bool validate_session(const std::string& token);
+	bool revoke_session(const std::string& token);
+	void revoke_all_sessions();
+	size_t active_session_count();
+	void set_session_ttl_seconds_for_test(int seconds);
+	void set_session_max_age_seconds_for_test(int seconds);
+
+	LoginRateLimitResult check_login_rate_limit(const std::string& client_ip);
+	LoginRateLimitResult record_login_failure(const std::string& client_ip);
+	void record_login_success(const std::string& client_ip);
+	void reset_login_rate_limit();
+
+	bool is_same_origin_post_request(const httplib::Request& req);
+	std::string build_set_token_cookie_header(const std::string& token);
+	std::string build_clear_token_cookie_header();
+}
+
+namespace responder_http
+{
+	inline constexpr size_t kMaxPayloadBytes = 8u * 1024u * 1024u;
+	inline constexpr size_t kMaxAuthPreflightBytes = 64u * 1024u;
+	inline constexpr size_t kMaxQueuedRequests = 128u;
+
+	void configure_server_defaults(httplib::Server& svr);
+	void register_json_api_route(const std::string& path);
+	bool is_json_api_route(const std::string& path);
+	void register_post_route(const std::string& path);
+	bool is_registered_post_route(const std::string& path);
+}
 
 struct http_response_data
 {
 	int status = 200;
 	std::string content_type = "text/html;charset=utf-8";
 	std::string body;
+	std::vector<std::pair<std::string, std::string>> headers;
 };
 
 http_response_data make_json_ok(const nlohmann::json& data = nlohmann::json::object(), int status = 200);
@@ -27,9 +73,10 @@ http_response_data make_json_error(const std::string& error, int status = 400, c
 struct request_context
 {
 	std::map<std::string, std::string> params;
-	std::string body;
 	httplib::MultipartFormData req_form;
 	httplib::Headers headers;
+	std::string remote_addr;
+	std::string session_token;
 
 	bool has_param(const std::string& key) const
 	{
@@ -53,6 +100,8 @@ struct page_context
 	bool is_index_page = true;
 	bool is_full_custom = false;
 	int status_code = 200;
+	std::string redirect_location;
+	std::vector<std::pair<std::string, std::string>> headers;
 };
 
 request_context build_request_context(const httplib::Request& req, bool parse_urlencoded_body);
@@ -88,6 +137,7 @@ protected:
 	bool is_index_page = true;         // 是否包含浅蓝色顶栏
 	bool is_full_custom = false;       // 是否完全自定义输出（不使用模板）
 
+	http_response_data render_page_http_response(const request_context& ctx);
 	std::string render_page_with_status(const request_context& ctx, int& out_status);
 	std::string generate_response(const request_context& ctx) override;
 	virtual void generate_page(const request_context& ctx, page_context& page) = 0;

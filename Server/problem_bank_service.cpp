@@ -4,19 +4,97 @@
 // Copyright (C) 2023-2026 Science & Technology Association of Chengdu No.7 High School (STA). All Rights Reserved.
 
 #include "problem_bank_service.h"
+#include "responder_competition.h"
 #include "functions.h"
+#include "encoding.h"
 #include <Windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace
 {
+	std::string wide_to_utf8(const std::wstring& w)
+	{
+		if (w.empty())
+			return {};
+		const int len = WideCharToMultiByte(
+			CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+		if (len <= 0)
+			return {};
+		std::string out(static_cast<size_t>(len), '\0');
+		WideCharToMultiByte(
+			CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+		return out;
+	}
+
+	bool has_non_whitespace(const std::string& s)
+	{
+		for (unsigned char ch : s)
+		{
+			if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+				return true;
+		}
+		return false;
+	}
+
+	std::string trim_ascii(const std::string& s)
+	{
+		size_t start = 0;
+		while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n'))
+			++start;
+		size_t end = s.size();
+		while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n'))
+			--end;
+		return s.substr(start, end - start);
+	}
+
 	bool read_clean_line(std::istream& in, std::string& out)
 	{
 		if (!std::getline(in, out))
 			return false;
 		if (!out.empty() && out.back() == '\r')
 			out.pop_back();
+		if (!is_valid_utf8(out))
+			return false;
+		return true;
+	}
+
+	bool read_nonempty_line(std::istream& in, std::string& out)
+	{
+		if (!read_clean_line(in, out))
+			return false;
+		return has_non_whitespace(out);
+	}
+
+	bool parse_header_line(const std::string& line, int& out_complexity, int& out_type)
+	{
+		std::istringstream hss(line);
+		if (!(hss >> out_complexity >> out_type))
+			return false;
+		std::string trailing;
+		if (hss >> trailing)
+			return false;
+		return true;
+	}
+
+	bool normalize_choice_answer(std::string& answer)
+	{
+		answer = trim_ascii(answer);
+		if (answer.size() != 1)
+			return false;
+		const char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(answer[0])));
+		if (ch < 'A' || ch > 'D')
+			return false;
+		answer.assign(1, ch);
 		return true;
 	}
 
@@ -48,6 +126,12 @@ namespace
 		const char* type_label,
 		std::ostream& log)
 	{
+		int max_id = 0;
+		for (const auto& existing : target)
+		{
+			if (existing.first.id > max_id)
+				max_id = existing.first.id;
+		}
 		for (const auto& entry : incoming)
 		{
 			bool is_dup = false;
@@ -64,9 +148,10 @@ namespace
 				continue;
 
 			T added = entry.first;
-			added.id = static_cast<int>(target.size()) + 1;
+			added.id = ++max_id;
+			const int new_id = added.id;
 			target.emplace_back(std::move(added), 0);
-			log << " - converted: type=" << type_label << ", id=" << target.size() << std::endl;
+			log << " - converted: type=" << type_label << ", id=" << new_id << std::endl;
 		}
 	}
 
@@ -77,7 +162,8 @@ namespace
 		for (const auto& used : used_list)
 		{
 			const size_t idx = bank_ops::find_problem_entry_index(bank_list, used.first.id);
-			if (idx != std::string::npos && bank_list[idx].second != 0)
+			if (idx != std::string::npos && bank_list[idx].second != 0
+				&& bank_ops::is_duplicate_problem(bank_list[idx].first, used.first))
 			{
 				bank_list[idx].second = 0;
 				++restored;
@@ -150,15 +236,28 @@ namespace
 			return DrawStatus::NoUnused;
 		}
 
+		std::vector<size_t> valid_indices;
+		valid_indices.reserve(unused_group.size());
+		for (size_t i = 0; i < unused_group.size(); ++i)
+		{
+			if (unused_group[i].first.id > 0)
+				valid_indices.push_back(i);
+		}
+		if (valid_indices.empty())
+		{
+			log << "[WARN] No valid unused " << type_label << " problems left (all remaining ids <= 0)" << std::endl;
+			return DrawStatus::NoUnused;
+		}
+
 		size_t pick_idx = 0;
 		bool picked = false;
 		if (requested_complexity != 0)
 		{
 			std::vector<size_t> matching_indices;
-			for (size_t i = 0; i < unused_group.size(); ++i)
+			for (size_t idx : valid_indices)
 			{
-				if (unused_group[i].first.complexity == requested_complexity)
-					matching_indices.push_back(i);
+				if (unused_group[idx].first.complexity == requested_complexity)
+					matching_indices.push_back(idx);
 			}
 			if (!matching_indices.empty())
 			{
@@ -169,8 +268,8 @@ namespace
 		}
 		if (!picked)
 		{
-			const int r = RandomGenerator::getInstance().getInt(0, static_cast<int>(unused_group.size()) - 1);
-			pick_idx = static_cast<size_t>(r);
+			const int r = RandomGenerator::getInstance().getInt(0, static_cast<int>(valid_indices.size()) - 1);
+			pick_idx = valid_indices[static_cast<size_t>(r)];
 		}
 
 		const T chosen = unused_group[pick_idx].first;
@@ -190,6 +289,25 @@ namespace
 		return DrawStatus::Ok;
 	}
 
+	std::filesystem::path utf8_to_wide_path(const std::string& utf8)
+	{
+		if (utf8.empty())
+			return std::filesystem::path();
+		int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+		if (len <= 0)
+			return std::filesystem::path(utf8);
+		std::wstring wide(static_cast<size_t>(len), L'\0');
+		MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
+		return std::filesystem::path(std::move(wide));
+	}
+
+	std::string to_upper_ascii(std::string s)
+	{
+		for (char& ch : s)
+			ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+		return s;
+	}
+
 	std::string join_bank_file(const std::string& dir, const std::string& filename)
 	{
 		if (dir.empty())
@@ -198,6 +316,267 @@ namespace
 		if (last == '/' || last == '\\')
 			return dir + filename;
 		return dir + "/" + filename;
+	}
+
+	std::filesystem::path strip_trailing_path_seps(const std::filesystem::path& p)
+	{
+		std::wstring s = p.wstring();
+		while (s.size() > 1 && (s.back() == L'/' || s.back() == L'\\'))
+		{
+			if (s.size() == 3 && s[1] == L':')
+				break;
+			s.pop_back();
+		}
+		return std::filesystem::path(std::move(s));
+	}
+
+	std::filesystem::path resolve_backup_history_dir(const ProblemBankPaths& paths)
+	{
+		namespace fs = std::filesystem;
+		if (!paths.backup_history_dir.empty() && paths.backup_history_dir != "data/problems_backups/")
+			return strip_trailing_path_seps(utf8_to_wide_path(paths.backup_history_dir));
+		const fs::path backup_p = strip_trailing_path_seps(utf8_to_wide_path(paths.backup_dir));
+		const fs::path parent = backup_p.parent_path();
+		return parent.empty() ? fs::path(L"problems_backups") : (parent / L"problems_backups");
+	}
+
+	bool is_valid_bank_on_disk(const std::filesystem::path& dir, problem_list* out_bank = nullptr)
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path clean_dir = strip_trailing_path_seps(dir);
+		const fs::path idx = clean_dir / L"problem_list.json";
+		if (!fs::exists(idx, ec) || ec || !fs::is_regular_file(idx, ec) || ec)
+			return false;
+		problem_list tmp;
+		std::ostringstream sink;
+		if (!tmp.load(wide_to_utf8(idx.wstring()), sink, wide_to_utf8(clean_dir.wstring())))
+			return false;
+		if (out_bank)
+			*out_bank = std::move(tmp);
+		return true;
+	}
+
+	void archive_backup_snapshot(const std::filesystem::path& src_backup_dir, const std::filesystem::path& history_dir, std::ostream& log)
+	{
+		namespace fs = std::filesystem;
+		constexpr size_t kMaxBackupGenerations = 10;
+		static std::atomic<unsigned long long> next_seq{ 0 };
+
+		const fs::path clean_src = strip_trailing_path_seps(src_backup_dir);
+		if (!is_valid_bank_on_disk(clean_src))
+			return;
+
+		std::error_code ec;
+		fs::create_directories(history_dir, ec);
+		if (ec)
+			return;
+
+		SYSTEMTIME st{};
+		GetLocalTime(&st);
+		const unsigned long long seq = next_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::ostringstream name_ss;
+		name_ss << std::setfill('0')
+			<< std::setw(4) << st.wYear
+			<< std::setw(2) << st.wMonth
+			<< std::setw(2) << st.wDay << "_"
+			<< std::setw(2) << st.wHour
+			<< std::setw(2) << st.wMinute
+			<< std::setw(2) << st.wSecond << "_"
+			<< std::setw(3) << st.wMilliseconds << "_"
+			<< std::setw(4) << (seq % 10000);
+		const fs::path snap_dir = history_dir / name_ss.str();
+
+		std::ostringstream sink;
+		if (!backup_problem_bank(wide_to_utf8(clean_src.wstring()), wide_to_utf8(snap_dir.wstring()), sink))
+		{
+			log << "[WARN] Failed to archive historical backup snapshot in " << wide_to_utf8(snap_dir.wstring()) << std::endl;
+			return;
+		}
+
+		std::vector<fs::path> entries;
+		for (fs::directory_iterator it(history_dir, ec), end; !ec && it != end; it.increment(ec))
+		{
+			std::error_code d_ec;
+			if (it->is_directory(d_ec) && !d_ec)
+			{
+				const std::wstring fname = it->path().filename().wstring();
+				if (fname.rfind(L"_tmp") == std::wstring::npos && fname.rfind(L"_old") == std::wstring::npos)
+					entries.push_back(it->path());
+			}
+		}
+		if (entries.size() > kMaxBackupGenerations)
+		{
+			std::sort(entries.begin(), entries.end());
+			const size_t remove_count = entries.size() - kMaxBackupGenerations;
+			for (size_t i = 0; i < remove_count; ++i)
+			{
+				std::error_code rm_ec;
+				fs::remove_all(entries[i], rm_ec);
+			}
+		}
+	}
+
+	bool has_blocking_competitions_unlocked(const std::string& competitions_dir, std::string& out_reason)
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path base = utf8_to_wide_path(competitions_dir);
+		if (base.empty())
+			return false;
+		const bool base_exists = fs::exists(base, ec);
+		if (ec)
+		{
+			out_reason = "无法检查比赛目录状态，为防止题库编号错位，已阻止修改题库。";
+			return true;
+		}
+		if (!base_exists)
+			return false;
+		const bool base_is_dir = fs::is_directory(base, ec);
+		if (ec || !base_is_dir)
+		{
+			out_reason = "比赛目录异常，为防止题库编号错位，已阻止修改题库。";
+			return true;
+		}
+
+		std::vector<std::string> candidate_guids;
+		std::unordered_set<std::string> seen_upper;
+
+		const fs::path list_path = base / "list.json";
+		const bool list_exists = fs::exists(list_path, ec);
+		if (ec)
+		{
+			out_reason = "无法读取比赛列表状态，为防止题库编号错位，已阻止修改题库。";
+			return true;
+		}
+		const bool has_list_file = list_exists && fs::is_regular_file(list_path, ec);
+		if (ec)
+		{
+			out_reason = "无法读取比赛列表状态，为防止题库编号错位，已阻止修改题库。";
+			return true;
+		}
+		if (has_list_file)
+		{
+			for (const auto& g : load_competition_list(join_bank_file(competitions_dir, "list.json")))
+			{
+				if (is_valid_competition_guid(g) && seen_upper.insert(to_upper_ascii(g)).second)
+					candidate_guids.push_back(g);
+			}
+		}
+
+		for (fs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec))
+		{
+			std::error_code dir_ec;
+			if (!it->is_directory(dir_ec))
+			{
+				if (dir_ec)
+				{
+					out_reason = "检查比赛子目录失败，为防止题库编号错位，已阻止修改题库。";
+					return true;
+				}
+				continue;
+			}
+			const std::string name = wide_to_utf8(it->path().filename().wstring());
+			if (is_valid_competition_guid(name) && seen_upper.insert(to_upper_ascii(name)).second)
+				candidate_guids.push_back(name);
+		}
+		if (ec)
+		{
+			out_reason = "遍历比赛目录失败，为防止题库编号错位，已阻止修改题库。";
+			return true;
+		}
+
+		for (const auto& guid : candidate_guids)
+		{
+			auto comp_mutex = get_competition_mutex(guid);
+			std::lock_guard<std::mutex> comp_lock(*comp_mutex);
+
+			const fs::path comp_dir = base / utf8_to_wide_path(guid);
+			const fs::path comp_json_path = comp_dir / "competition.json";
+			const fs::path probs_json_path = comp_dir / "problems.json";
+
+			bool active_status = false;
+			std::string comp_name = guid;
+			std::error_code file_ec;
+			const bool comp_exists = fs::exists(comp_json_path, file_ec);
+			if (file_ec)
+			{
+				out_reason = "无法检查比赛数据（「" + comp_name + "」），已阻止修改题库。";
+				return true;
+			}
+			const bool has_comp_json = comp_exists && fs::is_regular_file(comp_json_path, file_ec);
+			if (file_ec)
+			{
+				out_reason = "无法检查比赛数据（「" + comp_name + "」），已阻止修改题库。";
+				return true;
+			}
+			if (has_comp_json)
+			{
+				std::ifstream fin(comp_json_path, std::ios::binary);
+				if (fin.fail())
+				{
+					out_reason = "无法读取比赛配置（「" + comp_name + "」），已阻止修改题库。";
+					return true;
+				}
+				json j = json::parse(fin, nullptr, false);
+				if (!j.is_object())
+				{
+					out_reason = "比赛配置格式损坏（「" + comp_name + "」），已阻止修改题库。";
+					return true;
+				}
+				if (j.contains("name") && j["name"].is_string() && !j["name"].get<std::string>().empty())
+					comp_name = j["name"].get<std::string>();
+				if (j.contains("competition_status") && j["competition_status"].is_number_integer())
+				{
+					const int st = j["competition_status"].get<int>();
+					if (st == static_cast<int>(competition::ONGOING) || st == static_cast<int>(competition::PAUSED))
+						active_status = true;
+				}
+			}
+
+			bool has_drawn_problems = false;
+			file_ec.clear();
+			const bool probs_exists = fs::exists(probs_json_path, file_ec);
+			if (file_ec)
+			{
+				out_reason = "无法检查比赛已抽题记录（「" + comp_name + "」），已阻止修改题库。";
+				return true;
+			}
+			const bool has_probs_json = probs_exists && fs::is_regular_file(probs_json_path, file_ec);
+			if (file_ec)
+			{
+				out_reason = "无法检查比赛已抽题记录（「" + comp_name + "」），已阻止修改题库。";
+				return true;
+			}
+			if (has_probs_json)
+			{
+				std::ifstream fin(probs_json_path, std::ios::binary);
+				if (fin.fail())
+				{
+					out_reason = "无法读取比赛已抽题记录（「" + comp_name + "」），已阻止修改题库。";
+					return true;
+				}
+				json j = json::parse(fin, nullptr, false);
+				if (!j.is_object())
+				{
+					out_reason = "比赛已抽题记录损坏（「" + comp_name + "」），已阻止修改题库。";
+					return true;
+				}
+				auto has_entries = [&](const char* k) {
+					return j.contains(k) && j[k].is_array() && !j[k].empty();
+				};
+				if (has_entries("choice_problems") || has_entries("completion_problems") || has_entries("info_problems"))
+					has_drawn_problems = true;
+			}
+
+			if (active_status || has_drawn_problems)
+			{
+				out_reason = "当前存在未结束或已抽题的比赛（「" + comp_name + "」），为防止题库编号错位或归还错乱，禁止执行此操作。请先结束并删除相关比赛后再试。";
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	template <typename T>
@@ -212,11 +591,17 @@ namespace
 		problem_list& unused,
 		std::ostream& log)
 	{
-		std::lock_guard<std::mutex> lock(problem_bank_mutex);
+	std::lock_guard<std::mutex> lock(problem_bank_mutex);
+		if (!live.integrity_ok)
+			throw std::runtime_error("当前题库存在完整性异常（维护模式），请先执行「转换题库」或「从备份恢复」修复后再试。");
+		if (draft.level < 0 || draft.level > 3)
+			throw std::runtime_error("无效的题目难度等级（允许范围 0~3）。");
+
 		problem_list next = live;
 		auto& items = next.*member;
 		const bool adding = (original.id == 0);
-		const int id = adding ? static_cast<int>(items.size()) + 1 : original.id;
+		int id = original.id;
+		size_t target_idx = items.size();
 		if (adding)
 		{
 			for (size_t i = 0; i < items.size(); ++i)
@@ -224,15 +609,32 @@ namespace
 				if (items[i].first.id != static_cast<int>(i + 1))
 					throw std::runtime_error("当前题库编号不连续，请先检查题库。");
 			}
+			id = static_cast<int>(items.size()) + 1;
+			target_idx = items.size();
 			items.emplace_back(T{}, 0);
 		}
-		else if (id < 1 || static_cast<size_t>(id) > items.size()
-			|| bank_ops::to_record(draft.type, items[static_cast<size_t>(id - 1)].first) != original)
+		else
 		{
-			throw std::runtime_error("这道题已被其他操作更改。请取消并重新打开题目。");
+			for (size_t i = 0; i < items.size(); ++i)
+			{
+				if (items[i].first.id == id)
+				{
+					target_idx = i;
+					break;
+				}
+			}
+			if (target_idx == items.size()
+				|| bank_ops::to_record(draft.type, items[target_idx].first) != original)
+			{
+				throw std::runtime_error("这道题已被其他操作更改。请取消并重新打开题目。");
+			}
+			if (items[target_idx].second != 0)
+			{
+				throw std::runtime_error("这道题当前处于「已用」状态，直接编辑会导致比赛归还核验失败。请先删除对应比赛并归还题目，或释放未关联占用后再编辑。");
+			}
 		}
 
-		T& p = items[static_cast<size_t>(id - 1)].first;
+		T& p = items[target_idx].first;
 		p.id = id;
 		p.content = draft.stem;
 		p.answer = draft.answer;
@@ -248,8 +650,23 @@ namespace
 		const std::string file = join_bank_file(paths.problem_dir, std::string(prefix) + std::to_string(id) + ".json");
 		const std::string temp = file + ".tmp";
 		const std::string index_temp = paths.problem_list_file + ".tmp";
+		const std::filesystem::path dir_w = utf8_to_wide_path(paths.problem_dir);
+		const std::filesystem::path file_w = utf8_to_wide_path(file);
+		const std::filesystem::path temp_w = utf8_to_wide_path(temp);
+		const std::filesystem::path index_w = utf8_to_wide_path(paths.problem_list_file);
+		const std::filesystem::path index_temp_w = utf8_to_wide_path(index_temp);
 
-		if (!svc.backup_unlocked(log))
+		std::error_code fs_ec;
+		const bool has_existing_index = std::filesystem::exists(index_w, fs_ec);
+		if (fs_ec)
+			throw std::runtime_error("无法检查题库索引状态，请检查目录权限。");
+		const bool bank_is_empty = live.choice_problems.empty()
+			&& live.completion_problems.empty()
+			&& live.info_problems.empty();
+		std::filesystem::create_directories(dir_w, fs_ec);
+		if (fs_ec)
+			throw std::runtime_error("无法创建题库目录，请检查目录权限。");
+		if (!(adding && bank_is_empty && !has_existing_index) && !svc.backup_unlocked(log))
 			throw std::runtime_error("备份题库失败，已保留原有备份。");
 
 		bool published = false;
@@ -258,18 +675,18 @@ namespace
 			p.save(temp);
 			if (adding)
 				next.save(index_temp);
-			if (!MoveFileExA(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			if (!MoveFileExW(temp_w.c_str(), file_w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 				throw std::runtime_error("无法写入题目文件，请检查题库目录权限。");
 			published = true;
-			if (adding && !MoveFileExA(index_temp.c_str(), paths.problem_list_file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+			if (adding && !MoveFileExW(index_temp_w.c_str(), index_w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 				throw std::runtime_error("无法更新题目索引，请检查目录权限后重试。");
 		}
 		catch (...)
 		{
-			DeleteFileA(temp.c_str());
-			DeleteFileA(index_temp.c_str());
+			DeleteFileW(temp_w.c_str());
+			DeleteFileW(index_temp_w.c_str());
 			if (adding && published)
-				DeleteFileA(file.c_str());
+				DeleteFileW(file_w.c_str());
 			throw;
 		}
 
@@ -286,24 +703,47 @@ namespace bank_ops
 		out.choice_problems.clear();
 		out.completion_problems.clear();
 		out.info_problems.clear();
+		out.integrity_ok = true;
+
+		// 兼容带 UTF-8 BOM (EF BB BF) 的题库文本文件
+		const std::streampos start_pos = in.tellg();
+		if (in.peek() == 0xEF)
+		{
+			unsigned char bom[3] = { 0, 0, 0 };
+			if (in.read(reinterpret_cast<char*>(bom), 3) &&
+				bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF)
+			{
+				// 已跳过 UTF-8 BOM
+			}
+			else if (start_pos != std::streampos(-1))
+			{
+				in.clear();
+				in.seekg(start_pos);
+			}
+		}
 
 		int complexity = 0;
 		int type = 0;
+		std::string header_line;
 		while (true)
 		{
-			if (!(in >> complexity >> type))
+			if (!std::getline(in, header_line))
+				return true;
+			if (!header_line.empty() && header_line.back() == '\r')
+				header_line.pop_back();
+			if (!is_valid_utf8(header_line))
 			{
-				if (in.eof())
-					return true;
-				log << "Error reading integers (complexity, type). Skipping line." << std::endl;
-				in.clear();
-				in.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
-				continue;
+				log << "Non-UTF-8 byte sequence encountered in header line." << std::endl;
+				return false;
 			}
+			if (!has_non_whitespace(header_line))
+				continue;
 
-			// Consume trailing whitespace / CR / LF after "complexity type"
-			std::string header_tail;
-			std::getline(in, header_tail);
+			if (!parse_header_line(header_line, complexity, type))
+			{
+				log << "Invalid problem header line (expected '<complexity> <type>'): " << header_line << std::endl;
+				return false;
+			}
 
 			if (complexity < 1 || complexity > 3)
 			{
@@ -317,23 +757,28 @@ namespace bank_ops
 			case 0:
 			{
 				problem_choice item;
-				if (!read_clean_line(in, item.content))
+				if (!read_nonempty_line(in, item.content))
 				{
-					log << "Incomplete choice problem block (missing content)." << std::endl;
+					log << "Incomplete or empty choice problem block (missing or blank content)." << std::endl;
 					return false;
 				}
 				for (int i = 0; i < 4; ++i)
 				{
-					if (!read_clean_line(in, temp))
+					if (!read_nonempty_line(in, temp))
 					{
-						log << "Incomplete choice problem block (missing option)." << std::endl;
+						log << "Incomplete or empty choice problem block (missing or blank option)." << std::endl;
 						return false;
 					}
 					item.options.push_back(temp);
 				}
-				if (!read_clean_line(in, item.answer))
+				if (!read_nonempty_line(in, item.answer))
 				{
-					log << "Incomplete choice problem block (missing answer)." << std::endl;
+					log << "Incomplete or empty choice problem block (missing or blank answer)." << std::endl;
+					return false;
+				}
+				if (!normalize_choice_answer(item.answer))
+				{
+					log << "Invalid choice problem answer (expected A-D): " << item.answer << std::endl;
 					return false;
 				}
 				item.id = static_cast<int>(out.choice_problems.size()) + 1;
@@ -346,9 +791,9 @@ namespace bank_ops
 			case 1:
 			{
 				problem_completion item;
-				if (!read_clean_line(in, item.content) || !read_clean_line(in, item.answer))
+				if (!read_nonempty_line(in, item.content) || !read_nonempty_line(in, item.answer))
 				{
-					log << "Incomplete completion problem block." << std::endl;
+					log << "Incomplete or empty completion problem block." << std::endl;
 					return false;
 				}
 				item.id = static_cast<int>(out.completion_problems.size()) + 1;
@@ -361,23 +806,23 @@ namespace bank_ops
 			case 2:
 			{
 				problem_info item;
-				if (!read_clean_line(in, item.content))
+				if (!read_nonempty_line(in, item.content))
 				{
-					log << "Incomplete info problem block (missing content)." << std::endl;
+					log << "Incomplete or empty info problem block (missing or blank content)." << std::endl;
 					return false;
 				}
 				for (int i = 0; i < 4; ++i)
 				{
-					if (!read_clean_line(in, temp))
+					if (!read_nonempty_line(in, temp))
 					{
-						log << "Incomplete info problem block (missing clue)." << std::endl;
+						log << "Incomplete or empty info problem block (missing or blank clue)." << std::endl;
 						return false;
 					}
 					item.info.push_back(temp);
 				}
-				if (!read_clean_line(in, item.answer))
+				if (!read_nonempty_line(in, item.answer))
 				{
-					log << "Incomplete info problem block (missing answer)." << std::endl;
+					log << "Incomplete or empty info problem block (missing or blank answer)." << std::endl;
 					return false;
 				}
 				item.id = static_cast<int>(out.info_problems.size()) + 1;
@@ -508,25 +953,60 @@ namespace bank_ops
 	}
 }
 
-void ProblemBankService::reload_unlocked(problem_list& live, problem_list& unused, std::ostream& log) const
+std::string ProblemBankService::make_unique_upload_path(const std::string& tag) const
+{
+	static std::atomic<unsigned long long> next_upload_seq{ 0 };
+	std::string safe_tag;
+	for (unsigned char ch : tag)
+	{
+		if (std::isalnum(ch) || ch == '-' || ch == '_')
+			safe_tag.push_back(static_cast<char>(ch));
+	}
+	if (safe_tag.empty())
+		safe_tag = "upload";
+	const unsigned long long seq = next_upload_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+	const std::string filename = safe_tag + "_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(seq) + ".txt";
+	return join_bank_file(paths_.upload_dir, filename);
+}
+
+bool ProblemBankService::reload_unlocked(problem_list& live, problem_list& unused, std::ostream& log) const
 {
 	live.choice_problems.clear();
 	live.completion_problems.clear();
 	live.info_problems.clear();
-	live.load(paths_.problem_list_file, log, paths_.problem_dir);
+	const bool loaded = live.load(paths_.problem_list_file, log, paths_.problem_dir);
 	unused = live;
 	unused.remove_used();
+	if (!loaded)
+		log << "[WARN] Reloaded problem bank with warnings/errors from " << paths_.problem_list_file << std::endl;
+	return loaded;
 }
 
 bool ProblemBankService::backup_unlocked(std::ostream& log) const
 {
-	return backup_problem_bank(paths_.problem_dir, paths_.backup_dir, log);
+	if (!backup_problem_bank(paths_.problem_dir, paths_.backup_dir, log))
+		return false;
+	archive_backup_snapshot(utf8_to_wide_path(paths_.backup_dir), resolve_backup_history_dir(paths_), log);
+	return true;
 }
 
 ProblemBankService::OperationResult ProblemBankService::run_backup_unlocked(std::ostream& log) const
 {
 	OperationResult res;
 	log << "=== 操作：备份当前题库 ===" << std::endl;
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	const fs::path src_idx = utf8_to_wide_path(paths_.problem_list_file);
+	const fs::path backup_p = strip_trailing_path_seps(utf8_to_wide_path(paths_.backup_dir));
+	const bool src_idx_exists = fs::exists(src_idx, ec) && !ec;
+	if (src_idx_exists && !is_valid_bank_on_disk(utf8_to_wide_path(paths_.problem_dir)) && is_valid_bank_on_disk(backup_p))
+	{
+		res.ok = false;
+		res.title = "执行失败";
+		res.summary = "当前题库损坏，为保护现有有效备份，已拒绝使用损坏题库覆盖备份目录。请先尝试从备份恢复。";
+		log << res.summary << std::endl;
+		return res;
+	}
 	if (!backup_unlocked(log))
 	{
 		res.ok = false;
@@ -546,27 +1026,70 @@ ProblemBankService::OperationResult ProblemBankService::run_convert_unlocked(
 {
 	OperationResult res;
 	log << "=== 操作：转换题库（覆盖现有题库） ===" << std::endl;
-	if (!backup_unlocked(log))
+	std::string blocking_reason;
+	if (has_blocking_competitions_unlocked(paths_.competitions_dir, blocking_reason))
 	{
 		res.ok = false;
-		res.title = "执行出错";
-		res.summary = "发生异常：备份题库失败，已保留原有备份。";
+		res.title = "禁止执行";
+		res.summary = blocking_reason;
 		log << res.summary << std::endl;
 		return res;
 	}
-	log << "已将当前题库备份到 " << paths_.backup_dir << std::endl;
 
-	res.ok = problem_list::convert(input_file, paths_.problem_dir, log);
+	auto pre_swap_backup = [&]() -> bool {
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path src_dir = strip_trailing_path_seps(utf8_to_wide_path(paths_.problem_dir));
+		const fs::path src_idx = utf8_to_wide_path(paths_.problem_list_file);
+		const fs::path backup_p = strip_trailing_path_seps(utf8_to_wide_path(paths_.backup_dir));
+		const bool has_src_idx = fs::exists(src_idx, ec) && !ec;
+		if (!has_src_idx)
+			return true;
+		if (!is_valid_bank_on_disk(src_dir))
+		{
+			if (is_valid_bank_on_disk(backup_p))
+			{
+				log << "[WARN] Current problem bank failed validation; keeping existing valid backup intact." << std::endl;
+				return true;
+			}
+			return true;
+		}
+		if (!backup_unlocked(log))
+		{
+			log << "备份题库失败，已保留原有备份。" << std::endl;
+			return false;
+		}
+		log << "已将当前题库备份到 " << paths_.backup_dir << std::endl;
+		return true;
+	};
+
+	res.ok = problem_list::convert(input_file, paths_.problem_dir, log, pre_swap_backup);
 	if (res.ok)
 	{
-		reload_unlocked(live, unused, log);
-		res.title = "执行成功";
-		res.summary = "题库已按上传文件完整替换。";
+		if (reload_unlocked(live, unused, log))
+		{
+			namespace fs = std::filesystem;
+			std::error_code bec;
+			const fs::path backup_p = strip_trailing_path_seps(utf8_to_wide_path(paths_.backup_dir));
+			if (!fs::exists(backup_p / "problem_list.json", bec) || !is_valid_bank_on_disk(backup_p))
+			{
+				if (backup_unlocked(log))
+					log << "已初始化题库备份到 " << paths_.backup_dir << std::endl;
+			}
+			res.title = "执行成功";
+			res.summary = "题库已按上传文件完整替换。";
+		}
+		else
+		{
+			res.ok = false;
+			res.title = "执行失败";
+			res.summary = "题库写入后重新加载校验失败，请检查数据目录或从备份恢复。";
+		}
 	}
 	else
 	{
 		res.title = "执行失败";
-		res.summary = "操作未完成，原有题库保持不变。请查看下方执行日志。";
+		res.summary = "操作未完成，原有题库与备份均保持不变。请查看下方执行日志。";
 	}
 	return res;
 }
@@ -576,27 +1099,53 @@ ProblemBankService::OperationResult ProblemBankService::run_merge_unlocked(
 {
 	OperationResult res;
 	log << "=== 操作：合并题库（保留现有题目） ===" << std::endl;
-	if (!backup_unlocked(log))
-	{
-		res.ok = false;
-		res.title = "执行出错";
-		res.summary = "发生异常：备份题库失败，已保留原有备份。";
-		log << res.summary << std::endl;
-		return res;
-	}
-	log << "已将当前题库备份到 " << paths_.backup_dir << std::endl;
 
-	res.ok = problem_list::merge(input_file, paths_.problem_dir, log);
+	auto pre_swap_backup = [&]() -> bool {
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		const fs::path src_dir = strip_trailing_path_seps(utf8_to_wide_path(paths_.problem_dir));
+		const fs::path src_idx = utf8_to_wide_path(paths_.problem_list_file);
+		const fs::path backup_p = strip_trailing_path_seps(utf8_to_wide_path(paths_.backup_dir));
+		const bool has_src_idx = fs::exists(src_idx, ec) && !ec;
+		if (!has_src_idx)
+			return true;
+		if (!is_valid_bank_on_disk(src_dir))
+		{
+			if (is_valid_bank_on_disk(backup_p))
+			{
+				log << "[WARN] Current problem bank failed validation; keeping existing valid backup intact." << std::endl;
+				return true;
+			}
+			return true;
+		}
+		if (!backup_unlocked(log))
+		{
+			log << "备份题库失败，已保留原有备份。" << std::endl;
+			return false;
+		}
+		log << "已将当前题库备份到 " << paths_.backup_dir << std::endl;
+		return true;
+	};
+
+	res.ok = problem_list::merge(input_file, paths_.problem_dir, log, pre_swap_backup);
 	if (res.ok)
 	{
-		reload_unlocked(live, unused, log);
-		res.title = "执行成功";
-		res.summary = "上传文件中的新题已合并进题库。";
+		if (reload_unlocked(live, unused, log))
+		{
+			res.title = "执行成功";
+			res.summary = "上传文件中的新题已合并进题库。";
+		}
+		else
+		{
+			res.ok = false;
+			res.title = "执行失败";
+			res.summary = "题库写入后重新加载校验失败，请检查数据目录或从备份恢复。";
+		}
 	}
 	else
 	{
 		res.title = "执行失败";
-		res.summary = "操作未完成，原有题库保持不变。请查看下方执行日志。";
+		res.summary = "操作未完成，原有题库与备份均保持不变。请查看下方执行日志。";
 	}
 	return res;
 }
@@ -606,35 +1155,310 @@ ProblemBankService::OperationResult ProblemBankService::run_dedup_unlocked(
 {
 	OperationResult res;
 	log << "=== 操作：去除重复题并重排 ID ===" << std::endl;
-	if (!backup_unlocked(log))
+	std::string blocking_reason;
+	if (has_blocking_competitions_unlocked(paths_.competitions_dir, blocking_reason))
 	{
 		res.ok = false;
-		res.title = "执行出错";
-		res.summary = "发生异常：备份题库失败，已保留原有备份。";
+		res.title = "禁止执行";
+		res.summary = blocking_reason;
 		log << res.summary << std::endl;
 		return res;
 	}
-	log << "已将当前题库备份到 " << paths_.backup_dir << std::endl;
 
-	res.ok = problem_list::deduplicate(paths_.problem_dir, log, &res.before_count, &res.after_count);
+	auto pre_swap_backup = [&]() -> bool {
+		if (!backup_unlocked(log))
+		{
+			log << "备份题库失败，已保留原有备份。" << std::endl;
+			return false;
+		}
+		log << "已将当前题库备份到 " << paths_.backup_dir << std::endl;
+		return true;
+	};
+
+	res.ok = problem_list::deduplicate(paths_.problem_dir, log, &res.before_count, &res.after_count, pre_swap_backup);
 	if (res.ok)
 	{
-		reload_unlocked(live, unused, log);
-		res.title = "执行成功";
-		res.summary = "共删除 " + std::to_string(res.before_count - res.after_count) + " 道重复题目（操作前 "
-			+ std::to_string(res.before_count) + " 道，操作后 " + std::to_string(res.after_count) + " 道）。";
+		if (reload_unlocked(live, unused, log))
+		{
+			res.title = "执行成功";
+			res.summary = "共删除 " + std::to_string(res.before_count - res.after_count) + " 道重复题目（操作前 "
+				+ std::to_string(res.before_count) + " 道，操作后 " + std::to_string(res.after_count) + " 道）。";
+		}
+		else
+		{
+			res.ok = false;
+			res.title = "执行失败";
+			res.summary = "去重后重新加载校验失败，请检查数据目录或从备份恢复。";
+		}
 	}
 	else
 	{
 		res.title = "执行失败";
-		res.summary = "操作未完成，原有题库保持不变。请查看下方执行日志。";
+		res.summary = "操作未完成，原有题库与备份均保持不变。请查看下方执行日志。";
 	}
+	return res;
+}
+
+ProblemBankService::OperationResult ProblemBankService::run_restore_unlocked(
+	problem_list& live, problem_list& unused, std::ostream& log) const
+{
+	OperationResult res;
+	log << "=== 操作：从备份恢复题库 ===" << std::endl;
+	std::string blocking_reason;
+	if (has_blocking_competitions_unlocked(paths_.competitions_dir, blocking_reason))
+	{
+		res.ok = false;
+		res.title = "禁止执行";
+		res.summary = blocking_reason;
+		log << res.summary << std::endl;
+		return res;
+	}
+
+	namespace fs = std::filesystem;
+	std::vector<fs::path> candidates;
+	candidates.push_back(strip_trailing_path_seps(utf8_to_wide_path(paths_.backup_dir)));
+
+	const fs::path history_dir = resolve_backup_history_dir(paths_);
+	std::error_code ec;
+	if (fs::exists(history_dir, ec) && !ec && fs::is_directory(history_dir, ec) && !ec)
+	{
+		std::vector<fs::path> snaps;
+		for (fs::directory_iterator it(history_dir, ec), end; !ec && it != end; it.increment(ec))
+		{
+			std::error_code d_ec;
+			if (it->is_directory(d_ec) && !d_ec)
+				snaps.push_back(it->path());
+		}
+		std::sort(snaps.rbegin(), snaps.rend());
+		for (const auto& s : snaps)
+			candidates.push_back(s);
+	}
+
+	responder_problem_output_handler loaded_backup;
+	fs::path chosen_backup;
+	for (const auto& cand : candidates)
+	{
+		problem_list probe;
+		if (is_valid_bank_on_disk(cand, &probe))
+		{
+			loaded_backup.choice_problems = std::move(probe.choice_problems);
+			loaded_backup.completion_problems = std::move(probe.completion_problems);
+			loaded_backup.info_problems = std::move(probe.info_problems);
+			loaded_backup.integrity_ok = true;
+			chosen_backup = cand;
+			break;
+		}
+	}
+
+	if (chosen_backup.empty())
+	{
+		res.ok = false;
+		res.title = "恢复失败";
+		res.summary = "未找到有效的题库备份（data/problems_backup/ 及历史快照均为空或已损坏）。";
+		log << res.summary << std::endl;
+		return res;
+	}
+
+	log << "已校验有效备份：" << wide_to_utf8(chosen_backup.wstring()) << std::endl;
+	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log))
+	{
+		res.ok = false;
+		res.title = "恢复失败";
+		res.summary = "将备份写入当前题库目录失败，原有目录未改变。请查看执行日志。";
+		return res;
+	}
+
+	if (reload_unlocked(live, unused, log))
+	{
+		res.ok = true;
+		res.title = "恢复成功";
+		res.summary = "已成功从备份恢复题库（共 " + std::to_string(bank_ops::total_problem_count(live)) + " 题）。";
+	}
+	else
+	{
+		res.ok = false;
+		res.title = "恢复失败";
+		res.summary = "恢复后重新加载校验失败，请检查数据目录权限。";
+	}
+	return res;
+}
+
+bool ProblemBankService::is_problem_owned_by_any_competition_unlocked(int type, int id, std::string* out_comp_name) const
+{
+	if (id <= 0 || type < 0 || type > 2)
+		return false;
+
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	const fs::path base = utf8_to_wide_path(paths_.competitions_dir);
+	if (base.empty() || !fs::exists(base, ec) || ec || !fs::is_directory(base, ec) || ec)
+		return false;
+
+	std::vector<std::string> candidate_guids;
+	std::unordered_set<std::string> seen_upper;
+	const fs::path list_path = base / L"list.json";
+	if (fs::exists(list_path, ec) && !ec && fs::is_regular_file(list_path, ec) && !ec)
+	{
+		for (const auto& g : load_competition_list(join_bank_file(paths_.competitions_dir, "list.json")))
+		{
+			if (is_valid_competition_guid(g) && seen_upper.insert(to_upper_ascii(g)).second)
+				candidate_guids.push_back(g);
+		}
+	}
+	for (fs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec))
+	{
+		std::error_code d_ec;
+		if (!it->is_directory(d_ec) || d_ec)
+			continue;
+		const std::string name = wide_to_utf8(it->path().filename().wstring());
+		if (is_valid_competition_guid(name) && seen_upper.insert(to_upper_ascii(name)).second)
+			candidate_guids.push_back(name);
+	}
+
+	auto check_json_array_for_id = [&](const json& j, const char* key) -> bool {
+		if (!j.contains(key) || !j[key].is_array())
+			return false;
+		for (const auto& entry : j[key])
+		{
+			if (entry.is_array() && !entry.empty() && entry[0].is_number_integer() && entry[0].get<int>() == id)
+				return true;
+		}
+		return false;
+	};
+
+	const char* key = (type == 0) ? "choice_problems" : ((type == 1) ? "completion_problems" : "info_problems");
+	for (const auto& guid : candidate_guids)
+	{
+		auto comp_mutex = get_competition_mutex(guid);
+		std::lock_guard<std::mutex> comp_lock(*comp_mutex);
+
+		const fs::path comp_dir = base / utf8_to_wide_path(guid);
+		const fs::path probs_path = comp_dir / L"problems.json";
+		if (!fs::exists(probs_path, ec) || ec || !fs::is_regular_file(probs_path, ec) || ec)
+			continue;
+		std::ifstream pfin(probs_path, std::ios::binary);
+		if (!pfin)
+		{
+			if (out_comp_name) *out_comp_name = guid;
+			return true; // fail closed when unreadable
+		}
+		json pj = json::parse(pfin, nullptr, false);
+		if (!pj.is_object())
+		{
+			if (out_comp_name) *out_comp_name = guid;
+			return true; // fail closed when corrupted
+		}
+		if (check_json_array_for_id(pj, key))
+		{
+			if (out_comp_name)
+			{
+				*out_comp_name = guid;
+				const fs::path comp_json = comp_dir / L"competition.json";
+				std::ifstream cfin(comp_json, std::ios::binary);
+				if (cfin)
+				{
+					json cj = json::parse(cfin, nullptr, false);
+					if (cj.is_object() && cj.contains("name") && cj["name"].is_string() && !cj["name"].get<std::string>().empty())
+						*out_comp_name = cj["name"].get<std::string>();
+				}
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+bool ProblemBankService::release_single_used_unlocked(
+	int type, int id, problem_list& live, problem_list& unused, std::ostream& log) const
+{
+	if (!live.integrity_ok || id <= 0)
+		return false;
+	std::string owner_name;
+	if (is_problem_owned_by_any_competition_unlocked(type, id, &owner_name))
+	{
+		log << "无法释放占用标记：题目仍被比赛「" << owner_name << "」占用。" << std::endl;
+		return false;
+	}
+
+	problem_list next_pl = live;
+	bool changed = false;
+	auto clear_in = [&](auto& vec) {
+		const size_t idx = bank_ops::find_problem_entry_index(vec, id);
+		if (idx != std::string::npos && vec[idx].second != 0)
+		{
+			vec[idx].second = 0;
+			changed = true;
+		}
+	};
+	if (type == 0) clear_in(next_pl.choice_problems);
+	else if (type == 1) clear_in(next_pl.completion_problems);
+	else if (type == 2) clear_in(next_pl.info_problems);
+	else return false;
+
+	if (!changed)
+		return false;
+
+	problem_list next_unused = next_pl;
+	next_unused.remove_used();
+	next_pl.save(paths_.problem_list_file);
+	std::swap(live, next_pl);
+	std::swap(unused, next_unused);
+	log << "已释放未关联比赛的题目占用标记：type=" << type << ", id=" << id << std::endl;
+	return true;
+}
+
+ProblemBankService::OperationResult ProblemBankService::run_release_orphaned_used_unlocked(
+	problem_list& live, problem_list& unused, std::ostream& log) const
+{
+	OperationResult res;
+	log << "=== 操作：清理无主已用标记 ===" << std::endl;
+	if (!live.integrity_ok)
+	{
+		res.ok = false;
+		res.title = "禁止执行";
+		res.summary = "当前题库存在完整性异常（维护模式），请先从备份恢复或重新转换题库。";
+		log << res.summary << std::endl;
+		return res;
+	}
+
+	problem_list next_pl = live;
+	int released = 0;
+	auto scan_group = [&](int type, auto& vec) {
+		for (auto& entry : vec)
+		{
+			if (entry.second != 0 && !is_problem_owned_by_any_competition_unlocked(type, entry.first.id))
+			{
+				entry.second = 0;
+				++released;
+			}
+		}
+	};
+	scan_group(0, next_pl.choice_problems);
+	scan_group(1, next_pl.completion_problems);
+	scan_group(2, next_pl.info_problems);
+
+	if (released > 0)
+	{
+		problem_list next_unused = next_pl;
+		next_unused.remove_used();
+		next_pl.save(paths_.problem_list_file);
+		std::swap(live, next_pl);
+		std::swap(unused, next_unused);
+	}
+	res.ok = true;
+	res.title = "执行完成";
+	res.summary = (released > 0)
+		? ("已释放 " + std::to_string(released) + " 道无主已用题目的占用标记。")
+		: "未发现未关联比赛的已用题目。";
+	log << res.summary << std::endl;
 	return res;
 }
 
 size_t ProblemBankService::return_problems_unlocked(
 	const problem_list& used_problems, problem_list& live, problem_list& unused) const
 {
+	if (!live.integrity_ok)
+		throw std::runtime_error("problem bank is corrupted; cannot safely update problem_list.json");
 	problem_list next_pl = live;
 	const size_t restored = bank_ops::restore_used_problems(next_pl, used_problems);
 	if (restored > 0)
@@ -656,8 +1480,12 @@ DrawStatus ProblemBankService::draw_for_competition_unlocked(
 	int type,
 	int requested_complexity,
 	DrawnProblem& out,
-	std::ostream& log) const
+	std::ostream& log,
+	const std::function<bool(int, int)>& persist_metadata) const
 {
+	if (!live.integrity_ok)
+		return DrawStatus::BankCorrupted;
+
 	problem_list next_pl = live;
 	problem_list next_unused = unused;
 	problem_list next_comp_problems = comp_problems;
@@ -669,14 +1497,28 @@ DrawStatus ProblemBankService::draw_for_competition_unlocked(
 		return status;
 
 	bool comp_problems_written = false;
+	bool live_pl_written = false;
 	try
 	{
 		next_comp_problems.save(comp_problems_file);
 		comp_problems_written = true;
 		next_pl.save(paths_.problem_list_file);
+		live_pl_written = true;
+		if (persist_metadata && !persist_metadata(candidate.type, candidate.id))
+			throw std::runtime_error("failed to persist competition metadata");
 	}
 	catch (...)
 	{
+		if (live_pl_written)
+		{
+			try
+			{
+				live.save(paths_.problem_list_file);
+			}
+			catch (...)
+			{
+			}
+		}
 		if (comp_problems_written)
 		{
 			try

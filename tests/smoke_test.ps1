@@ -133,6 +133,15 @@ if (-not (Test-Path $AssetsDir)) {
 }
 $resolvedAssets = (Resolve-Path $AssetsDir).Path
 
+# Fail fast if the target TCP port is already bound before starting Server.exe
+try {
+    $probeListener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+    $probeListener.Start()
+    $probeListener.Stop()
+} catch {
+    throw "Port $Port is already in use before starting smoke test: $($_.Exception.Message)"
+}
+
 $staging = Join-Path $env:TEMP ("responder_smoke_" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $staging | Out-Null
 
@@ -147,7 +156,7 @@ try {
     $stderrPath = Join-Path $staging "stderr.log"
 
     $proc = Start-Process -FilePath $stagedExe `
-        -ArgumentList "--console" `
+        -ArgumentList @("--console", "--port", "$Port") `
         -WorkingDirectory $staging `
         -RedirectStandardOutput $stdoutPath `
         -RedirectStandardError $stderrPath `
@@ -162,10 +171,16 @@ try {
             throw "Server.exe exited prematurely with code $($proc.ExitCode). Log:`n$logDump"
         }
 
+        if (Test-Path $stdoutPath) {
+            $stdoutText = Get-Content $stdoutPath -Raw -Encoding UTF8
+            if (-not $pin -and $stdoutText -match "PIN code for login:\s*(\d{6})") {
+                $pin = $Matches[1]
+            }
+        }
         if (Test-Path $logPath) {
             $logText = Get-Content $logPath -Raw -Encoding UTF8
-            if (-not $pin -and $logText -match "PIN code for login:\s*(\d{6})") {
-                $pin = $Matches[1]
+            if ($logText -match "PIN code for login:\s*\d{6}") {
+                throw "server.log leaked initial plaintext PIN!"
             }
             if ($logText -match "Starting server on port\s+$Port") {
                 try {
@@ -188,6 +203,24 @@ try {
     if (-not $listening -or -not $pin) {
         $logDump = if (Test-Path $logPath) { Get-Content $logPath -Raw -Encoding UTF8 } else { "<no server.log>" }
         throw "Timed out waiting for server on port $Port (listening=$listening, pin=$pin). Log:`n$logDump"
+    }
+
+    # Verify a second --console Server.exe fails fast with non-zero exit code on port conflict
+    $conflictStaging = Join-Path $staging "conflict_check"
+    New-Item -ItemType Directory -Path $conflictStaging | Out-Null
+    Copy-Item $resolvedAssets (Join-Path $conflictStaging "assets") -Recurse -Force
+    $conflictProc = Start-Process -FilePath $stagedExe `
+        -ArgumentList @("--console", "--port", "$Port") `
+        -WorkingDirectory $conflictStaging `
+        -RedirectStandardOutput (Join-Path $conflictStaging "out.log") `
+        -RedirectStandardError (Join-Path $conflictStaging "err.log") `
+        -PassThru
+    if (-not $conflictProc.WaitForExit(10000)) {
+        Stop-Process -Id $conflictProc.Id -Force -ErrorAction SilentlyContinue
+        throw "Second --console instance hung instead of failing on occupied port"
+    }
+    if ($conflictProc.ExitCode -eq 0) {
+        throw "Second --console instance unexpectedly exited with code 0 despite port conflict!"
     }
 
     $baseUrl = "http://127.0.0.1:$Port"
@@ -215,11 +248,32 @@ try {
         throw "Expected unauthenticated /main to redirect to /"
     }
 
-    $rLogin = Invoke-WebRequest -Uri "$baseUrl/start" -Method Post -Body "pin=$pin" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing
-    if ($rLogin.Content -notmatch 'document\.cookie\s*=\s*"token=([A-Z0-9]{50})') {
-        throw "Failed to extract session token from POST /start response"
+    $loginHandler = New-Object System.Net.Http.HttpClientHandler
+    $loginHandler.AllowAutoRedirect = $false
+    $loginHandler.UseCookies = $false
+    $loginClient = New-Object System.Net.Http.HttpClient($loginHandler)
+    $token = $null
+    try {
+        $loginBody = New-Object System.Net.Http.StringContent("pin=$pin", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
+        $loginResp = $loginClient.PostAsync("$baseUrl/start", $loginBody).GetAwaiter().GetResult()
+        if ([int]$loginResp.StatusCode -ne 302) {
+            throw "Expected HTTP 302 from POST /start login, got $([int]$loginResp.StatusCode)"
+        }
+        if ($loginResp.Headers.Contains("Set-Cookie")) {
+            $cookieStr = ($loginResp.Headers.GetValues("Set-Cookie")) -join "; "
+            if ($cookieStr -notmatch "HttpOnly" -or $cookieStr -notmatch "SameSite=Lax") {
+                throw "Login Set-Cookie missing HttpOnly or SameSite=Lax: $cookieStr"
+            }
+            if ($cookieStr -match "token=([A-Za-z0-9]+)") {
+                $token = $Matches[1]
+            }
+        }
+    } finally {
+        $loginClient.Dispose()
     }
-    $token = $Matches[1]
+    if (-not $token) {
+        throw "Failed to extract HttpOnly session token from POST /start Set-Cookie header"
+    }
 
     $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $webSession.Cookies.Add((New-Object System.Net.Cookie("token", $token, "/", "127.0.0.1")))
@@ -485,16 +539,31 @@ try {
         throw "Expected 3 used choice problems after Q3 draw, got $usedAfterQ3"
     }
 
-    # Pause clears session.json while preserving last_problem_id ($q3Id) for reshow
-    $rPause = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/enddisplay?guid=$compGuid&action=0" -WebSession $webSession
-    if ($rPause.StatusCode -ne 200 -or -not $rPause.Json.ok -or (Test-Path $sessionFilePath)) {
-        throw "Pause did not succeed or did not clear session.json"
+    # Score API rejects arbitrary negative scores (-2) while accepting -1 elimination sentinel
+    $rBadNegScore = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/scores?guid=$compGuid&team=0&score=-2" -WebSession $webSession
+    if ($rBadNegScore.StatusCode -ne 400 -or $rBadNegScore.Json.ok) {
+        throw "Expected negative score -2 to be rejected with HTTP 400, got HTTP $($rBadNegScore.StatusCode): $($rBadNegScore.Raw)"
+    }
+    $rUnownedReshow = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1&type=0&id=9999" -WebSession $webSession
+    if ($rUnownedReshow.StatusCode -ne 403 -or $rUnownedReshow.Json.ok -or $rUnownedReshow.Json.error -ne "problem not in competition") {
+        throw "Expected unowned reshow id=9999 to return HTTP 403 problem not in competition, got HTTP $($rUnownedReshow.StatusCode): $($rUnownedReshow.Raw)"
     }
 
-    # Delayed session sync arriving after pause must be rejected and must NOT recreate session.json
+    # True pause preserves session.json (pausing active timer if any) and last_problem_id ($q3Id)
+    $rPause = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/enddisplay?guid=$compGuid&action=0" -WebSession $webSession
+    if ($rPause.StatusCode -ne 200 -or -not $rPause.Json.ok -or -not (Test-Path $sessionFilePath)) {
+        throw "Pause did not succeed or unexpectedly deleted session.json"
+    }
+    $sessionBeforeDelayedSync = Get-Content $sessionFilePath -Raw -Encoding UTF8
+
+    # Delayed session sync arriving after pause must be rejected and must NOT overwrite session.json
     $rDelayedSyncPause = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/session" -WebSession $webSession -Body "guid=$compGuid&timer_action=start&timer_duration=15&timer_mode=0"
-    if ($rDelayedSyncPause.StatusCode -ne 409 -or $rDelayedSyncPause.Json.ok -or $rDelayedSyncPause.Json.error -ne "competition isn't ongoing" -or (Test-Path $sessionFilePath)) {
-        throw "Delayed sync after pause was not rejected or recreated session.json: $($rDelayedSyncPause.Raw)"
+    if ($rDelayedSyncPause.StatusCode -ne 409 -or $rDelayedSyncPause.Json.ok -or $rDelayedSyncPause.Json.error -ne "competition isn't ongoing" -or -not (Test-Path $sessionFilePath)) {
+        throw "Delayed sync after pause was not rejected or removed session.json: $($rDelayedSyncPause.Raw)"
+    }
+    $sessionAfterDelayedSync = Get-Content $sessionFilePath -Raw -Encoding UTF8
+    if ($sessionAfterDelayedSync -ne $sessionBeforeDelayedSync) {
+        throw "Delayed sync after pause mutated session.json!"
     }
 
     # Refreshing GET /display while PAUSED must NOT resurrect status to ONGOING
@@ -518,8 +587,8 @@ try {
     }
 
     $rDisplayResume = Invoke-WebRequest -Uri "$baseUrl/main/competition/display?guid=$compGuid" -WebSession $webSession -UseBasicParsing
-    if ($rDisplayResume.Content -notmatch 'var has_initial_session = false;' -or $rDisplayResume.Content -notmatch "var last_problem_id = $q3Id;") {
-        throw "Resumed display page state unexpected after pause"
+    if ($rDisplayResume.Content -notmatch 'var has_initial_session = true;' -or $rDisplayResume.Content -notmatch "var last_problem_id = $q3Id;") {
+        throw "Resumed display page state unexpected after true pause"
     }
     $rReshowAfterPause = Invoke-JsonPost -Uri "$baseUrl/main/competition/display/problem?guid=$compGuid&reshow=1" -WebSession $webSession
     if ($rReshowAfterPause.StatusCode -ne 200 -or -not $rReshowAfterPause.Json.ok -or $rReshowAfterPause.Json.data.html -notmatch "data-id=`"$q3Id`"") {
@@ -607,16 +676,18 @@ try {
             }
         }
 
-        # 100 concurrent POST /main/competition/display/scores requests across compGuid and compGuid2
+        # 100 concurrent POST /main/competition/display/scores requests with distinct per-slot monotonic bands
         $scoreTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task[System.Net.Http.HttpResponseMessage]]
+        $expectedSentScores = New-Object System.Collections.Generic.List[int]
         for ($i = 0; $i -lt 100; $i++) {
             $slot = $i % 4
             switch ($slot) {
-                0 { $g = $compGuid;  $t = 0; $sc = 101 }
-                1 { $g = $compGuid;  $t = 1; $sc = 102 }
-                2 { $g = $compGuid2; $t = 0; $sc = 201 }
-                3 { $g = $compGuid2; $t = 1; $sc = 202 }
+                0 { $g = $compGuid;  $t = 0; $sc = 1000 + $i }
+                1 { $g = $compGuid;  $t = 1; $sc = 2000 + $i }
+                2 { $g = $compGuid2; $t = 0; $sc = 3000 + $i }
+                3 { $g = $compGuid2; $t = 1; $sc = 4000 + $i }
             }
+            $expectedSentScores.Add($sc)
             $body = New-Object System.Net.Http.StringContent("guid=$g&team=$t&score=$sc", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
             $scoreTasks.Add($stressClient.PostAsync("$baseUrl/main/competition/display/scores", $body))
         }
@@ -625,29 +696,67 @@ try {
             $resp = $scoreTasks[$i].Result
             $txt = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult().Trim()
             $scoreJson = $txt | ConvertFrom-Json
-            if (-not $resp.IsSuccessStatusCode -or -not $scoreJson.ok) {
-                throw "Concurrent POST scores #$i failed: $($resp.StatusCode) $txt"
+            if (-not $resp.IsSuccessStatusCode -or -not $scoreJson.ok -or [int]$scoreJson.data.score -ne $expectedSentScores[$i]) {
+                throw "Concurrent POST scores #$i failed or echoed wrong score: $($resp.StatusCode) $txt"
+            }
+        }
+
+        # Deterministic final barrier per team slot under concurrent POSTs to verify exact final persisted scores
+        $finalTasks = @(
+            $stressClient.PostAsync("$baseUrl/main/competition/display/scores", (New-Object System.Net.Http.StringContent("guid=$compGuid&team=0&score=1999", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded"))),
+            $stressClient.PostAsync("$baseUrl/main/competition/display/scores", (New-Object System.Net.Http.StringContent("guid=$compGuid&team=1&score=2999", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded"))),
+            $stressClient.PostAsync("$baseUrl/main/competition/display/scores", (New-Object System.Net.Http.StringContent("guid=$compGuid2&team=0&score=3999", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded"))),
+            $stressClient.PostAsync("$baseUrl/main/competition/display/scores", (New-Object System.Net.Http.StringContent("guid=$compGuid2&team=1&score=4999", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")))
+        )
+        [System.Threading.Tasks.Task]::WaitAll($finalTasks)
+        foreach ($ft in $finalTasks) {
+            if (-not $ft.Result.IsSuccessStatusCode) {
+                throw "Final concurrent score barrier failed with $($ft.Result.StatusCode)"
             }
         }
     } finally {
         $stressClient.Dispose()
     }
 
-    $scores1 = (Get-Content (Join-Path $staging "data\competitions\$compGuid\scores.json") -Encoding UTF8) -join ","
-    $scores2 = (Get-Content (Join-Path $staging "data\competitions\$compGuid2\scores.json") -Encoding UTF8) -join ","
-    if ($scores1 -ne "101,102") {
-        throw "compGuid scores corrupted under concurrent load: $scores1"
+    $scores1Arr = (Get-Content (Join-Path $staging "data\competitions\$compGuid\scores.json") -Encoding UTF8) | ForEach-Object { [int]$_.Trim() }
+    $scores2Arr = (Get-Content (Join-Path $staging "data\competitions\$compGuid2\scores.json") -Encoding UTF8) | ForEach-Object { [int]$_.Trim() }
+    if ($scores1Arr.Count -ne 2 -or $scores1Arr[0] -ne 1999 -or $scores1Arr[1] -ne 2999) {
+        throw "compGuid scores exact final assertion failed under concurrent load: expected (1999,2999), got ($($scores1Arr -join ','))"
     }
-    if ($scores2 -ne "201,202") {
-        throw "compGuid2 scores corrupted under concurrent load: $scores2"
+    if ($scores2Arr.Count -ne 2 -or $scores2Arr[0] -ne 3999 -or $scores2Arr[1] -ne 4999) {
+        throw "compGuid2 scores exact final assertion failed under concurrent load: expected (3999,4999), got ($($scores2Arr -join ','))"
     }
 
     $finalLog = Get-Content $logPath -Raw -Encoding UTF8
-    if ($finalLog -notmatch "Successful login\. New PIN code:") {
-        throw "Expected rotated PIN log entry in server.log"
+    if ($finalLog -match "PIN code for login:|New PIN code:" -or $finalLog.Contains($pin)) {
+        throw "server.log leaked plaintext PIN!"
+    }
+    if ($finalLog -notmatch "Successful login from") {
+        throw "Expected audit login entry in server.log"
     }
     if ($finalLog -notmatch "Web problem operation: action=convert, status=ok") {
         throw "Expected web problem operation audit log in server.log"
+    }
+
+    # Verify POST /logout revokes the session token immediately
+    $logoutHandler = New-Object System.Net.Http.HttpClientHandler
+    $logoutHandler.AllowAutoRedirect = $false
+    $logoutHandler.UseCookies = $false
+    $logoutClient = New-Object System.Net.Http.HttpClient($logoutHandler)
+    try {
+        $logoutClient.DefaultRequestHeaders.Add("Cookie", "token=$token")
+        $logoutContent = New-Object System.Net.Http.StringContent("", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
+        $logoutResp = $logoutClient.PostAsync("$baseUrl/logout", $logoutContent).GetAwaiter().GetResult()
+        if ([int]$logoutResp.StatusCode -ne 302) {
+            throw "Expected HTTP 302 from POST /logout, got $([int]$logoutResp.StatusCode)"
+        }
+        $afterLogoutContent = New-Object System.Net.Http.StringContent("", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
+        $afterLogoutResp = $logoutClient.PostAsync("$baseUrl/main/competition/display/start?guid=$compGuid", $afterLogoutContent).GetAwaiter().GetResult()
+        if ([int]$afterLogoutResp.StatusCode -ne 401) {
+            throw "Expected HTTP 401 after session revocation via POST /logout, got $([int]$afterLogoutResp.StatusCode)"
+        }
+    } finally {
+        $logoutClient.Dispose()
     }
 
     Write-Host "HTTP smoke test passed on $baseUrl"

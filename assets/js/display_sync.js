@@ -5,9 +5,24 @@
 
     var RD = global.ResponderDisplay = global.ResponderDisplay || {};
 
+    function initClockOffset() {
+        var state = RD.state.DisplayState;
+        var clientNowSec = Math.floor(Date.now() / 1000);
+        if (typeof global.server_now === 'number' && global.server_now > 0) {
+            state.serverClockOffsetSec = global.server_now - clientNowSec;
+        } else {
+            state.serverClockOffsetSec = 0;
+        }
+    }
+
+    function getEstimatedServerNowSec() {
+        var state = RD.state.DisplayState;
+        return Math.floor(Date.now() / 1000) + (state.serverClockOffsetSec || 0);
+    }
+
     function syncSession(extraParams) {
         var state = RD.state.DisplayState;
-        if (state.isRestoringSession || state.isEndingCompetition) {
+        if (state.isRestoringSession || state.isEndingCompetition || state.isReadOnlyPaused) {
             return;
         }
         var payload = {
@@ -18,13 +33,71 @@
             Object.assign(payload, extraParams);
         }
         state.sessionSyncChain = state.sessionSyncChain.then(function () {
+            if (state.isEndingCompetition || state.hasAuthRedirected || state.isReadOnlyPaused) {
+                return;
+            }
             return global.$.ajax({
                 type: 'post',
                 url: "/main/competition/display/session",
                 data: payload,
-                dataType: 'json'
+                timeout: 10000,
+                dataType: 'json',
+                success: function (res) {
+                    var parsed = RD.state.parseApiResponse(res);
+                    if (parsed && parsed.ok === false) {
+                        state.sessionSyncFailureCount++;
+                        if (parsed.error === "competition isn't ongoing") {
+                            if (RD.ui && typeof RD.ui.setReadOnlyPaused === 'function') {
+                                RD.ui.setReadOnlyPaused(true);
+                            }
+                            if (RD.timer && typeof RD.timer.clearCountdownState === 'function') {
+                                RD.timer.clearCountdownState();
+                            }
+                            if (RD.flow && typeof RD.flow.stopAutoNextInfoTimer === 'function') {
+                                RD.flow.stopAutoNextInfoTimer();
+                            }
+                            if (!state.hasShownSessionSyncError) {
+                                state.hasShownSessionSyncError = true;
+                                RD.ui.notifyError("比赛已被暂停或结束，当前进度无法继续同步到服务器。");
+                            }
+                        }
+                    } else {
+                        state.sessionSyncFailureCount = 0;
+                        state.hasShownSessionSyncError = false;
+                    }
+                },
+                error: function (xhr) {
+                    if (RD.state && typeof RD.state.handleApiAuthFailure === 'function' && RD.state.handleApiAuthFailure(xhr)) {
+                        return;
+                    }
+                    state.sessionSyncFailureCount++;
+                    var parsed = RD.state.parseApiResponse(xhr);
+                    if (xhr && xhr.status === 409 && parsed && parsed.error === "competition isn't ongoing") {
+                        if (RD.ui && typeof RD.ui.setReadOnlyPaused === 'function') {
+                            RD.ui.setReadOnlyPaused(true);
+                        }
+                        if (RD.timer && typeof RD.timer.clearCountdownState === 'function') {
+                            RD.timer.clearCountdownState();
+                        }
+                        if (RD.flow && typeof RD.flow.stopAutoNextInfoTimer === 'function') {
+                            RD.flow.stopAutoNextInfoTimer();
+                        }
+                        if (!state.hasShownSessionSyncError) {
+                            state.hasShownSessionSyncError = true;
+                            RD.ui.notifyError("比赛已被暂停或结束，当前进度无法继续同步到服务器。");
+                        }
+                        return;
+                    }
+                    if (global.console && typeof global.console.warn === 'function') {
+                        global.console.warn('[syncSession] failed:', parsed || (xhr && xhr.status));
+                    }
+                    if (state.sessionSyncFailureCount >= 3 && !state.hasShownSessionSyncError) {
+                        state.hasShownSessionSyncError = true;
+                        RD.ui.notifyError("会话进度同步连续失败，请检查服务器连接。");
+                    }
+                }
             }).catch(function () {
-                // 忽略单次同步失败，避免阻塞后续状态同步
+                // Prevent broken promise chain so later sync attempts continue
             });
         });
     }
@@ -46,7 +119,7 @@
             }
             indices.push(idx);
         }
-        if (RD.state.applyTeamPermutation(indices)) {
+        if (RD.state.applyTeamPermutation(indices, { preserveSelectionIndices: true })) {
             RD.ui.refreshTeamTableDisplay();
         }
     }
@@ -88,10 +161,10 @@
         state.IsRoundDelayed = s.round_delayed ? 1 : 0;
         state.SelectedTeam = (typeof s.selected_team === 'number') ? s.selected_team : 0;
 
+        applyTeamOrder(s.team_order);
         if (Array.isArray(s.early_warning_counts) && s.early_warning_counts.length === teams.length) {
             state.EarlyWarningCount = s.early_warning_counts.slice();
         }
-        applyTeamOrder(s.team_order);
     }
 
     function restoreModeAndProblemView(s, mode) {
@@ -182,7 +255,7 @@
 
     function restoreTimerAndFlow(s, mode, hasUnsavedLatestDraw) {
         var state = RD.state.DisplayState;
-        var nowSec = (typeof global.server_now === 'number' && global.server_now > 0) ? global.server_now : Math.floor(Date.now() / 1000);
+        var nowSec = getEstimatedServerNowSec();
 
         if (s.timer_started_at > 0 && !s.timer_paused) {
             var elapsed = Math.max(0, nowSec - s.timer_started_at);
@@ -190,6 +263,9 @@
             if (remaining > 0) {
                 restoreRunningFlowsAndTimerUi(s, false);
                 RD.timer.Interval_setTime(remaining);
+                if (typeof RD.timer.setTimerDeadlineFromSeconds === 'function') {
+                    RD.timer.setTimerDeadlineFromSeconds(remaining);
+                }
                 state.IntervalID = global.setInterval(RD.timer.Interval_Counting, 1000);
                 RD.ui.notifySuccess("已恢复当前题目与计时（剩余 " + remaining + " 秒）");
             } else if (hasUnsavedLatestDraw && mode === "round" && s.round_flow_running && state.RoundAnswering == 0) {
@@ -226,11 +302,16 @@
         if (s.timer_paused && s.timer_remaining > 0) {
             restoreRunningFlowsAndTimerUi(s, true);
             RD.timer.Interval_setTime(s.timer_remaining);
+            if (RD.ui && typeof RD.ui.setFlowResumeVisible === 'function'
+                && (mode === "responder" || mode === "round")) {
+                RD.ui.setFlowResumeVisible(true);
+            }
             RD.ui.notifySuccess("已恢复当前状态（计时已暂停，可点击继续或重新开始）");
             return true;
         }
 
-        if (mode === "responder" && s.responding) {
+        var respWindow = Math.max(0, parseInt(state.timeResponding, 10) || 0);
+        if (mode === "responder" && s.responding && respWindow === 0) {
             state.IsResponderFlowRunning = 1;
             state.Responding = 1;
             state.EarlyResponding = 0;
@@ -259,8 +340,10 @@
 
     function restoreSessionOnLoad() {
         var state = RD.state.DisplayState;
+        initClockOffset();
         RD.ui.updateReshowButton();
         if (typeof global.has_initial_session === 'undefined' || !global.has_initial_session || typeof global.initial_session !== 'object' || global.initial_session === null) {
+            state.hasRestoredSession = true;
             return;
         }
 
@@ -281,18 +364,20 @@
             RD.ui.updateDisplayVisualState();
         } finally {
             state.isRestoringSession = false;
+            state.hasRestoredSession = true;
         }
 
         if (hasUnsavedLatestDraw) {
             RD.ui.notifyError("检测到上一道已抽取的题目未能写入快照，可点击「重新显示上一题」重试。");
         }
 
-        var nowSec = (typeof global.server_now === 'number' && global.server_now > 0) ? global.server_now : Math.floor(Date.now() / 1000);
+        var nowSec = getEstimatedServerNowSec();
         var timerExpired = s.timer_started_at > 0 && !s.timer_paused && (s.timer_duration - Math.max(0, nowSec - s.timer_started_at)) <= 0;
+        var activeInfiniteResponder = (mode === "responder" && s.responding && Math.max(0, parseInt(state.timeResponding, 10) || 0) === 0);
         var orphanedFlow = (s.round_flow_running || s.responder_flow_running)
             && !(s.timer_started_at > 0 && !s.timer_paused)
             && !(s.timer_paused && s.timer_remaining > 0)
-            && !(mode === "responder" && s.responding);
+            && !activeInfiniteResponder;
         if (!(hasUnsavedLatestDraw && mode === "round" && s.round_flow_running && state.RoundAnswering == 0)
             && (timerExpired || orphanedFlow)) {
             syncSession({ timer_action: 'stop' });
@@ -301,35 +386,55 @@
 
     function submitEndCompetition(actionValue) {
         var state = RD.state.DisplayState;
+        if (state.isEndingCompetition) {
+            return;
+        }
         state.isEndingCompetition = true;
-        global.$.ajax({
-            type: 'post',
-            url: "/main/competition/display/enddisplay?guid=" + encodeURIComponent(global.competition_guid) + "&action=" + actionValue,
-            async: true,
-            dataType: 'json',
-            data: '',
-            success: function (res) {
-                var parsed = RD.state.parseApiResponse(res);
-                if (!parsed || !parsed.ok) {
+        state.flowEpoch = (state.flowEpoch || 0) + 1;
+        if (RD.flow && typeof RD.flow.abortInFlightDrawRequests === 'function') {
+            RD.flow.abortInFlightDrawRequests();
+        }
+
+        function sendEndRequest() {
+            global.$.ajax({
+                type: 'post',
+                url: "/main/competition/display/enddisplay?guid=" + encodeURIComponent(global.competition_guid) + "&action=" + actionValue,
+                async: true,
+                timeout: 10000,
+                dataType: 'json',
+                data: '',
+                success: function (res) {
+                    var parsed = RD.state.parseApiResponse(res);
+                    if (!parsed || !parsed.ok) {
+                        state.isEndingCompetition = false;
+                        RD.ui.notifyError((parsed && parsed.error) ? parsed.error : "尝试退出比赛时出现意外错误。");
+                        return;
+                    }
+                    if (typeof RD.ui.exitFullscreen === 'function') {
+                        RD.ui.exitFullscreen();
+                    }
+                    if (RD.flow && typeof RD.flow.stopAutoNextInfoTimer === 'function') {
+                        RD.flow.stopAutoNextInfoTimer();
+                    }
+                    global.onbeforeunload = undefined;
+                    global.location.href = "/main/competition/detail?guid=" + encodeURIComponent(global.competition_guid);
+                },
+                error: function (xhr) {
+                    if (RD.state && typeof RD.state.handleApiAuthFailure === 'function' && RD.state.handleApiAuthFailure(xhr)) {
+                        return;
+                    }
+                    var parsed = RD.state.parseApiResponse(xhr);
                     state.isEndingCompetition = false;
-                    RD.ui.notifyError((parsed && parsed.error) ? parsed.error : "尝试退出比赛时出现意外错误。");
-                    return;
+                    RD.ui.notifyError((parsed && parsed.error) ? ("尝试退出比赛时出错：" + parsed.error) : "尝试退出比赛时出错。请检查网络连接并重试。");
                 }
-                if (typeof RD.ui.exitFullscreen === 'function') {
-                    RD.ui.exitFullscreen();
-                }
-                if (RD.flow && typeof RD.flow.stopAutoNextInfoTimer === 'function') {
-                    RD.flow.stopAutoNextInfoTimer();
-                }
-                global.onbeforeunload = undefined;
-                global.location.href = "/main/competition/detail?guid=" + encodeURIComponent(global.competition_guid);
-            },
-            error: function (xhr) {
-                var parsed = RD.state.parseApiResponse(xhr);
-                state.isEndingCompetition = false;
-                RD.ui.notifyError((parsed && parsed.error) ? ("尝试退出比赛时出错：" + parsed.error) : "尝试退出比赛时出错。请检查网络连接并重试。");
-            }
-        });
+            });
+        }
+
+        var syncWait = Promise.resolve(state.sessionSyncChain).catch(function () { });
+        var scoreWait = (RD.scoring && typeof RD.scoring.waitForPendingScores === 'function')
+            ? RD.scoring.waitForPendingScores()
+            : Promise.resolve();
+        Promise.all([syncWait, scoreWait]).then(sendEndRequest);
     }
 
     function EndCompetition() {
@@ -375,7 +480,8 @@
 
     function sendUnloadBeacon() {
         var state = RD.state.DisplayState;
-        if (state.isEndingCompetition || !global.navigator || !global.navigator.sendBeacon) {
+        if (!state.hasRestoredSession || state.isRestoringSession || state.isEndingCompetition
+            || !global.navigator || !global.navigator.sendBeacon) {
             return;
         }
         var params = new global.URLSearchParams();

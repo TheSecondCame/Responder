@@ -12,5 +12,6 @@
 std::string encode_uri(const std::string& s);
 std::string decode_uri(const std::string& s, bool plus_as_space = false);
 std::string html_escape(const std::string& s);
+bool is_valid_utf8(const std::string& s);
 
 #endif // RES_ENCODING_H

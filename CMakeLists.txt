@@ -16,6 +16,7 @@ enable_testing()
 
 add_executable(regression_tests
     tests/regression_tests.cpp
+    Server/Server.cpp
     Server/encoding.cpp
     Server/responder_request.cpp
     Server/responder_template.cpp
@@ -36,20 +37,47 @@ target_compile_definitions(regression_tests PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WINSOCK_DEPRECATED_NO_WARNINGS
+    RESPONDER_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
 )
 
 if (MSVC)
     target_compile_options(regression_tests PRIVATE /utf-8 /EHsc /W3)
 endif()
 
-target_link_libraries(regression_tests PRIVATE user32 ole32 ws2_32 advapi32)
+target_link_libraries(regression_tests PRIVATE user32 ole32 ws2_32 advapi32 bcrypt iphlpapi)
 
-add_test(NAME cpp_regression_tests COMMAND regression_tests)
+add_test(
+    NAME cpp_regression_tests
+    COMMAND regression_tests
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+set_tests_properties(cpp_regression_tests PROPERTIES TIMEOUT 120)
 
+option(RESPONDER_REQUIRE_NODE_TESTS "Fail CMake configure if Node.js is unavailable for JS flow tests" ON)
 find_program(NODE_EXECUTABLE NAMES node)
 if (NODE_EXECUTABLE)
     add_test(
         NAME js_display_flow_tests
         COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/display_flow_test.js"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
+    set_tests_properties(js_display_flow_tests PROPERTIES TIMEOUT 60)
+else()
+    if (RESPONDER_REQUIRE_NODE_TESTS)
+        message(FATAL_ERROR "Node.js executable not found; cannot register js_display_flow_tests.")
+    else()
+        message(WARNING "Node.js not found: js_display_flow_tests will NOT run (set -DRESPONDER_REQUIRE_NODE_TESTS=ON to require it).")
+    endif()
 endif()
+
+add_executable(build_updater
+    Server/build_updater.cpp
+)
+if (MSVC)
+    target_compile_options(build_updater PRIVATE /utf-8 /EHsc /W4 /WX)
+endif()
+add_test(
+    NAME build_updater_tests
+    COMMAND "${CMAKE_COMMAND}" -DBUILD_UPDATER_EXE=$<TARGET_FILE:build_updater> -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_updater.cmake"
+)
+set_tests_properties(build_updater_tests PROPERTIES TIMEOUT 30)

@@ -9,6 +9,7 @@
 #include <string>
 #include <fstream>
 #include <mutex>
+#include <functional>
 #include <iostream>
 #include "json.hpp"
 
@@ -50,6 +51,7 @@ public:
 	std::vector<std::pair<problem_choice, int>> choice_problems;
 	std::vector<std::pair<problem_completion, int>> completion_problems;
 	std::vector<std::pair<problem_info, int>> info_problems;   // int: 0 for unused, 1 for used
+	bool integrity_ok = true;
 	bool load(std::string filename, std::ostream& log = std::cout, std::string problem_dir = "data/problems/");
 	void save(std::string filename);
 
@@ -72,9 +74,9 @@ public:
 		return ans;
 	}
 
-	static bool convert(std::string filename_in, std::string folder_out, std::ostream& log = std::cout);
-	static bool merge(std::string filename_in, std::string folder_out, std::ostream& log = std::cout);
-	static bool deduplicate(std::string folder_out, std::ostream& log = std::cout, int* out_before = nullptr, int* out_after = nullptr);
+	static bool convert(std::string filename_in, std::string folder_out, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {});
+	static bool merge(std::string filename_in, std::string folder_out, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {});
+	static bool deduplicate(std::string folder_out, std::ostream& log = std::cout, int* out_before = nullptr, int* out_after = nullptr, const std::function<bool()>& before_publish = {});
 
 private:
 	template <typename T>
@@ -105,7 +107,7 @@ public:
 
 // Atomically stage, verify, and swap a full problem bank into dst_dir via a same-volume
 // temporary directory. Preserves any existing dst_dir on failure with rollback protection.
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout);
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {});
 
 // Atomically back up src_dir to dst_dir via a same-volume temporary directory.
 // Keeps any existing dst_dir intact if copying or verification fails.

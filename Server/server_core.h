@@ -11,16 +11,23 @@
 
 namespace server_core
 {
-	// 服务端口
+	// 默认服务端口
 	const int PORT = 8087;
+
+	// 当前配置的监听端口（默认为 PORT，可通过 --port/-p 覆盖）
+	int port();
+	bool set_port(int p);
 
 	// 初始化：切换工作目录、创建数据目录、加载题库。
 	// 必须在 start() 之前调用一次。
 	void initialize();
 
-	// 在后台线程中运行 HTTP 服务。函数阻塞直到 stop() 被调用。
+	// 在异步启动线程前复位停止请求标志（必须在启动服务线程前由调用线程调用）
+	void prepare_start();
+
+	// 在后台线程中运行 HTTP 服务。函数阻塞直到 stop() 被调用；绑定或监听失败返回 false。
 	// 两个线程不应同时调用 start()。
-	void start();
+	bool start();
 
 	// 请求停止服务（线程安全，可从任意线程调用）。
 	void stop();
@@ -37,9 +44,6 @@ inline std::mutex authentic_pin_mutex;
 
 // 当前登录用的 6 位 PIN（登录成功后会自动轮换，GUI 需要实时读取）
 extern std::string authentic_pin;
-
-// 当前会话 token
-extern std::string authentic_token;
 
 // 取本机首个可用 IPv4 地址（局域网访问地址），失败返回空串
 std::string get_first_ip();

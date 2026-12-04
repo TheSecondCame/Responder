@@ -10,8 +10,18 @@
 #include <string>
 #include <random>
 
+std::wstring utf8_to_wide(const std::string& utf8);
+bool path_exists_utf8(const std::string& path);
+bool file_exists_utf8(const std::string& path);
+bool dir_exists_utf8(const std::string& path);
+bool create_dir_utf8(const std::string& path);
+bool delete_file_utf8(const std::string& path);
+bool move_file_replace_utf8(
+	const std::string& src,
+	const std::string& dst,
+	DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 bool RemoveDir(const char* szFileDir);
-void CopyDir(const char* szSrcDir, const char* szDstDir);
+bool CopyDir(const char* szSrcDir, const char* szDstDir);
 std::string get_ip_list();
 
 class RandomGenerator {
