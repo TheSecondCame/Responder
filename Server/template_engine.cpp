@@ -29,11 +29,35 @@ namespace
 
 	std::filesystem::path get_executable_dir()
 	{
-		wchar_t buf[MAX_PATH] = { 0 };
-		DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-		if (len == 0 || len >= MAX_PATH)
+		std::wstring buf(32768, L'\0');
+		DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+		if (len == 0 || len >= buf.size())
 			return {};
-		return std::filesystem::path(buf).parent_path();
+		buf.resize(len);
+		std::error_code ec;
+		std::filesystem::path exe_path = std::filesystem::weakly_canonical(std::filesystem::path(buf), ec);
+		if (ec)
+			exe_path = std::filesystem::path(buf);
+		return exe_path.parent_path();
+	}
+
+	void append_ancestor_template_dirs(std::vector<std::filesystem::path>& candidates, std::filesystem::path base_dir)
+	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		if (base_dir.empty())
+			return;
+		fs::path cur = fs::weakly_canonical(base_dir, ec);
+		if (ec)
+			cur = base_dir;
+		for (int depth = 0; depth < 6 && !cur.empty(); ++depth)
+		{
+			candidates.push_back(cur / "assets" / "templates");
+			const fs::path parent = cur.parent_path();
+			if (parent == cur)
+				break;
+			cur = parent;
+		}
 	}
 
 	std::filesystem::path resolve_template_path(const std::string& name)
@@ -50,14 +74,11 @@ namespace
 		}
 
 		std::error_code ec;
-		candidates.push_back(fs::current_path(ec) / "assets" / "templates");
-		const fs::path exe_dir = get_executable_dir();
-		if (!exe_dir.empty())
-		{
-			candidates.push_back(exe_dir / "assets" / "templates");
-			candidates.push_back(exe_dir.parent_path() / "assets" / "templates");
-			candidates.push_back(exe_dir.parent_path().parent_path() / "assets" / "templates");
-		}
+		append_ancestor_template_dirs(candidates, fs::current_path(ec));
+		append_ancestor_template_dirs(candidates, get_executable_dir());
+#ifdef RESPONDER_ASSETS_DIR
+		candidates.push_back(fs::path(RESPONDER_ASSETS_DIR) / "templates");
+#endif
 
 		for (const auto& dir : candidates)
 		{

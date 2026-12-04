@@ -477,7 +477,7 @@ namespace gui
 
 		SetBkMode(memDC, TRANSPARENT);
 		SetTextColor(memDC, fg);
-		bool smallBtn = (id == IDC_BTN_COPY_LOCAL || id == IDC_BTN_COPY_LAN || id == IDC_BTN_COPY_PIN || id == BankClearSearch);
+		bool smallBtn = (id == IDC_BTN_COPY_LOCAL || id == IDC_BTN_COPY_LAN || id == IDC_BTN_COPY_PIN || id == IDC_BTN_RESET_AUTH || id == BankClearSearch);
 		HFONT old = static_cast<HFONT>(SelectObject(memDC, smallBtn && fonts.smallFont ? fonts.smallFont : fonts.ui));
 		if (dropdown)
 		{

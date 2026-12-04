@@ -46,7 +46,7 @@ jobs:
               if ($k -ieq 'PATH') {
                 $paths = @($v.Split(';') | Where-Object { $_ })
                 [array]::Reverse($paths)
-                $paths | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8
+                $paths | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
               } elseif (-not $before.ContainsKey($k) -or $before[$k] -ne $v) {
                 "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
               }
@@ -57,6 +57,15 @@ jobs:
             throw "MSBuild.exe not found at $msbuild"
           }
           "MSBUILD_EXE=$msbuild" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $allPathDirs = @($paths) + @($env:Path.Split(';') | Where-Object { $_ })
+          $cmakeExe = $allPathDirs | ForEach-Object { Join-Path $_ "cmake.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $cmakeExe) {
+            throw "cmake.exe not found in VS DevCmd PATH or runner PATH"
+          }
+          $v145Dir = Join-Path $vsPath "MSBuild\Microsoft\VC\v180"
+          if (-not (Test-Path $v145Dir)) {
+            Write-Warning "VS v145 (v180) MSBuild props not detected under $vsPath; verify runner Visual Studio version."
+          }
 
       - name: Build Debug|x64
         shell: pwsh
@@ -74,39 +83,27 @@ jobs:
         shell: pwsh
         run: pwsh -File .\tests\smoke_test.ps1 -ExePath .\x64\Release\Server.exe -VerifyPeOnly
 
-      - name: Build and run C++ regression tests
+      - name: Strict /W4 /WX static checks and CMake + CTest suite
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path ".\build_tests" -Force | Out-Null
-          cl /nologo /c /EHsc /std:c++20 /utf-8 /W4 /WX /IServer .\Server\encoding.cpp /Fo.\build_tests\encoding_w4.obj
+          New-Item -ItemType Directory -Path ".\build_ci" -Force | Out-Null
+          $w4Files = @(
+            ".\Server\encoding.cpp",
+            ".\Server\logging.cpp",
+            ".\Server\template_engine.cpp",
+            ".\Server\competition_scoring.cpp",
+            ".\Server\problem_bank_service.cpp",
+            ".\Server\build_updater.cpp"
+          )
+          foreach ($src in $w4Files) {
+            cl /nologo /c /EHsc /std:c++20 /utf-8 /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /IServer $src /Fo".\build_ci\$([IO.Path]::GetFileNameWithoutExtension($src))_w4.obj"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cmake -B build_cmake -S . -DRESPONDER_REQUIRE_NODE_TESTS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cl /nologo /EHsc /std:c++20 /utf-8 /W3 `
-            /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_WINSOCK_DEPRECATED_NO_WARNINGS `
-            /IServer `
-            .\tests\regression_tests.cpp `
-            .\Server\encoding.cpp `
-            .\Server\responder_request.cpp `
-            .\Server\responder_template.cpp `
-            .\Server\template_engine.cpp `
-            .\Server\responder_problem.cpp `
-            .\Server\problem_bank_service.cpp `
-            .\Server\responder_competition.cpp `
-            .\Server\competition_scoring.cpp `
-            .\Server\main_pages.cpp `
-            .\Server\problem_pages.cpp `
-            .\Server\competition_pages.cpp `
-            .\Server\functions.cpp `
-            .\Server\logging.cpp `
-            /Fo.\build_tests\ `
-            /Fe.\build_tests\regression_tests.exe `
-            /link user32.lib ole32.lib ws2_32.lib
+          cmake --build build_cmake --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\build_tests\regression_tests.exe
-
-      - name: Run JS display flow tests
-        shell: pwsh
-        run: |
-          node .\tests\display_flow_test.js
+          ctest --test-dir build_cmake --output-on-failure -C Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Create and unpack deployment ZIP

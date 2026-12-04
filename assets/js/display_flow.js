@@ -4,15 +4,40 @@
     "use strict";
 
     var RD = global.ResponderDisplay = global.ResponderDisplay || {};
+    var activeProblemXhr = null;
+    var activeComplexityXhr = null;
+
+    function abortInFlightDrawRequests() {
+        if (activeComplexityXhr && typeof activeComplexityXhr.abort === 'function') {
+            activeComplexityXhr.abort();
+        }
+        activeComplexityXhr = null;
+        if (activeProblemXhr && typeof activeProblemXhr.abort === 'function') {
+            activeProblemXhr.abort();
+        }
+        activeProblemXhr = null;
+    }
+
+    function areAllTeamsEliminated() {
+        var teams = global.Teams || [];
+        var scores = global.scores || [];
+        if (teams.length === 0) return true;
+        for (var i = 0; i < teams.length; i++) {
+            if (scores[i] != -1) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     function IsRoundFinished() {
         var state = RD.state.DisplayState;
         var teams = global.Teams || [];
         var scores = global.scores || [];
-        if (state.Round_Team == teams.length) {
+        if (teams.length === 0 || state.Round_Team >= teams.length) {
             return true;
         }
-        for (var i = state.Round_Team + 1; i <= teams.length; i++) {
+        for (var i = Math.max(1, state.Round_Team + 1); i <= teams.length; i++) {
             if (scores[i - 1] != -1) {
                 return false;
             }
@@ -43,6 +68,7 @@
         var scores = global.scores || [];
 
         if (state.IsRoundFlowRunning == 1) {
+            state.flowEpoch = (state.flowEpoch || 0) + 1;
             RD.timer.Interval_Stop();
             RD.timer.Interval_setTime(state.timeBefore);
             if (state.RoundAnswering == 0 && !state.pendingUnsavedDraw) {
@@ -50,6 +76,10 @@
             }
             RD.ui.setRoundControlsActive(false);
             state.IsRoundFlowRunning = 0;
+            var saBtn = doc.getElementById('showanswer');
+            if (saBtn && state.CurrentProblemID > 0 && state.IsShowAnswer == 0) {
+                saBtn.disabled = false;
+            }
             RD.sync.syncSession({ timer_action: 'stop' });
             return;
         }
@@ -63,21 +93,21 @@
         state.RoundAnswering = 0;
         state.IsRoundDelayed = 0;
 
+        if (areAllTeamsEliminated()) {
+            RD.ui.notifyError("所有队伍都被淘汰，无法开始轮答。");
+            state.IsRoundFlowRunning = 0;
+            return;
+        }
+
         if (IsRoundFinished()) {
             state.Round_Count++;
             state.Round_Team = 1;
             state.Round_Team_Cnt = 1;
-            if (IsRoundFinished()) {
-                state.Round_Count--;
-                RD.ui.notifyError("所有队伍都被淘汰，无法开始轮答。");
-                state.IsRoundFlowRunning = 0;
-                return;
-            }
         } else {
             state.Round_Team++;
             state.Round_Team_Cnt++;
         }
-        while (scores[state.Round_Team - 1] == -1) {
+        while (state.Round_Team <= teams.length && scores[state.Round_Team - 1] == -1) {
             state.Round_Team++;
         }
 
@@ -93,6 +123,8 @@
         RD.ui.setRoundControlsActive(true);
 
         if (state.timeBefore != 0) {
+            var showAnsBtn = doc.getElementById('showanswer');
+            if (showAnsBtn) showAnsBtn.disabled = true;
             state.IntervalMode = 2;
             RD.timer.Interval_setTime(state.timeBefore);
             RD.timer.Interval_Start();
@@ -115,6 +147,8 @@
         state.EarlyResponding = 0;
 
         if (state.IsResponderFlowRunning == 1) {
+            state.flowEpoch = (state.flowEpoch || 0) + 1;
+            abortInFlightDrawRequests();
             if (state.Responding == 1) {
                 SwitchResponder();
                 RD.timer.Interval_setTime(state.timeBefore);
@@ -198,18 +232,43 @@
         return matched;
     }
 
+    function shouldIgnoreKeyEvent(evt) {
+        if (!evt) return false;
+        if (evt.ctrlKey || evt.altKey || evt.metaKey) return true;
+        var doc = global.document;
+        var target = evt.target || (doc && doc.activeElement) || null;
+        if (target && target.tagName) {
+            var tag = String(target.tagName).toUpperCase();
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+                return true;
+            }
+        }
+        if (global.Swal && typeof global.Swal.isVisible === 'function' && global.Swal.isVisible()) {
+            return true;
+        }
+        if (doc && typeof doc.querySelector === 'function') {
+            var openSwal = doc.querySelector('.swal2-container');
+            var openModal = doc.querySelector('.modal.show');
+            if ((openSwal && openSwal !== doc.documentElement) || (openModal && openModal !== doc.documentElement)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     async function handleKeyDown(e) {
         var doc = global.document;
         var state = RD.state.DisplayState;
         var teams = global.Teams || [];
         var scores = global.scores || [];
         var evt = e || global.event;
+        if (shouldIgnoreKeyEvent(evt)) return;
         var keynum = evt ? (evt.keyCode || evt.which || 0) : 0;
 
         if (state.IsEarlyResponderWarning == 1 && state.IsAutoScoring == 1
             && state.IsResponderFlowRunning == 1 && state.EarlyResponding == 1) {
             var earlyTeam = findTeamByKeyCode(keynum);
-            if (earlyTeam == 0) return;
+            if (earlyTeam == 0 || scores[earlyTeam - 1] == -1) return;
 
             ResponderFlow();
             state.EarlyWarningCount[earlyTeam - 1]++;
@@ -231,7 +290,14 @@
             }
             RD.sync.syncSession();
             await RD.ui.showAutoCloseWarningSwal(warningInfo, "提早抢答警告");
-            ResponderFlow();
+            if (!state.isEndingCompetition
+                && state.IsAutoScoring == 1
+                && state.ResponderTimerMode == 1
+                && state.IsResponderFlowRunning == 0
+                && state.IsStarted == 0
+                && state.IsPaused == 0) {
+                ResponderFlow();
+            }
             return;
         }
 
@@ -270,37 +336,62 @@
     function buttonSwitchTimerMode() {
         var state = RD.state.DisplayState;
         var teams = global.Teams || [];
-        if (state.IsAutoScoring == 1 && state.ResponderTimerMode == 0
-            && (state.IsRoundFlowRunning == 1 || IsRoundFinished() == false)) {
+        function proceedModeSwitch() {
+            if (state.IsAutoScoring == 1 && state.ResponderTimerMode == 0
+                && (state.IsRoundFlowRunning == 1 || IsRoundFinished() == false)) {
+                global.Swal.fire({
+                    title: "切换到抢答模式",
+                    text: "本轮轮答还未结束，切换至抢答将强制结束本轮轮答，是否继续？",
+                    icon: "warning",
+                    showCancelButton: true,
+                    confirmButtonText: "确定",
+                    cancelButtonText: "取消"
+                }).then(function (switchMode) {
+                    if (switchMode && switchMode.isConfirmed) {
+                        if (state.IsRoundFlowRunning == 1) {
+                            RoundFlow();
+                        }
+                        state.Round_Team = teams.length;
+                        SwitchTimerMode(!state.ResponderTimerMode);
+                        RD.sync.syncSession({ timer_action: 'stop' });
+                    }
+                });
+                return;
+            }
+
+            SwitchTimerMode(!state.ResponderTimerMode);
+            RD.sync.syncSession({ timer_action: 'stop' });
+        }
+
+        if (state.isConfirmPending) {
             global.Swal.fire({
-                title: "切换到抢答模式",
-                text: "本轮轮答还未结束，切换至抢答将强制结束本轮轮答，是否继续？",
+                title: "存在待确认计分",
+                text: "当前题目尚未完成加减分确认，切换模式将放弃待确认判定，是否继续？",
                 icon: "warning",
                 showCancelButton: true,
-                confirmButtonText: "确定",
+                confirmButtonText: "继续切换",
                 cancelButtonText: "取消"
-            }).then(function (switchMode) {
-                if (switchMode && switchMode.isConfirmed) {
-                    if (state.IsRoundFlowRunning == 1) {
-                        RoundFlow();
-                    }
-                    state.Round_Team = teams.length;
-                    SwitchTimerMode(!state.ResponderTimerMode);
-                    RD.sync.syncSession({ timer_action: 'stop' });
+            }).then(function (confirmSwitch) {
+                if (confirmSwitch && confirmSwitch.isConfirmed) {
+                    state.isConfirmPending = false;
+                    RD.ui.hideAllScoringToasts();
+                    proceedModeSwitch();
                 }
             });
             return;
         }
-
-        SwitchTimerMode(!state.ResponderTimerMode);
-        RD.sync.syncSession({ timer_action: 'stop' });
+        proceedModeSwitch();
     }
 
     function SwitchTimerMode(ID) {
         var doc = global.document;
         var state = RD.state.DisplayState;
+        state.flowEpoch = (state.flowEpoch || 0) + 1;
+        abortInFlightDrawRequests();
         state.SelectedTeam = 0;
         state.pendingUnsavedDraw = null;
+        state.isConfirmPending = false;
+        RD.ui.hideAllScoringToasts();
 
         if (ID == 0) {
             if (state.IsResponderFlowRunning == 1) ResponderFlow();
@@ -310,6 +401,7 @@
                 RD.ui.applyModeLayout('round');
                 doc.getElementById('RoundInfo').innerHTML = "切换下一题以自动开始轮答";
                 state.IsRoundDelayed = 1;
+                state.Team_Problems_Count = 0;
 
                 if (state.IsWinnerTakesAll == 1) {
                     RD.scoring.sortTeamsByScoresDesc();
@@ -317,11 +409,15 @@
                     RD.scoring.sortTeamsByKeyAsc();
                 }
             } else {
+                state.IsRoundDelayed = 0;
+                state.Team_Problems_Count = 0;
                 RD.ui.applyModeLayout('timer');
                 RD.timer.Interval_setTime(state.defaultTime);
                 RD.scoring.sortTeamsByKeyAsc();
             }
         } else {
+            state.IsRoundDelayed = 0;
+            state.Team_Problems_Count = 0;
             RD.timer.Interval_Stop();
             if (state.IsRoundFlowRunning == 1) RoundFlow();
             doc.getElementById('NowInfo').innerHTML = "等待开始";
@@ -333,9 +429,15 @@
         RD.ui.updateDisplayVisualState();
     }
 
+    function isRoundSettingsLocked() {
+        var state = RD.state.DisplayState;
+        return state.IsAutoScoring == 1 && state.ResponderTimerMode == 0
+            && (state.IsRoundFlowRunning == 1 || !IsRoundFinished());
+    }
+
     function buildSetResponderHtml() {
         var state = RD.state.DisplayState;
-        var roundLocked = !IsRoundFinished();
+        var roundLocked = isRoundSettingsLocked();
         var autoOn = state.IsAutoScoring == 1;
         var earlyOn = autoOn && state.IsEarlyResponderWarning == 1;
 
@@ -389,6 +491,7 @@
         var autoSubInput = doc.getElementById('swal-auto-sub');
         var earlyCountInput = doc.getElementById('swal-early-responder-warning-count');
         var earlySubInput = doc.getElementById('swal-early-responder-warning-sub');
+        var roundLocked = isRoundSettingsLocked();
 
         function syncEarlyInputs() {
             var autoScoringDisabled = !autoScoringToggle.checked;
@@ -400,8 +503,8 @@
 
         function syncAutoScoringInputs() {
             var disabled = !autoScoringToggle.checked;
-            autoComplexityToggle.disabled = disabled;
-            winnerTakesAllToggle.disabled = disabled;
+            autoComplexityToggle.disabled = disabled || roundLocked;
+            winnerTakesAllToggle.disabled = disabled || roundLocked;
             autoAddInput.disabled = disabled;
             autoSubInput.disabled = disabled;
             syncEarlyInputs();
@@ -412,67 +515,88 @@
         syncAutoScoringInputs();
     }
 
+    function parseStrictNonNegativeInt(raw) {
+        var s = String(raw == null ? '' : raw).trim();
+        if (!/^\d+$/.test(s)) return null;
+        var n = Number(s);
+        return Number.isInteger(n) ? n : null;
+    }
+
     function validateSetResponderForm() {
         var doc = global.document;
-        var before = doc.getElementById('swal-time-before').value;
-        var respondingTime = doc.getElementById('swal-time-responding').value;
-        var after = doc.getElementById('swal-time-after').value;
+        var beforeRaw = doc.getElementById('swal-time-before').value;
+        var respondingRaw = doc.getElementById('swal-time-responding').value;
+        var afterRaw = doc.getElementById('swal-time-after').value;
         var autoScoringEnabled = doc.getElementById('swal-auto-scoring').checked;
         var earlyWarningEnabled = doc.getElementById('swal-early-responder-warning').checked;
         var autoComplexityEnabled = doc.getElementById('swal-auto-complexity').checked;
         var winnerTakesAllEnabled = doc.getElementById('swal-winner-takes-all').checked;
-        var addValue = doc.getElementById('swal-auto-add').value;
-        var subValue = doc.getElementById('swal-auto-sub').value;
-        var earlyCount = doc.getElementById('swal-early-responder-warning-count').value;
-        var earlySubValue = doc.getElementById('swal-early-responder-warning-sub').value;
+        var addRaw = doc.getElementById('swal-auto-add').value;
+        var subRaw = doc.getElementById('swal-auto-sub').value;
+        var earlyCountRaw = doc.getElementById('swal-early-responder-warning-count').value;
+        var earlySubRaw = doc.getElementById('swal-early-responder-warning-sub').value;
 
-        if (before === '' || Number(before) < 0) {
-            global.Swal.showValidationMessage('请输入有效的“抢答/轮答前倒计时”');
+        var before = parseStrictNonNegativeInt(beforeRaw);
+        var respondingTime = parseStrictNonNegativeInt(respondingRaw);
+        var after = parseStrictNonNegativeInt(afterRaw);
+        var addValue = parseStrictNonNegativeInt(addRaw);
+        var subValue = parseStrictNonNegativeInt(subRaw);
+        var earlyCount = parseStrictNonNegativeInt(earlyCountRaw);
+        var earlySubValue = parseStrictNonNegativeInt(earlySubRaw);
+
+        if (before === null || before > 3600) {
+            global.Swal.showValidationMessage('请输入 0~3600 之间的整数“抢答/轮答前倒计时”');
             return false;
         }
-        if (respondingTime === '' || Number(respondingTime) < 0) {
-            global.Swal.showValidationMessage('请输入有效的“可抢答倒计时”');
+        if (respondingTime === null || respondingTime > 3600) {
+            global.Swal.showValidationMessage('请输入 0~3600 之间的整数“可抢答倒计时”');
             return false;
         }
-        if (after === '' || Number(after) < 0) {
-            global.Swal.showValidationMessage('请输入有效的“抢答/轮答后答题时间”');
+        if (after === null || after > 86400) {
+            global.Swal.showValidationMessage('请输入 0~86400 之间的整数“抢答/轮答后答题时间”');
             return false;
         }
-        if (autoScoringEnabled && (addValue === '' || Number(addValue) < 0)) {
-            global.Swal.showValidationMessage('请输入有效的“自动加分分值”');
+        if (autoScoringEnabled && (addValue === null || addValue > 10000)) {
+            global.Swal.showValidationMessage('请输入 0~10000 之间的整数“自动加分分值”');
             return false;
         }
-        if (autoScoringEnabled && (subValue === '' || Number(subValue) < 0)) {
-            global.Swal.showValidationMessage('请输入有效的“自动扣分分值”');
+        if (autoScoringEnabled && (subValue === null || subValue > 10000)) {
+            global.Swal.showValidationMessage('请输入 0~10000 之间的整数“自动扣分分值”');
             return false;
         }
-        if (autoScoringEnabled && earlyWarningEnabled && (earlyCount === '' || Number(earlyCount) < 0)) {
-            global.Swal.showValidationMessage('请输入有效的“触发自动扣分抢答次数”');
+        if (autoScoringEnabled && earlyWarningEnabled && (earlyCount === null || earlyCount > 100)) {
+            global.Swal.showValidationMessage('请输入 0~100 之间的整数“触发自动扣分抢答次数”');
             return false;
         }
-        if (autoScoringEnabled && earlyWarningEnabled && (earlySubValue === '' || Number(earlySubValue) < 0)) {
-            global.Swal.showValidationMessage('请输入有效的“提早抢答扣分分值”');
+        if (autoScoringEnabled && earlyWarningEnabled && (earlySubValue === null || earlySubValue > 10000)) {
+            global.Swal.showValidationMessage('请输入 0~10000 之间的整数“提早抢答扣分分值”');
             return false;
         }
 
         return {
-            before: parseInt(before, 10),
-            respondingTime: parseInt(respondingTime, 10),
-            after: parseInt(after, 10),
+            before: before,
+            respondingTime: respondingTime,
+            after: after,
             autoScoring: autoScoringEnabled ? 1 : 0,
             earlyResponderWarning: earlyWarningEnabled && autoScoringEnabled ? 1 : 0,
             autoComplexity: autoComplexityEnabled ? 1 : 0,
             winnerTakesAll: winnerTakesAllEnabled ? 1 : 0,
-            addValue: parseInt(addValue, 10),
-            subValue: parseInt(subValue, 10),
-            earlyResponderWarningCount: parseInt(earlyCount, 10),
-            earlyResponderWarningSubValue: parseInt(earlySubValue, 10)
+            addValue: addValue !== null ? addValue : 0,
+            subValue: subValue !== null ? subValue : 0,
+            earlyResponderWarningCount: earlyCount !== null ? earlyCount : 0,
+            earlyResponderWarningSubValue: earlySubValue !== null ? earlySubValue : 0
         };
     }
 
     function applyResponderSettings(values) {
         var state = RD.state.DisplayState;
         var teams = global.Teams || [];
+        var roundLocked = isRoundSettingsLocked();
+
+        if (state.isConfirmPending) {
+            RD.ui.notifyError("请先点击“是”或“否”完成当前题目的自动计分确认，再修改设置。");
+            return;
+        }
 
         if (state.IsAutoScoring != values.autoScoring
             && state.IsAutoScoring == 1 && state.ResponderTimerMode == 0
@@ -520,10 +644,12 @@
         state.timeResponding = values.respondingTime;
         state.timeAfter = values.after;
         state.IsEarlyResponderWarning = values.earlyResponderWarning;
-        state.IsAutoComplexity = values.autoComplexity;
-        state.IsWinnerTakesAll = values.winnerTakesAll;
+        if (!roundLocked) {
+            state.IsAutoComplexity = values.autoComplexity;
+            state.IsWinnerTakesAll = values.winnerTakesAll;
+        }
 
-        if (state.ResponderTimerMode == 0) {
+        if (state.ResponderTimerMode == 0 && !roundLocked) {
             if (state.IsWinnerTakesAll == 1) {
                 RD.scoring.sortTeamsByScoresDesc();
             } else {
@@ -552,7 +678,10 @@
             state.EarlyResponderWarningTriggerCount = values.earlyResponderWarningCount;
             state.EarlyResponderWarningSubValue = values.earlyResponderWarningSubValue;
         }
-        RD.timer.Interval_setTime(state.timeBefore);
+        if (state.IsStarted == 0 && state.IsResponderFlowRunning == 0 && state.IsRoundFlowRunning == 0) {
+            var isTimerMode = (state.IsAutoScoring == 0 && state.ResponderTimerMode == 0);
+            RD.timer.Interval_setTime(isTimerMode ? state.defaultTime : state.timeBefore);
+        }
         RD.sync.syncSession();
     }
 
@@ -664,7 +793,7 @@
             }
         }
 
-        if (state.IsAutoScoring == 1 && state.IsRoundFlowRunning == 0) {
+        if (state.IsAutoScoring == 0 || state.IsRoundFlowRunning == 0) {
             RD.timer.resetResponderAndTimer();
         }
         RD.ui.hideAllScoringToasts();
@@ -693,6 +822,7 @@
                     RD.timer.Interval_setTime(state.timeAfter);
                     RD.timer.Interval_Start();
                 } else {
+                    stopAutoNextInfoTimer();
                     RD.ui.setRoundControlsActive(false);
                     state.IsRoundFlowRunning = 0;
                     RD.sync.syncSession({ timer_action: 'stop' });
@@ -707,11 +837,34 @@
     function reshowLastProblem() {
         var doc = global.document;
         var state = RD.state.DisplayState;
+        if (state.isDrawing || state.isReadOnlyPaused) {
+            return;
+        }
+        var reshowEpoch = state.flowEpoch || 0;
+        state.isDrawing = true;
+        if (RD.ui && typeof RD.ui.setDrawControlsBusy === 'function') {
+            RD.ui.setDrawControlsBusy(true);
+        }
+        function finishReshowLock() {
+            state.isDrawing = false;
+            if (RD.ui && typeof RD.ui.setDrawControlsBusy === 'function') {
+                RD.ui.setDrawControlsBusy(false);
+            }
+        }
+
         var query = "/main/competition/display/problem?guid=" + encodeURIComponent(global.competition_guid) + "&reshow=1";
         if (state.LastProblemType >= 0 && state.LastProblemID > 0) {
             query += "&type=" + state.LastProblemType + "&id=" + state.LastProblemID;
         }
         function handleReshowError(rawOrXhr) {
+            var parsed = RD.state.parseApiResponse(rawOrXhr);
+            if (rawOrXhr && rawOrXhr.status === 409 && parsed && parsed.error === "competition isn't ongoing") {
+                if (RD.ui && typeof RD.ui.setReadOnlyPaused === 'function') {
+                    RD.ui.setReadOnlyPaused(true);
+                }
+                RD.ui.notifyError("比赛已被暂停或结束，无法操作题目。");
+                return;
+            }
             if (RD.state.parseSessionSaveFailure(rawOrXhr)) {
                 RD.ui.notifyError("会话快照保存失败，请检查磁盘或权限后再次点击「重新显示上一题」重试（不会消耗新题）。");
             } else {
@@ -719,13 +872,19 @@
             }
         }
 
-        global.$.ajax({
+        activeProblemXhr = global.$.ajax({
             type: 'post',
             url: query,
             async: true,
+            timeout: 10000,
             dataType: 'json',
             data: '',
             success: function (res) {
+                activeProblemXhr = null;
+                finishReshowLock();
+                if (state.isEndingCompetition || (state.flowEpoch || 0) !== reshowEpoch || state.isReadOnlyPaused) {
+                    return;
+                }
                 var parsed = RD.state.parseApiResponse(res);
                 if (!parsed || !parsed.ok || !parsed.data || typeof parsed.data.html !== 'string') {
                     handleReshowError(parsed || res);
@@ -765,9 +924,20 @@
                 RD.ui.notifySuccess("已重新显示上一题（未消耗新题）");
             },
             error: function (xhr) {
+                activeProblemXhr = null;
+                finishReshowLock();
+                if (xhr && xhr.statusText === 'abort') {
+                    return;
+                }
+                if (RD.state && typeof RD.state.handleApiAuthFailure === 'function' && RD.state.handleApiAuthFailure(xhr)) {
+                    return;
+                }
+                if (state.isEndingCompetition || (state.flowEpoch || 0) !== reshowEpoch || state.isReadOnlyPaused) {
+                    return;
+                }
                 var parsed = RD.state.parseApiResponse(xhr);
                 if (parsed) {
-                    handleReshowError(parsed);
+                    handleReshowError(xhr);
                 } else {
                     RD.ui.notifyError("尝试重新显示上一题时出错。请检查网络连接并重试。");
                 }
@@ -775,22 +945,37 @@
         });
     }
 
-    function RequestTargetComplexity(Type) {
+    function RequestTargetComplexity(Type, callback) {
         var ans = "0";
-        global.$.ajax({
+        var handled = false;
+        function done(val) {
+            if (handled) return;
+            handled = true;
+            if (typeof callback === 'function') {
+                callback(val);
+            }
+        }
+        activeComplexityXhr = global.$.ajax({
             type: 'post',
-            url: "/main/competition/display/problem?requestcomplexity=1&guid=" + global.competition_guid + "&type=" + Type,
-            async: false,
+            url: "/main/competition/display/problem?requestcomplexity=1&guid=" + encodeURIComponent(global.competition_guid) + "&type=" + Type,
+            async: true,
+            timeout: 10000,
             dataType: 'json',
             data: '',
             success: function (res) {
+                activeComplexityXhr = null;
                 var parsed = RD.state.parseApiResponse(res);
                 if (parsed && parsed.ok && parsed.data && parsed.data.complexity !== undefined) {
                     ans = String(parsed.data.complexity);
                 }
+                done(ans);
             },
-            error: function () {
-                ans = "0";
+            error: function (xhr) {
+                activeComplexityXhr = null;
+                if (RD.state && typeof RD.state.handleApiAuthFailure === 'function' && RD.state.handleApiAuthFailure(xhr)) {
+                    return;
+                }
+                done("0");
             }
         });
         return ans;
@@ -798,27 +983,42 @@
 
     function Problem(Type) {
         var state = RD.state.DisplayState;
-        if (state.IsAutoScoring == 1 && state.IsAutoComplexity == 1
-            && state.IsRoundFlowRunning == 1
-            && state.Round_Team_Cnt == 1
-            && (state.IsWinnerTakesAll == 1 ? state.Team_Problems_Count == 0 : true)) {
-            state.TargetComplexity = RequestTargetComplexity(Type);
+        if (state.isDrawing || state.isReadOnlyPaused) {
+            return;
+        }
+        var drawEpoch = state.flowEpoch || 0;
+        var drawToken = "draw_" + Date.now() + "_" + Math.random().toString(36).slice(2, 10);
+        state.isDrawing = true;
+        if (RD.ui && typeof RD.ui.setDrawControlsBusy === 'function') {
+            RD.ui.setDrawControlsBusy(true);
         }
 
-        var prospectiveState = RD.state.collectSessionState();
-        prospectiveState.problem_number = state.ProblemID + 1;
-        if (state.IsAutoScoring == 1 && state.IsRoundFlowRunning == 1 && state.IsWinnerTakesAll == 1) {
-            prospectiveState.team_problems_count = state.Team_Problems_Count + 1;
+        function finishDrawLock() {
+            state.isDrawing = false;
+            if (RD.ui && typeof RD.ui.setDrawControlsBusy === 'function') {
+                RD.ui.setDrawControlsBusy(false);
+            }
         }
-        if (state.IsAutoScoring == 1 && state.ResponderTimerMode == 0 && state.IsRoundFlowRunning == 1) {
-            prospectiveState.round_answering = true;
-        }
-        prospectiveState.info_id = 0;
-        prospectiveState.show_answer = false;
-        prospectiveState.discarded = false;
-        prospectiveState.confirm_pending = false;
 
         function handleDrawFailure(rawOrXhr) {
+            var parsed = RD.state.parseApiResponse(rawOrXhr);
+            if (rawOrXhr && rawOrXhr.status === 409 && parsed && parsed.error === "competition isn't ongoing") {
+                if (RD.ui && typeof RD.ui.setReadOnlyPaused === 'function') {
+                    RD.ui.setReadOnlyPaused(true);
+                }
+                RD.ui.notifyError("比赛已被暂停或结束，无法继续抽题。");
+                return;
+            }
+            if (rawOrXhr && rawOrXhr.status === 409 && parsed && parsed.error === "stale_display_state") {
+                if (parsed.data && typeof parsed.data.actual_type === 'number' && typeof parsed.data.actual_id === 'number') {
+                    RD.state.updateSavedProblemHint(parsed.data.actual_type, parsed.data.actual_id);
+                }
+                RD.ui.notifyError("服务器题目状态已更新（可能已在其他窗口操作），请刷新或点击「重新显示上一题」。");
+                if (state.IsAutoScoring == 1 && state.IsRoundFlowRunning == 1) {
+                    RoundFlow();
+                }
+                return;
+            }
             if (RD.state.parseSessionSaveFailure(rawOrXhr)) {
                 state.pendingUnsavedDraw = {
                     type: (state.LastProblemType >= 0 && state.LastProblemType <= 2) ? state.LastProblemType : Type,
@@ -836,36 +1036,98 @@
             }
         }
 
-        global.$.ajax({
-            type: 'post',
-            url: "/main/competition/display/problem?guid=" + global.competition_guid + "&type=" + Type
-                + ((state.IsAutoScoring == 1 && state.IsAutoComplexity == 1 && state.IsRoundFlowRunning == 1
-                    && (state.IsWinnerTakesAll == 1 ? state.Team_Problems_Count == 0 : true))
-                    ? "&complexity=" + state.TargetComplexity : ""),
-            async: true,
-            dataType: 'json',
-            data: { state: JSON.stringify(prospectiveState) },
-            success: function (res) {
-                var parsed = RD.state.parseApiResponse(res);
-                if (!parsed || !parsed.ok || !parsed.data || typeof parsed.data.html !== 'string') {
-                    handleDrawFailure(parsed || res);
-                    return;
-                }
-                state.pendingUnsavedDraw = null;
-                completeDrawnProblemPresentation(parsed.data.html, Type);
-            },
-            error: function (xhr) {
-                var parsed = RD.state.parseApiResponse(xhr);
-                if (parsed) {
-                    handleDrawFailure(parsed);
-                } else {
-                    RD.ui.notifyError("尝试拉取题目时出错。请检查网络连接并重试。");
-                    if (state.IsAutoScoring == 1 && state.IsRoundFlowRunning == 1) {
-                        RoundFlow();
+        function dispatchDraw() {
+            if (state.isEndingCompetition || (state.flowEpoch || 0) !== drawEpoch || state.isReadOnlyPaused) {
+                finishDrawLock();
+                return;
+            }
+            var prospectiveState = RD.state.collectSessionState();
+            prospectiveState.problem_number = state.ProblemID + 1;
+            if (state.IsAutoScoring == 1 && state.IsRoundFlowRunning == 1 && state.IsWinnerTakesAll == 1) {
+                prospectiveState.team_problems_count = state.Team_Problems_Count + 1;
+            }
+            if (state.IsAutoScoring == 1 && state.ResponderTimerMode == 0 && state.IsRoundFlowRunning == 1) {
+                prospectiveState.round_answering = true;
+            }
+            prospectiveState.info_id = 0;
+            prospectiveState.show_answer = false;
+            prospectiveState.discarded = false;
+            prospectiveState.confirm_pending = false;
+
+            var reqData = {
+                state: JSON.stringify(prospectiveState),
+                draw_token: drawToken,
+                expected_last_type: state.LastProblemType,
+                expected_last_id: state.LastProblemID
+            };
+
+            activeProblemXhr = global.$.ajax({
+                type: 'post',
+                url: "/main/competition/display/problem?guid=" + global.competition_guid + "&type=" + Type
+                    + ((state.IsAutoScoring == 1 && state.IsAutoComplexity == 1 && state.IsRoundFlowRunning == 1
+                        && (state.IsWinnerTakesAll == 1 ? state.Team_Problems_Count == 0 : true))
+                        ? "&complexity=" + state.TargetComplexity : ""),
+                async: true,
+                timeout: 10000,
+                dataType: 'json',
+                data: reqData,
+                success: function (res) {
+                    activeProblemXhr = null;
+                    finishDrawLock();
+                    var parsed = RD.state.parseApiResponse(res);
+                    if (state.isEndingCompetition || (state.flowEpoch || 0) !== drawEpoch || state.isReadOnlyPaused) {
+                        if (parsed && parsed.ok && parsed.data && typeof parsed.data.id === 'number') {
+                            RD.state.updateSavedProblemHint(Type, parsed.data.id);
+                        }
+                        return;
+                    }
+                    if (!parsed || !parsed.ok || !parsed.data || typeof parsed.data.html !== 'string') {
+                        handleDrawFailure(parsed || res);
+                        return;
+                    }
+                    state.pendingUnsavedDraw = null;
+                    completeDrawnProblemPresentation(parsed.data.html, Type);
+                },
+                error: function (xhr) {
+                    activeProblemXhr = null;
+                    finishDrawLock();
+                    if (xhr && xhr.statusText === 'abort') {
+                        return;
+                    }
+                    if (RD.state && typeof RD.state.handleApiAuthFailure === 'function' && RD.state.handleApiAuthFailure(xhr)) {
+                        return;
+                    }
+                    if (state.isEndingCompetition || (state.flowEpoch || 0) !== drawEpoch || state.isReadOnlyPaused) {
+                        return;
+                    }
+                    var parsed = RD.state.parseApiResponse(xhr);
+                    if (parsed) {
+                        handleDrawFailure(xhr);
+                    } else {
+                        RD.ui.notifyError("尝试拉取题目时出错。请检查网络连接并重试。");
+                        if (state.IsAutoScoring == 1 && state.IsRoundFlowRunning == 1) {
+                            RoundFlow();
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
+
+        if (state.IsAutoScoring == 1 && state.IsAutoComplexity == 1
+            && state.IsRoundFlowRunning == 1
+            && state.Round_Team_Cnt == 1
+            && (state.IsWinnerTakesAll == 1 ? state.Team_Problems_Count == 0 : true)) {
+            RequestTargetComplexity(Type, function (complexity) {
+                if (state.isEndingCompetition || (state.flowEpoch || 0) !== drawEpoch || state.IsRoundFlowRunning != 1 || state.isReadOnlyPaused) {
+                    finishDrawLock();
+                    return;
+                }
+                state.TargetComplexity = complexity;
+                dispatchDraw();
+            });
+        } else {
+            dispatchDraw();
+        }
     }
 
     function advanceNextProblem() {
@@ -879,30 +1141,55 @@
 
     function buttonNextProblem() {
         var state = RD.state.DisplayState;
-        if (state.IsShowAnswer == 0) {
+        if (state.isDrawing) {
+            return;
+        }
+        function checkAnswerAndAdvance() {
+            if (state.IsShowAnswer == 0) {
+                global.Swal.fire({
+                    title: "切换下一题",
+                    text: "当前题目还未展示答案，是否继续？",
+                    icon: "warning",
+                    showCancelButton: true,
+                    confirmButtonText: "确定",
+                    cancelButtonText: "取消"
+                }).then(function (nextProblem) {
+                    if (nextProblem && nextProblem.isConfirmed) {
+                        advanceNextProblem();
+                    }
+                });
+            } else {
+                advanceNextProblem();
+            }
+        }
+        if (state.isConfirmPending) {
             global.Swal.fire({
-                title: "切换下一题",
-                text: "当前题目还未展示答案，是否继续？",
+                title: "尚有待确认的自动计分",
+                text: "当前题目尚未点击“是”或“否”确认加减分，直接切换下一题将放弃本次自动计分，是否继续？",
                 icon: "warning",
                 showCancelButton: true,
-                confirmButtonText: "确定",
-                cancelButtonText: "取消"
-            }).then(function (nextProblem) {
-                if (nextProblem && nextProblem.isConfirmed) {
+                confirmButtonText: "确认跳过并下一题",
+                cancelButtonText: "返回确认"
+            }).then(function (confirmSkip) {
+                if (confirmSkip && confirmSkip.isConfirmed) {
+                    state.isConfirmPending = false;
+                    RD.ui.hideToast('confirmAns');
                     advanceNextProblem();
                 }
             });
-        } else {
-            advanceNextProblem();
+            return;
         }
+        checkAnswerAndAdvance();
     }
 
     function ShowAnswer() {
         var doc = global.document;
         var state = RD.state.DisplayState;
         var teams = global.Teams || [];
+        var wasRoundWaitingBeforeQuestion = (state.IsAutoScoring == 1 && state.ResponderTimerMode == 0
+            && state.IsRoundFlowRunning == 1 && state.RoundAnswering == 0);
 
-        if (state.IsResponderFlowRunning == 1 && state.IsAutoScoring == 1) {
+        if (state.IsResponderFlowRunning == 1) {
             ResponderFlow();
         }
         if (state.IsRoundFlowRunning == 1 && state.IsAutoScoring == 1) {
@@ -922,7 +1209,7 @@
 
         state.isConfirmPending = false;
         if (state.IsAutoScoring == 1 && state.SelectedTeam != 0) {
-            if (state.IsDiscarded == 1) {
+            if (state.IsDiscarded == 1 || wasRoundWaitingBeforeQuestion || state.CurrentProblemID <= 0) {
                 RD.sync.syncSession();
                 return;
             }
@@ -1047,6 +1334,10 @@
         var discardBtn = doc.getElementById('discardCurrentQuestion');
         if (discardBtn) {
             discardBtn.addEventListener('click', function () {
+                if (state.CurrentProblemID <= 0) {
+                    RD.ui.notifyError("当前没有可弃用的题目。");
+                    return;
+                }
                 if (state.IsDiscarded == 1) {
                     RD.ui.notifyError("当前题目已经被弃用。");
                     return;
@@ -1066,10 +1357,13 @@
                     cancelButtonText: "取消"
                 }).then(function (discard) {
                     if (!discard || !discard.isConfirmed) return;
+                    if (state.IsResponderFlowRunning == 1) {
+                        ResponderFlow();
+                    }
                     if (state.ProblemID > 0) {
                         state.ProblemID--;
                     }
-                    if (state.IsAutoScoring == 1 && state.ResponderTimerMode == 0 && state.IsWinnerTakesAll == 0) {
+                    if (state.IsAutoScoring == 1 && state.ResponderTimerMode == 0 && state.IsWinnerTakesAll == 1) {
                         if (state.Team_Problems_Count > 0) {
                             state.Team_Problems_Count--;
                         }
@@ -1129,9 +1423,10 @@
         var autoNextInfoIntervalInput = doc.getElementById('autoNextInfoIntervalInput');
         if (autoNextInfoIntervalInput) {
             autoNextInfoIntervalInput.addEventListener('change', function () {
-                var parsed = parseInt(autoNextInfoIntervalInput.value, 10);
-                if (isNaN(parsed) || parsed < 1) {
-                    RD.ui.notifyError("自动显示下一信息的间隔秒数必须大于等于 1。");
+                var raw = String(autoNextInfoIntervalInput.value == null ? '' : autoNextInfoIntervalInput.value).trim();
+                var parsed = Number(raw);
+                if (!/^\d+$/.test(raw) || !Number.isInteger(parsed) || parsed < 1 || parsed > 3600) {
+                    RD.ui.notifyError("自动显示下一信息的间隔秒数必须为 1 到 3600 之间的整数。");
                     autoNextInfoIntervalInput.value = String(state.AutoNextInfoInterval);
                     return;
                 }
@@ -1174,6 +1469,7 @@
         ShowNextInfo: ShowNextInfo,
         startAutoNextInfoForCurrentProblem: startAutoNextInfoForCurrentProblem,
         stopAutoNextInfoTimer: stopAutoNextInfoTimer,
+        abortInFlightDrawRequests: abortInFlightDrawRequests,
         bindQuestionSettingsEvents: bindQuestionSettingsEvents
     };
 })(window);

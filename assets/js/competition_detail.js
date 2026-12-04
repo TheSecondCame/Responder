@@ -19,10 +19,31 @@
         return null;
     }
 
+    var isActionInFlight = false;
+
+    function setActionButtonsDisabled(disabled) {
+        var btns = document.querySelectorAll('.portfolio-info button, #deleteCompetitionModal button, #restoreCompetitionModal button');
+        btns.forEach(function (btn) {
+            if (btn.getAttribute('data-originally-disabled') === '1') return;
+            if (disabled && btn.disabled) {
+                btn.setAttribute('data-originally-disabled', '1');
+                return;
+            }
+            btn.disabled = !!disabled;
+        });
+    }
+
     function postCompetitionAction(url, onSuccess) {
+        if (isActionInFlight) {
+            return;
+        }
+        isActionInFlight = true;
+        setActionButtonsDisabled(true);
+
         $.ajax({
             type: 'post',
             url: url,
+            timeout: 10000,
             dataType: 'json',
             data: '',
             success: function (res) {
@@ -30,6 +51,8 @@
                 if (parsed && parsed.ok) {
                     onSuccess(parsed);
                 } else {
+                    isActionInFlight = false;
+                    setActionButtonsDisabled(false);
                     Swal.fire({
                         title: "操作失败",
                         text: (parsed && parsed.error) ? parsed.error : "服务器返回未知错误",
@@ -38,9 +61,21 @@
                 }
             },
             error: function (xhr) {
+                isActionInFlight = false;
+                setActionButtonsDisabled(false);
+                if (xhr && xhr.status === 401) {
+                    window.location.href = '/start';
+                    return;
+                }
+                if (xhr && xhr.status === 403) {
+                    Swal.fire({ title: "拒绝访问", text: "操作被安全策略拒绝（403），请刷新页面后重试。", icon: "error" });
+                    return;
+                }
                 var parsed = parseApiJson(xhr);
                 if (parsed && parsed.error) {
                     Swal.fire({ title: "操作失败", text: parsed.error, icon: "error" });
+                } else if (xhr && xhr.statusText === 'timeout') {
+                    Swal.fire({ title: "请求超时", text: "服务器未在规定时间内响应，请检查状态后重试。", icon: "error" });
                 } else {
                     Swal.fire({ title: "网络错误", text: "请求失败，请检查网络连接。", icon: "error" });
                 }
@@ -145,6 +180,23 @@
         var returnProblems = document.getElementById('returnProblemsCheck').checked ? '1' : '0';
         postCompetitionAction('/main/competition/delete?guid=' + encodeURIComponent(detailGuid) + '&return_problems=' + returnProblems, function () {
             window.location.href = "/main";
+        });
+    };
+
+    window.ForceCleanupCorruptCompetition = function () {
+        Swal.fire({
+            title: "强制清理损坏记录？",
+            text: "将直接移除损坏比赛目录及列表项（不会退回题目）。确认继续吗？",
+            icon: "warning",
+            showCancelButton: true,
+            confirmButtonText: "确认清理",
+            cancelButtonText: "取消",
+            confirmButtonColor: "#dc3545"
+        }).then(function (result) {
+            if (!result || !result.isConfirmed) return;
+            postCompetitionAction('/main/competition/delete?guid=' + encodeURIComponent(detailGuid) + '&return_problems=0&allow_corrupt=1', function () {
+                window.location.href = "/main";
+            });
         });
     };
 })();

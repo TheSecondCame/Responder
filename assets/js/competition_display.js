@@ -15,7 +15,7 @@
         [RD.state, ['createInitialState', 'getCurrentModeString', 'collectSessionState', 'parseApiResponse', 'parseSessionSaveFailure']],
         [RD.ui, ['synchronization', 'isFullScreenActive', 'requestFullScreen', 'exitFullscreen', 'toggleFullScreen', 'syncFullscreenButton', 'updateDisplayVisualState', 'updateReshowButton', 'updateAutoNextInfoUI', 'refreshTeamTableDisplay', 'showAutoCloseWarningSwal']],
         [RD.sync, ['syncSession', 'applyTeamOrder', 'restoreSessionOnLoad', 'submitEndCompetition', 'EndCompetition']],
-        [RD.timer, ['Sec2Time', 'Interval_setTime', 'Interval_Start', 'Interval_Stop', 'Interval_Finish', 'Interval_Counting', 'showSecondInput', 'resetResponderAndTimer']],
+        [RD.timer, ['Sec2Time', 'Interval_setTime', 'Interval_Start', 'Interval_Stop', 'Interval_Finish', 'Interval_Counting', 'showSecondInput', 'resetResponderAndTimer', 'resumePausedFlowTimer']],
         [RD.scoring, ['postScoreUpdate', 'score_add_custom', 'score_add', 'score_sub', 'setteambuttons', 'score_edit', 'autoScoring_Correct', 'autoScoring_Incorrect', 'sortTeamsByScoresDesc', 'sortTeamsByKeyAsc']],
         [RD.flow, ['IsRoundFinished', 'RoundDelay', 'RoundFlow', 'buttonSwitchRoundFlow', 'ResponderFlow', 'SwitchResponder', 'buttonSwitchTimerMode', 'SwitchTimerMode', 'SetResponder', 'applyRenderedProblem', 'completeDrawnProblemPresentation', 'reshowLastProblem', 'RequestTargetComplexity', 'Problem', 'buttonNextProblem', 'ShowAnswer', 'ShowNextInfo', 'startAutoNextInfoForCurrentProblem', 'stopAutoNextInfoTimer']]
     ];

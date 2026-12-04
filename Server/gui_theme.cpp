@@ -95,7 +95,7 @@ namespace gui
 		g_fonts.mono      = make(-13, FW_NORMAL,   L"Consolas");
 	}
 
-	void DestroyFonts()
+	void DestroyFontSet(GuiFonts& fonts)
 	{
 		auto del = [](HFONT& f) {
 			if (f)
@@ -104,20 +104,29 @@ namespace gui
 				f = nullptr;
 			}
 		};
-		del(g_fonts.icon);
-		del(g_fonts.ui);
-		del(g_fonts.smallFont);
-		del(g_fonts.sect);
-		del(g_fonts.title);
-		del(g_fonts.pin);
-		del(g_fonts.stat);
-		del(g_fonts.mono);
+		del(fonts.icon);
+		del(fonts.ui);
+		del(fonts.smallFont);
+		del(fonts.sect);
+		del(fonts.title);
+		del(fonts.pin);
+		del(fonts.stat);
+		del(fonts.mono);
+	}
+
+	void DestroyFonts()
+	{
+		DestroyFontSet(g_fonts);
+	}
+
+	namespace
+	{
+		HICON g_bigWindowIcon = nullptr;
+		HICON g_smWindowIcon = nullptr;
 	}
 
 	void UpdateWindowIcons(HWND hwnd, UINT dpi)
 	{
-		static HICON s_bigIcon = nullptr;
-		static HICON s_smIcon = nullptr;
 		HINSTANCE hInst = GetModuleHandleW(nullptr);
 		HICON bigIc = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_RESPONDER), IMAGE_ICON,
 			GetMetricForDpi(SM_CXICON, dpi), GetMetricForDpi(SM_CYICON, dpi), LR_DEFAULTCOLOR));
@@ -126,14 +135,28 @@ namespace gui
 		if (bigIc)
 		{
 			SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIc));
-			if (s_bigIcon && s_bigIcon != bigIc) DestroyIcon(s_bigIcon);
-			s_bigIcon = bigIc;
+			if (g_bigWindowIcon && g_bigWindowIcon != bigIc) DestroyIcon(g_bigWindowIcon);
+			g_bigWindowIcon = bigIc;
 		}
 		if (smIc)
 		{
 			SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smIc));
-			if (s_smIcon && s_smIcon != smIc) DestroyIcon(s_smIcon);
-			s_smIcon = smIc;
+			if (g_smWindowIcon && g_smWindowIcon != smIc) DestroyIcon(g_smWindowIcon);
+			g_smWindowIcon = smIc;
+		}
+	}
+
+	void DestroyWindowIcons()
+	{
+		if (g_bigWindowIcon)
+		{
+			DestroyIcon(g_bigWindowIcon);
+			g_bigWindowIcon = nullptr;
+		}
+		if (g_smWindowIcon)
+		{
+			DestroyIcon(g_smWindowIcon);
+			g_smWindowIcon = nullptr;
 		}
 	}
 

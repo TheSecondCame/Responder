@@ -8,6 +8,7 @@
 
 #include "responder_problem.h"
 #include <cstddef>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <type_traits>
@@ -19,8 +20,10 @@ struct ProblemBankPaths
 	std::string problem_dir = "data/problems/";
 	std::string problem_list_file = "data/problems/problem_list.json";
 	std::string backup_dir = "data/problems_backup/";
+	std::string backup_history_dir = "data/problems_backups/";
 	std::string upload_dir = "data/upload_tmp/";
 	std::string upload_file = "data/upload_tmp/upload.txt";
+	std::string competitions_dir = "data/competitions/";
 };
 
 struct ProblemRecord
@@ -55,7 +58,8 @@ enum class DrawStatus
 {
 	Ok,
 	InvalidType,
-	NoUnused
+	NoUnused,
+	BankCorrupted
 };
 
 namespace bank_ops
@@ -155,14 +159,19 @@ public:
 		: paths_(std::move(paths)) {}
 
 	const ProblemBankPaths& paths() const { return paths_; }
+	std::string make_unique_upload_path(const std::string& tag = "upload") const;
 
 	// 以下 *_unlocked 方法要求调用方已持有 problem_bank_mutex
-	void reload_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
+	bool reload_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	bool backup_unlocked(std::ostream& log = std::cout) const;
 	OperationResult run_backup_unlocked(std::ostream& log = std::cout) const;
 	OperationResult run_convert_unlocked(const std::string& input_file, problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	OperationResult run_merge_unlocked(const std::string& input_file, problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	OperationResult run_dedup_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
+	OperationResult run_restore_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
+	OperationResult run_release_orphaned_used_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
+	bool is_problem_owned_by_any_competition_unlocked(int type, int id, std::string* out_comp_name = nullptr) const;
+	bool release_single_used_unlocked(int type, int id, problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	size_t return_problems_unlocked(const problem_list& used_problems, problem_list& live, problem_list& unused) const;
 
 	// 在副本上抽题并完成比赛/全局题库落盘后再原子发布，任一步保存失败均保持原状态
@@ -174,7 +183,8 @@ public:
 		int type,
 		int requested_complexity,
 		DrawnProblem& out,
-		std::ostream& log = std::cout) const;
+		std::ostream& log = std::cout,
+		const std::function<bool(int, int)>& persist_metadata = {}) const;
 
 	// 内部加锁并执行备份 + 原子写盘，用于桌面端单题新增/编辑
 	int save_question(const ProblemRecord& draft, const ProblemRecord& original,

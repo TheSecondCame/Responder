@@ -63,7 +63,16 @@ std::string output_html_code(std::string _browser_title, std::string _breadcrumb
           <li><a class="nav-link" href="/main"><i class="bi bi-grid-1x2"></i><span>主页</span></a></li>
           <li><a class="nav-link" href="/main/problems"><i class="bi bi-collection"></i><span>题库管理</span></a></li>
           <li><a class="nav-link" href="/main/competition/new"><i class="bi bi-plus-circle"></i><span>新建比赛</span></a></li>
-          <li><a class="nav-link nav-link-logout" href="/logout"><i class="bi bi-box-arrow-right"></i><span>退出</span></a></li>
+          <li>
+            <form method="post" action="/logout" class="m-0 d-inline-flex">
+              <button type="submit" class="nav-link nav-link-logout border-0 bg-transparent"><i class="bi bi-box-arrow-right"></i><span>退出</span></button>
+            </form>
+          </li>
+          <li>
+            <form method="post" action="/logout_all" class="m-0 d-inline-flex">
+              <button type="submit" class="nav-link nav-link-logout border-0 bg-transparent" title="吊销全部在线登录会话"><i class="bi bi-shield-x"></i><span>全部下线</span></button>
+            </form>
+          </li>
         </ul>
         <button type="button" class="mobile-nav-toggle" aria-label="切换导航"><i class="bi bi-list"></i></button>
       </nav>

@@ -26,7 +26,7 @@ class login_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class main_page : public responder_page
@@ -36,11 +36,22 @@ protected:
 	void generate_page(const request_context& ctx, page_context& page) override;
 };
 
-class logout_page : public responder_page
+class logout_handler : public responder_post_request
 {
+public:
+	void set_handler(httplib::Server& svr) override;
 protected:
 	void init() override;
-	void generate_page(const request_context& ctx, page_context& page) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
+};
+
+class logout_all_handler : public responder_post_request
+{
+public:
+	void set_handler(httplib::Server& svr) override;
+protected:
+	void init() override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class new_competition_page : public responder_page

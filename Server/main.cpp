@@ -5,22 +5,28 @@
 
 #include <Windows.h>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 #include "server_core.h"
+#include "functions.h"
 #include "logging.h"
 
-// 定义在 gui.cpp
+// 定义在 gui_main.cpp
 int RunGui();
 
-// 把工作目录切到 exe 所在目录的上一级，使 assets\ 与 data\ 相对于 exe 定位。
+// 把工作目录切到 exe 所在目录，使 assets\ 与 data\ 相对于 exe 定位。
 static void SetupWorkingDirectory()
 {
-	char strModule[512] = { 0 };
-	GetModuleFileNameA(NULL, strModule, sizeof(strModule));
-	std::string dir(strModule);
-	dir.append("\\..\\");
-	SetCurrentDirectoryA(dir.c_str());
+	std::wstring buf(32768, L'\0');
+	const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+	if (len == 0 || len >= buf.size())
+		return;
+	buf.resize(len);
+	const std::filesystem::path exe_dir = std::filesystem::path(buf).parent_path();
+	if (!exe_dir.empty())
+		SetCurrentDirectoryW(exe_dir.c_str());
 }
 
 // 优先声明「Per-Monitor v2 DPI 感知」，以便跨屏拖动或系统调整缩放后接收 WM_DPICHANGED；
@@ -115,21 +121,98 @@ int main(int argc, char** argv)
 			console_mode = true;
 	}
 
+	auto parse_port_str = [](const std::string& val, int& out_port) -> bool {
+		if (val.empty())
+			return false;
+		for (unsigned char ch : val)
+		{
+			if (ch < '0' || ch > '9')
+				return false;
+		}
+		try
+		{
+			size_t pos = 0;
+			const int p = std::stoi(val, &pos, 10);
+			if (pos != val.size() || p <= 0 || p > 65535)
+				return false;
+			out_port = p;
+			return true;
+		}
+		catch (...)
+		{
+			return false;
+		}
+	};
+
+	int requested_port = server_core::PORT;
+	bool has_requested_port = false;
+	std::string cli_error;
+	for (int i = 1; i < argc; ++i)
+	{
+		const std::string a = argv[i];
+		if (a == "--console" || a == "-c")
+			continue;
+		if (a == "--port" || a == "-p")
+		{
+			if (i + 1 >= argc || !parse_port_str(argv[i + 1], requested_port))
+			{
+				cli_error = "Invalid value for " + a + ". Expected integer port 1..65535.";
+				break;
+			}
+			has_requested_port = true;
+			++i;
+		}
+		else if (a.rfind("--port=", 0) == 0 || a.rfind("-p=", 0) == 0)
+		{
+			const size_t eq = a.find('=');
+			if (!parse_port_str(a.substr(eq + 1), requested_port))
+			{
+				cli_error = "Invalid port specification: " + a + ". Expected integer port 1..65535.";
+				break;
+			}
+			has_requested_port = true;
+		}
+	}
+
 	if (console_mode)
 		SetupConsole();
+
+	if (!cli_error.empty())
+	{
+		if (console_mode)
+			std::cerr << "ERROR: " << cli_error << std::endl;
+		else
+			MessageBoxW(nullptr, utf8_to_wide(cli_error).c_str(), L"Responder", MB_ICONERROR | MB_OK);
+		return 1;
+	}
+
+	if (has_requested_port && !server_core::set_port(requested_port))
+	{
+		const std::string msg = "Failed to set port: " + std::to_string(requested_port);
+		if (console_mode)
+			std::cerr << "ERROR: " << msg << std::endl;
+		else
+			MessageBoxW(nullptr, utf8_to_wide(msg).c_str(), L"Responder", MB_ICONERROR | MB_OK);
+		return 1;
+	}
 
 	// 接管 std::cout / std::cerr：写入 server.log，并供窗口或控制台显示。
 	logging::setup(console_mode ? 0 : 1);
 
 	server_core::initialize();
 
+	int exit_code = 0;
 	if (console_mode)
 	{
-		// 原命令行模式：前台运行，Ctrl+C 退出
-		server_core::start();
-		return 0;
+		// 原命令行模式：前台运行，Ctrl+C 退出；启动失败返回非 0 退出码
+		exit_code = server_core::start() ? 0 : 1;
+	}
+	else
+	{
+		// 默认：桌面管理窗口
+		exit_code = RunGui();
 	}
 
-	// 默认：桌面管理窗口
-	return RunGui();
+	logging::shutdown();
+	return exit_code;
 }

@@ -38,17 +38,26 @@
         return notyfInstance;
     }
 
+    function escapeHtmlText(msg) {
+        return String(msg == null ? '' : msg)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     function notifyError(msg) {
         var n = getNotyf();
         if (n && typeof n.error === 'function') {
-            n.error(msg);
+            n.error(escapeHtmlText(msg));
         }
     }
 
     function notifySuccess(msg) {
         var n = getNotyf();
         if (n && typeof n.success === 'function') {
-            n.success(msg);
+            n.success(escapeHtmlText(msg));
         }
     }
 
@@ -86,6 +95,12 @@
             var el = global.document.getElementById(TOAST_IDS[key]);
             if (el) {
                 toasts[key] = new global.bootstrap.Toast(el);
+                if (key === 'confirmAns' && !el.__rdConfirmHiddenBound && typeof el.addEventListener === 'function') {
+                    el.__rdConfirmHiddenBound = true;
+                    el.addEventListener('hidden.bs.toast', function () {
+                        RD.state.DisplayState.isConfirmPending = false;
+                    });
+                }
             }
         });
     }
@@ -192,6 +207,8 @@
         var btn = global.document ? global.document.getElementById('fullscreenToggle') : null;
         if (!btn) return;
         var active = isFullScreenActive();
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.setAttribute('aria-label', active ? '退出全屏' : '进入全屏');
         btn.innerHTML = active
             ? '<i class="bi bi-fullscreen-exit"></i><span class="d-none d-sm-inline">退出全屏</span>'
             : '<i class="bi bi-arrows-fullscreen"></i><span class="d-none d-sm-inline">全屏</span>';
@@ -255,6 +272,53 @@
         });
     }
 
+    function setDrawControlsBusy(busy) {
+        var doc = global.document;
+        var state = RD.state.DisplayState;
+        if (!doc) return;
+        var nextBtn = doc.getElementById('nextproblem');
+        var reshowBtn = doc.getElementById('reshowproblem');
+        if (busy || state.isReadOnlyPaused) {
+            if (nextBtn) nextBtn.disabled = true;
+            if (reshowBtn) reshowBtn.disabled = true;
+        } else {
+            if (nextBtn) {
+                nextBtn.disabled = (state.IsRoundFlowRunning == 1);
+            }
+            updateReshowButton();
+        }
+    }
+
+    function setReadOnlyPaused(paused) {
+        var doc = global.document;
+        var state = RD.state.DisplayState;
+        state.isReadOnlyPaused = !!paused;
+        if (!doc) return;
+        var ids = [
+            'nextproblem', 'reshowproblem', 'showanswer',
+            'ResponderSwitcher', 'ResponderResumeTimer', 'ResponderSettings',
+            'RoundSwitcher', 'RoundResumeTimer', 'RoundSettings',
+            'IntervalStart', 'IntervalSet', 'IntervalStop'
+        ];
+        ids.forEach(function (id) {
+            var el = doc.getElementById(id);
+            if (el) el.disabled = !!paused;
+        });
+        var teams = global.Teams || [];
+        for (var i = 0; i < teams.length; i++) {
+            ['btn1', 'btn2', 'btnEdit'].forEach(function (prefix) {
+                var b = doc.getElementById(prefix + i);
+                if (b) b.disabled = !!paused;
+            });
+        }
+        if (!paused && RD.scoring && typeof RD.scoring.initTeamButtons === 'function') {
+            RD.scoring.initTeamButtons();
+        }
+        if (!paused) {
+            setDrawControlsBusy(false);
+        }
+    }
+
     function updateReshowButton() {
         var doc = global.document;
         var state = RD.state.DisplayState;
@@ -280,6 +344,12 @@
             if (teamScoreCells[i]) {
                 teamScoreCells[i].innerHTML = scores[i] == -1 ? '-' : scores[i];
             }
+            var addBtn = doc.getElementById('btn1' + i);
+            var subBtn = doc.getElementById('btn2' + i);
+            var editBtn = doc.getElementById('btnEdit' + i);
+            if (addBtn) addBtn.setAttribute('aria-label', '为 ' + teams[i] + ' 加 1 分');
+            if (subBtn) subBtn.setAttribute('aria-label', '为 ' + teams[i] + ' 减 1 分');
+            if (editBtn) editBtn.setAttribute('aria-label', '编辑 ' + teams[i] + ' 分数');
             if (RD.scoring && typeof RD.scoring.setteambuttons === 'function') {
                 RD.scoring.setteambuttons(i);
             }
@@ -300,6 +370,18 @@
         });
     }
 
+    function setFlowResumeVisible(visible) {
+        var doc = global.document;
+        var state = RD.state.DisplayState;
+        if (!doc) return;
+        var respBtn = doc.getElementById('ResponderResumeTimer');
+        var roundBtn = doc.getElementById('RoundResumeTimer');
+        var showResp = !!(visible && state.ResponderTimerMode == 1);
+        var showRound = !!(visible && state.ResponderTimerMode == 0 && state.IsAutoScoring == 1);
+        if (respBtn) respBtn.style.display = showResp ? "inline-flex" : "none";
+        if (roundBtn) roundBtn.style.display = showRound ? "inline-flex" : "none";
+    }
+
     function setResponderControlsActive(active) {
         var doc = global.document;
         if (!doc) return;
@@ -311,6 +393,10 @@
         }
         if (settings) {
             settings.disabled = !!active;
+        }
+        if (!active) {
+            var respResume = doc.getElementById('ResponderResumeTimer');
+            if (respResume) respResume.style.display = "none";
         }
     }
 
@@ -325,6 +411,10 @@
         doc.getElementById('RoundSettings').disabled = !!active;
         doc.getElementById('problemsettings').disabled = !!active;
         doc.getElementById('nextproblem').disabled = !!active;
+        if (!active) {
+            var roundResume = doc.getElementById('RoundResumeTimer');
+            if (roundResume) roundResume.style.display = "none";
+        }
     }
 
     function updateQuestionTypeUI(defaultType) {
@@ -434,11 +524,14 @@
         syncFullscreenButton: syncFullscreenButton,
         promptInitialFullscreen: promptInitialFullscreen,
         updateDisplayVisualState: updateDisplayVisualState,
+        setDrawControlsBusy: setDrawControlsBusy,
+        setReadOnlyPaused: setReadOnlyPaused,
         updateReshowButton: updateReshowButton,
         refreshTeamTableDisplay: refreshTeamTableDisplay,
         showAutoCloseWarningSwal: showAutoCloseWarningSwal,
         setResponderControlsActive: setResponderControlsActive,
         setRoundControlsActive: setRoundControlsActive,
+        setFlowResumeVisible: setFlowResumeVisible,
         updateQuestionTypeUI: updateQuestionTypeUI,
         updateAutoNextInfoUI: updateAutoNextInfoUI,
         applyModeLayout: applyModeLayout

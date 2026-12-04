@@ -78,9 +78,23 @@
     <ClCompile Include="question_dialog.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="main.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="logging.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="problem_pages.cpp">
+      <Filter>源文件\pages</Filter>
+    </ClCompile>
     <ClCompile Include="gui_main.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="question_editor.rc">
+      <Filter>资源文件</Filter>
+    </ResourceCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="responder_pages.h">
@@ -129,6 +143,12 @@
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="question_dialog.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="logging.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="server_core.h">
       <Filter>头文件</Filter>
     </ClInclude>
   </ItemGroup>

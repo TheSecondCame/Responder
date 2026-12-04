@@ -12,6 +12,7 @@
 #include "encoding.h"
 #include "template_engine.h"
 #include "build.h"
+#include <filesystem>
 #include <sstream>
 #include <fstream>
 
@@ -21,6 +22,18 @@ extern problem_list pl_unused;
 namespace
 {
 	const ProblemBankService g_bank_service;
+
+	std::filesystem::path utf8_to_fs_path(const std::string& utf8)
+	{
+		if (utf8.empty())
+			return std::filesystem::path();
+		int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+		if (wide_len <= 0)
+			return std::filesystem::path(utf8);
+		std::wstring wide(static_cast<size_t>(wide_len), L'\0');
+		MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), wide.data(), wide_len);
+		return std::filesystem::path(std::move(wide));
+	}
 
 	std::string problem_stats_rows()
 	{
@@ -75,8 +88,14 @@ void problem_manage_page::init()
 void problem_manage_page::generate_page(const request_context&, page_context& page)
 {
 	std::lock_guard bank_lock(problem_bank_mutex);
+	std::string integrity_alert;
+	if (!pl.integrity_ok)
+	{
+		integrity_alert = R"(<div class="alert alert-danger mb-4" role="alert"><strong><i class="bi bi-exclamation-octagon-fill"></i> 题库完整性异常（维护模式）</strong>：启动或最近一次加载 <code>data/problems/problem_list.json</code> 时检测到损坏或缺失题目。为防止题库丢失，当前已禁止抽题与单题写入；请点击右侧「从备份恢复」或重新「转换题库」。</div>)";
+	}
 	page.content = render_template("problems.html", {
 		{ "STATS_TABLE", problem_stats_table() },
+		{ "BANK_INTEGRITY_ALERT", integrity_alert },
 		{ "BUILD_VERSION", PROGRAM_BUILD_S }
 	});
 }
@@ -96,9 +115,23 @@ void problem_manage_handler::init()
 
 void problem_manage_handler::generate_page(const request_context& ctx, page_context& page)
 {
-	std::lock_guard bank_lock(problem_bank_mutex);
 	std::string action;
 	std::string uploaded_filename;
+	std::string staged_upload_path;
+	bool staged_upload_ok = false;
+
+	struct StagedUploadCleanup
+	{
+		std::string* path = nullptr;
+		~StagedUploadCleanup()
+		{
+			if (path && !path->empty())
+			{
+				std::error_code ec;
+				std::filesystem::remove(utf8_to_fs_path(*path), ec);
+			}
+		}
+	} upload_cleanup{ &staged_upload_path };
 
 	// action 可能来自 multipart 表单字段，也可能来自普通表单体（params 已解析两者）
 	if (ctx.req_form.has_field("action"))
@@ -115,13 +148,24 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 			size_t slash = file.filename.find_last_of("/\\");
 			uploaded_filename = (slash == std::string::npos) ? file.filename : file.filename.substr(slash + 1);
 
-			CreateDirectoryA("data", NULL);
-			CreateDirectoryA(g_bank_service.paths().upload_dir.c_str(), NULL);
-			std::ofstream fout(g_bank_service.paths().upload_file, std::ios::binary);
-			fout.write(file.content.data(), static_cast<std::streamsize>(file.content.size()));
-			fout.close();
+			std::error_code dir_ec;
+			std::filesystem::create_directories(utf8_to_fs_path(g_bank_service.paths().upload_dir), dir_ec);
+			staged_upload_path = g_bank_service.make_unique_upload_path("web");
+			std::ofstream fout(utf8_to_fs_path(staged_upload_path), std::ios::binary | std::ios::trunc);
+			if (fout)
+			{
+				if (!file.content.empty())
+					fout.write(file.content.data(), static_cast<std::streamsize>(file.content.size()));
+				fout.flush();
+				staged_upload_ok = fout.good();
+				fout.close();
+				if (fout.fail())
+					staged_upload_ok = false;
+			}
 		}
 	}
+
+	std::lock_guard bank_lock(problem_bank_mutex);
 
 	// 显式使用局部日志流收集当次执行日志，避免劫持全局 std::cout
 	std::ostringstream log;
@@ -138,15 +182,21 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 				op_res.title = "执行失败";
 				op_res.summary = "没有收到上传的题库文件，请重新选择后再试。";
 			}
+			else if (!staged_upload_ok || staged_upload_path.empty())
+			{
+				op_res.ok = false;
+				op_res.title = "执行失败";
+				op_res.summary = "上传文件写入临时目录失败，请检查磁盘空间与权限。";
+			}
 			else if (action == "convert")
 			{
 				log << "上传文件：" << uploaded_filename << std::endl;
-				op_res = g_bank_service.run_convert_unlocked(g_bank_service.paths().upload_file, pl, pl_unused, log);
+				op_res = g_bank_service.run_convert_unlocked(staged_upload_path, pl, pl_unused, log);
 			}
 			else
 			{
 				log << "上传文件：" << uploaded_filename << std::endl;
-				op_res = g_bank_service.run_merge_unlocked(g_bank_service.paths().upload_file, pl, pl_unused, log);
+				op_res = g_bank_service.run_merge_unlocked(staged_upload_path, pl, pl_unused, log);
 			}
 		}
 		else if (action == "dedup")
@@ -156,6 +206,14 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 		else if (action == "backup")
 		{
 			op_res = g_bank_service.run_backup_unlocked(log);
+		}
+		else if (action == "restore")
+		{
+			op_res = g_bank_service.run_restore_unlocked(pl, pl_unused, log);
+		}
+		else if (action == "release_orphaned")
+		{
+			op_res = g_bank_service.run_release_orphaned_used_unlocked(pl, pl_unused, log);
 		}
 		else
 		{
@@ -185,9 +243,6 @@ void problem_manage_handler::generate_page(const request_context& ctx, page_cont
 	std::cout << "Web problem operation: action=" << action
 		<< ", status=" << (ok ? "ok" : "fail")
 		<< ", summary=" << result_summary << std::endl;
-
-	// 清理上传的临时文件
-	remove(g_bank_service.paths().upload_file.c_str());
 
 	page.content = render_template("problems_result.html", {
 		{ "ALERT_CLASS", ok ? "alert-success" : "alert-danger" },

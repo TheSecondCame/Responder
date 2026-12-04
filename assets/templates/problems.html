@@ -1,3 +1,4 @@
+{{BANK_INTEGRITY_ALERT}}
     <div class="row g-4 align-items-stretch">
 
       <div class="col-lg-5 d-flex">
@@ -62,7 +63,7 @@
 
             <div class="alert alert-warning py-2" role="alert">
               <i class="bi bi-exclamation-triangle"></i>
-              所有操作执行前都会把当前题库自动备份到 <code>data/problems_backup/</code>（覆盖上一次备份）。
+              所有操作在校验通过并替换前，都会把原有效题库自动备份到 <code>data/problems_backup/</code>，并在 <code>data/problems_backups/</code> 保留最近 10 代历史快照。
             </div>
 
             <button type="submit" class="btn btn-success">
@@ -72,14 +73,28 @@
 
           <hr class="my-4">
 
-          <h3 class="console-card-header mt-4">备份与恢复</h3>
-          <p class="text-secondary mb-3" style="font-size:14px;">备份目录：<code>data/problems_backup/</code>。恢复方式：停止服务端，把备份内容复制回 <code>data/problems/</code>，再重新启动。</p>
-          <form method="post" action="/main/problems">
-            <input type="hidden" name="action" value="backup">
-            <button type="submit" class="btn btn-outline-primary btn-sm">
-              <i class="bi bi-archive"></i> 立即备份当前题库
-            </button>
-          </form>
+          <h3 class="console-card-header mt-4">备份、恢复与维护</h3>
+          <p class="text-secondary mb-3" style="font-size:14px;">备份目录：<code>data/problems_backup/</code>（历史快照：<code>data/problems_backups/</code>）。如遇题库损坏或误操作，可直接在下方一键从最新有效备份恢复。</p>
+          <div class="d-flex flex-wrap gap-2">
+            <form method="post" action="/main/problems" class="m-0">
+              <input type="hidden" name="action" value="backup">
+              <button type="submit" class="btn btn-outline-primary btn-sm">
+                <i class="bi bi-archive"></i> 立即备份当前题库
+              </button>
+            </form>
+            <form method="post" action="/main/problems" class="m-0" id="restoreBackupForm">
+              <input type="hidden" name="action" value="restore">
+              <button type="submit" class="btn btn-outline-warning btn-sm">
+                <i class="bi bi-arrow-counterclockwise"></i> 从备份恢复题库
+              </button>
+            </form>
+            <form method="post" action="/main/problems" class="m-0">
+              <input type="hidden" name="action" value="release_orphaned">
+              <button type="submit" class="btn btn-outline-secondary btn-sm">
+                <i class="bi bi-unlock"></i> 清理无主已用标记
+              </button>
+            </form>
+          </div>
 
         </div>
       </div>

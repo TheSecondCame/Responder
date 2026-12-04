@@ -39,7 +39,7 @@
       </div>
       <div class="display-topbar-right">
         <div class="display-clock tabular-nums" id="time"></div>
-        <button type="button" class="btn btn-outline-primary btn-sm" id="fullscreenToggle" onclick="toggleFullScreen();" title="切换全屏">
+        <button type="button" class="btn btn-outline-primary btn-sm" id="fullscreenToggle" onclick="toggleFullScreen();" title="切换全屏" aria-label="进入全屏" aria-pressed="false">
           <i class="bi bi-arrows-fullscreen"></i>
           <span class="d-none d-sm-inline">全屏</span>
         </button>
@@ -72,7 +72,7 @@
 
             <div class="btn-group">
               <button class="btn btn-primary btn-sm" id="nextproblem" onclick="buttonNextProblem() ">下一选择题</button>
-              <button class="btn btn-primary btn-sm" id="problemsettings" data-bs-toggle="modal" data-bs-target="#modalQuestionSettings" title="题目设置"><i class="bi bi-gear-fill"></i></button>
+              <button class="btn btn-primary btn-sm" id="problemsettings" data-bs-toggle="modal" data-bs-target="#modalQuestionSettings" title="题目设置" aria-label="题目设置"><i class="bi bi-gear-fill"></i></button>
             </div>
           </div>
         </div>
@@ -180,31 +180,37 @@
             </div>
 
             <div class="quiz-panel-controls" id="ResponderControls">
-              <button class="btn btn-success btn-sm" id="ResponderSwitcher" onclick="ResponderFlow() ">
+              <button class="btn btn-success btn-sm" id="ResponderSwitcher" onclick="ResponderFlow() " title="开始/停止抢答" aria-label="开始或停止抢答">
                 <i class="bi bi-play-fill"></i>
               </button>
-              <button class="btn btn-primary btn-sm" id="ResponderSettings" onclick="SetResponder() ">
+              <button class="btn btn-warning btn-sm" id="ResponderResumeTimer" style="display:none" onclick="resumePausedFlowTimer() " title="继续剩余倒计时" aria-label="继续剩余倒计时">
+                <i class="bi bi-play-circle-fill"></i>
+              </button>
+              <button class="btn btn-primary btn-sm" id="ResponderSettings" onclick="SetResponder() " title="抢答设置" aria-label="抢答设置">
                 <i class="bi bi-gear-fill"></i>
               </button>
             </div>
 
             <div class="quiz-panel-controls" id="RoundControls" style="display:none">
-              <button class="btn btn-success btn-sm" id="RoundSwitcher" onclick="buttonSwitchRoundFlow() ">
+              <button class="btn btn-success btn-sm" id="RoundSwitcher" onclick="buttonSwitchRoundFlow() " title="开始/暂停轮答" aria-label="开始或暂停轮答">
                 <i class="bi bi-play-fill"></i>
               </button>
-              <button class="btn btn-primary btn-sm" id="RoundSettings" onclick="SetResponder() ">
+              <button class="btn btn-warning btn-sm" id="RoundResumeTimer" style="display:none" onclick="resumePausedFlowTimer() " title="继续剩余倒计时" aria-label="继续剩余倒计时">
+                <i class="bi bi-play-circle-fill"></i>
+              </button>
+              <button class="btn btn-primary btn-sm" id="RoundSettings" onclick="SetResponder() " title="轮答设置" aria-label="轮答设置">
                 <i class="bi bi-gear-fill"></i>
               </button>
             </div>
 
             <div class="quiz-panel-controls" id="TimerControls" style="display:none">
-              <button class="btn btn-success btn-sm" id="IntervalStart" onclick="Interval_Start() ">
+              <button class="btn btn-success btn-sm" id="IntervalStart" onclick="Interval_Start() " title="开始/暂停计时" aria-label="开始或暂停计时">
                 <i class="bi bi-play-fill"></i>
               </button>
-              <button class="btn btn-primary btn-sm" id="IntervalSet" onclick="showSecondInput() ">
+              <button class="btn btn-primary btn-sm" id="IntervalSet" onclick="showSecondInput() " title="设置倒计时" aria-label="设置倒计时">
                 <i class="bi bi-gear-fill"></i>
               </button>
-              <button class="btn btn-danger btn-sm" id="IntervalStop" onclick="Interval_Stop() " disabled>
+              <button class="btn btn-danger btn-sm" id="IntervalStop" onclick="Interval_Stop() " disabled title="停止倒计时" aria-label="停止倒计时">
                 <i class="bi bi-stop-fill"></i>
               </button>
             </div>

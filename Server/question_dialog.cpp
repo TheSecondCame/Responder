@@ -23,6 +23,7 @@ namespace gui
 			int savedType = -1;
 			int savedId = 0;
 			int focusedEdit = 0;
+			HICON smallIcon = nullptr;
 			bool layoutCaptured = false;
 			int fullHeight = 0;
 			int compactDelta = 0;
@@ -178,6 +179,7 @@ namespace gui
 				UINT dlgDpi = GetWindowDpi(dlg);
 				HICON hSm = reinterpret_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_RESPONDER), IMAGE_ICON,
 					GetMetricForDpi(SM_CXSMICON, dlgDpi), GetMetricForDpi(SM_CYSMICON, dlgDpi), LR_DEFAULTCOLOR));
+				form->smallIcon = hSm;
 				if (hSm) SendMessageW(dlg, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hSm));
 
 				const auto& q = form->original;
@@ -403,10 +405,28 @@ namespace gui
 								q.lines.push_back(required(QE_LINE1 + i, type == 0 ? "请填写全部四个选项。" : "请填写全部四条线索。"));
 						}
 						q.answer = required(QE_ANSWER, "请输入答案。");
+						const size_t ansFirst = q.answer.find_first_not_of(" \t\r\n");
+						const size_t ansLast = q.answer.find_last_not_of(" \t\r\n");
+						if (ansFirst != std::string::npos && ansLast != std::string::npos)
+							q.answer = q.answer.substr(ansFirst, ansLast - ansFirst + 1);
 						// Imported choice banks may use the answer text rather than a letter.
 						if (type == 0 && q.answer.size() == 1 && q.answer[0] >= 'a' && q.answer[0] <= 'd')
 							q.answer[0] -= 'a' - 'A';
-						form->savedId = form->bankService->save_question(q, form->original, *form->liveBank, *form->unusedBank);
+						EnableWindow(GetDlgItem(dlg, IDOK), FALSE);
+						EnableWindow(GetDlgItem(dlg, IDCANCEL), FALSE);
+						HCURSOR prevCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+						try
+						{
+							form->savedId = form->bankService->save_question(q, form->original, *form->liveBank, *form->unusedBank);
+						}
+						catch (...)
+						{
+							SetCursor(prevCursor);
+							EnableWindow(GetDlgItem(dlg, IDOK), TRUE);
+							EnableWindow(GetDlgItem(dlg, IDCANCEL), TRUE);
+							throw;
+						}
+						SetCursor(prevCursor);
 						form->savedType = type;
 						EndDialog(dlg, IDOK);
 					}
@@ -415,6 +435,16 @@ namespace gui
 						SetDlgItemTextW(dlg, QE_FEEDBACK, ToWide(ex.what()).c_str());
 					}
 					return TRUE;
+				}
+				break;
+			}
+			case WM_NCDESTROY:
+			{
+				auto* form = reinterpret_cast<QuestionForm*>(GetWindowLongPtrW(dlg, DWLP_USER));
+				if (form && form->smallIcon)
+				{
+					DestroyIcon(form->smallIcon);
+					form->smallIcon = nullptr;
 				}
 				break;
 			}

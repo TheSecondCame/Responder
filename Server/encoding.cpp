@@ -110,3 +110,71 @@ std::string html_escape(const std::string& s)
 	}
 	return out;
 }
+
+bool is_valid_utf8(const std::string& s)
+{
+	const unsigned char* bytes = reinterpret_cast<const unsigned char*>(s.data());
+	const size_t n = s.size();
+	size_t i = 0;
+	while (i < n)
+	{
+		const unsigned char b0 = bytes[i];
+		if (b0 == 0x00)
+			return false;
+		if (b0 <= 0x7F)
+		{
+			++i;
+			continue;
+		}
+		auto is_cont = [&](size_t idx) -> bool {
+			return idx < n && (bytes[idx] & 0xC0) == 0x80;
+		};
+		if (b0 >= 0xC2 && b0 <= 0xDF)
+		{
+			if (!is_cont(i + 1))
+				return false;
+			i += 2;
+		}
+		else if (b0 == 0xE0)
+		{
+			if (i + 2 >= n || bytes[i + 1] < 0xA0 || bytes[i + 1] > 0xBF || !is_cont(i + 2))
+				return false;
+			i += 3;
+		}
+		else if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF))
+		{
+			if (!is_cont(i + 1) || !is_cont(i + 2))
+				return false;
+			i += 3;
+		}
+		else if (b0 == 0xED)
+		{
+			if (i + 2 >= n || bytes[i + 1] < 0x80 || bytes[i + 1] > 0x9F || !is_cont(i + 2))
+				return false;
+			i += 3;
+		}
+		else if (b0 == 0xF0)
+		{
+			if (i + 3 >= n || bytes[i + 1] < 0x90 || bytes[i + 1] > 0xBF || !is_cont(i + 2) || !is_cont(i + 3))
+				return false;
+			i += 4;
+		}
+		else if (b0 >= 0xF1 && b0 <= 0xF3)
+		{
+			if (!is_cont(i + 1) || !is_cont(i + 2) || !is_cont(i + 3))
+				return false;
+			i += 4;
+		}
+		else if (b0 == 0xF4)
+		{
+			if (i + 3 >= n || bytes[i + 1] < 0x80 || bytes[i + 1] > 0x8F || !is_cont(i + 2) || !is_cont(i + 3))
+				return false;
+			i += 4;
+		}
+		else
+		{
+			return false;
+		}
+	}
+	return true;
+}

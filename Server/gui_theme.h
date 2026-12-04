@@ -31,11 +31,13 @@ namespace Gdiplus {
 #define IDC_BTN_COPY_LOCAL 1013
 #define IDC_BTN_COPY_LAN   1014
 #define IDC_BTN_COPY_PIN   1015
+#define IDC_BTN_RESET_AUTH 1016
 #define IDC_STATS          1020
 #define IDC_BTN_CONVERT    1021
 #define IDC_BTN_MERGE      1022
 #define IDC_BTN_DEDUP      1023
 #define IDC_BTN_BACKUP     1024
+#define IDC_BTN_RESTORE    1025
 #define IDC_LOG            1030
 #define IDC_HINT           1040
 
@@ -60,6 +62,9 @@ namespace gui
 	};
 
 	constexpr UINT WM_APP_OP_FINISHED = WM_APP + 1;
+	constexpr UINT WM_APP_SERVER_STATE = WM_APP + 2;
+	constexpr UINT_PTR kUiRefreshTimerId = 1;
+	constexpr UINT_PTR kSearchDebounceTimerId = 2;
 
 	inline const wchar_t* const pageNames[] = { L"服务管理", L"题库管理", L"比赛管理", L"设置" };
 	inline const wchar_t* const typeNames[] = { L"选择题", L"填空题", L"信息题" };
@@ -116,7 +121,9 @@ namespace gui
 
 	void CreateFonts();
 	void DestroyFonts();
+	void DestroyFontSet(GuiFonts& fonts);
 	void UpdateWindowIcons(HWND hwnd, UINT dpi);
+	void DestroyWindowIcons();
 
 	void SetText(HWND h, const std::wstring& s);
 	std::wstring GetText(HWND h);

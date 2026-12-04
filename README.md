@@ -4,36 +4,55 @@
 
 ## 从源码编译
 
-环境：Visual Studio Community 2026（平台工具集 **v145**）、Windows SDK 10.0、C++20。
+环境：Visual Studio 2026 / Build Tools（平台工具集 **v145**）、Windows SDK 10.0、C++20。
 
 ```powershell
-& 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\amd64\MSBuild.exe' `
-  'D:\开发区\Responder by STA.slnx' /p:Configuration=Release /p:Platform=x64 /m
+# 在 Developer Command Prompt for VS / VsDevCmd.bat (-arch=amd64) 环境中，从仓库根目录执行：
+msbuild "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m
 ```
 
-- `Server\build_updater.exe` 是**编译期预构建工具**（编译时把 `build.h` 版本号 +1），
-  必须存在才能编译，但不参与运行。
-- 程序为 Windows 桌面子系统：图形模式下不创建控制台窗口；`--console` 模式会优先附着父控制台（无父控制台时新建控制台窗口）并同步输出运行日志。
+- `Server\build_updater.exe` 是**编译期预构建工具**（由 `Server\build_updater.cpp` 编译，已在 [CMakeLists.txt](CMakeLists.txt) 中纳管并以 `/W4 /WX` 测试，支持 `--dir <目录>`；无 `/p:PreBuildEventUseInBuild=false` 时会把 `Server\build.h` 版本号 +1）；日常手工/CI 构建请附带 `/p:PreBuildEventUseInBuild=false` 以保持版本号稳定。
+- 程序为 Windows 桌面子系统：支持命令行参数 `--port <N>`（或 `-p <N>`）指定监听端口（默认 `8087`）及 `--console` 控制台模式；图形模式下不创建控制台窗口，`--console` 模式优先附着父控制台（无父控制台时新建控制台窗口）并在终端输出首次登录 PIN（明文 PIN 不会写入 `server.log`）。
+- 桌面端与认证管理：桌面端支持「重置 PIN」与「从备份恢复」题库（`data/problems_backup/` 与最多 10 份 `data/problems_backups/` 快照）；Web 端支持 `POST /logout` 与 `POST /logout_all` 强制注销全部会话。
+- **局域网传输说明**：服务端面向局域网现场直连提供 HTTP 服务，会话 Cookie 为 `HttpOnly; SameSite=Lax`（未设置 `Secure` 以兼容纯 HTTP 浏览器）；若在跨网段或不可信网络环境部署，请前置 IIS/Nginx/Caddy 等反向代理终结 TLS。
 - 产物默认动态链接 VC++ 运行库：**目标机若没装过 Visual Studio，需先安装
-  Microsoft Visual C++ 2015-2022 Redistributable (x64)**，否则会提示缺少
+  Microsoft Visual C++ Redistributable (x64)**，否则会提示缺少
   `MSVCP140.dll` / `VCRUNTIME140.dll`。
 
-> 面向开发者的完整说明（架构、接口、数据格式、已知问题、运维手册）见
-> [`开发者交接文档.md`](开发者交接文档.md)。
+## 自动化测试
+
+环境：CMake 3.20+、Node.js（默认通过 `RESPONDER_REQUIRE_NODE_TESTS=ON` 强制要求）。
+
+```powershell
+cmake -B build_cmake -S .
+cmake --build build_cmake --config Release
+ctest --test-dir build_cmake --output-on-failure -C Release
+```
+
+- `cpp_regression_tests`（37 组）：覆盖安全认证/会话(12h TTL+24h 上限)/CSRF/去全局死锁限流/全方法 Pre-Routing 门禁与 503 过载保护、网络端口绑定恢复、严格题库解析与多代恢复、并发比赛列表与持久化、真暂停与抽题幂等、`session` 回滚以及 10 条 JSON API 契约与日志轮转。
+- `js_display_flow_tests`（17 组）：校验 `assets/templates/competition_display.html` 与大屏 6+1 JS 模块流程（401/403 恢复、轮答/抢答、确认计分、单飞锁/超时取消、键盘过滤、deadline 倒计时）及表单动态增删队伍。
+- `build_updater_tests`：在 `/W4 /WX` 下编译 `Server/build_updater.cpp` 并测试有效版本号自增及损坏输入原子不覆写。
+
+> 面向开发者的架构说明、重构变更、接口契约与最新验证记录见
+> [`HANDOFF.md`](HANDOFF.md)（Build 526 早期历史基线归档见 [`开发者交接文档.md`](开发者交接文档.md)）。
 
 ## 打包部署
 
-完成 Release x64 编译后，在仓库根目录运行 `./publish.ps1`。脚本检查本地资源引用和 12 MB 体积上限，生成 `Responder-x64.zip`。解压后保留 `Server.exe` 与 `assets` 的相对位置即可启动。
+完成 Release x64 编译并把 `x64\Release\Server.exe` 复制到根目录后，运行 `./publish.ps1`。脚本检查 `assets/` 静态资源引用完整性与 12 MB 体积上限，生成 `Responder-x64.zip`。解压后保留 `Server.exe` 与 `assets` 的相对位置即可启动，支持 `./tests/smoke_test.ps1 -ExePath .\Server.exe -Port 18087` 指定自定义端口验收。
 
 ## 源码结构（关键文件）
 
 | 文件 | 职责 |
 |---|---|
-| `main.cpp` | 入口：切换工作目录、初始化日志、按参数进 GUI 或命令行模式 |
-| `gui.cpp` | Win32 桌面窗口：上线/下线控制、题库管理按钮、日志显示 |
-| `logging.h/.cpp` | 全局日志：接管 `std::cout`，同时写入 `server.log` 与窗口 |
-| `server_core.h` / `Server.cpp` | HTTP 服务核心：路由注册、题库加载、启动/停止/状态查询 |
-| `problem_pages.cpp` | 网页版题库管理页（浏览器内的同一套功能） |
-| `responder_*.{h,cpp}` | 页面框架、请求基类、比赛与题目模型 |
-| `httplib.h` / `json.hpp` | 第三方单头库 |
+| `Server/main.cpp` | 入口：切换工作目录、解析 `--console`/`--port`(`-p`)、初始化日志并按模式启动 |
+| `Server/gui_main.cpp` / `gui_theme.cpp` / `gui_controls.cpp` / `question_dialog.cpp` | Win32 桌面控制台（含「重置 PIN」与「从备份恢复」）、主题、自绘控件与单题增改弹窗 |
+| `Server/logging.h/.cpp` | 全局日志：接管 `std::cout`/`std::cerr`，写入带时间戳与 CR/LF 过滤的 `server.log`（10 MB × 3 轮转）与循环缓冲；`write_console_only` 仅写终端不落盘 |
+| `Server/server_core.h` / `Server/Server.cpp` | HTTP 服务核心：路由注册、动态 `--port` 绑定、`SO_EXCLUSIVEADDRUSE` 与启动恢复清理 |
+| `Server/template_engine.h/.cpp` | 外置 HTML 模板引擎（路径归一化与多级向上探测、单遍 `{{KEY}}` 替换） |
+| `Server/problem_bank_service.h/.cpp` | 纯内存题库操作（`bank_ops`）与统一题库服务（`ProblemBankService`，含暂存预校验发布与 10 代备份/恢复） |
+| `Server/competition_scoring.h/.cpp` | 比赛成绩流解析与排名计算（`-1` 淘汰哨兵） |
+| `Server/main_pages.cpp` / `problem_pages.cpp` / `competition_pages.cpp` | 控制台主页、网页题库管理（含 `action=restore` / `release_orphaned`）、比赛全流程与 JSON API（含 `/logout_all` 与 `draw_token` 幂等） |
+| `Server/responder_*.{h,cpp}` | 请求上下文、鉴权会话（24h 上限 + IP 退避 + 全方法 Pre-Routing + 安全头）、模板基类、比赛与题目模型 |
+| `Server/build_updater.cpp` | 编译期 `build.h` 版本自增工具（支持 `--dir`、原子写入校验并受 `build_updater_tests` 覆盖） |
+| `Server/httplib.h` / `Server/json.hpp` | 第三方单头库 |
 

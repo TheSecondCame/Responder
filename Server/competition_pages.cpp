@@ -155,16 +155,36 @@ namespace
 		const std::string& cancel_href, const std::string& submit_label)
 	{
 		std::string team_rows;
+		size_t initial_team_count = 0;
+		auto append_team_row = [&](size_t idx_num, const std::string& name_val, char key_char) {
+			const std::string idx = std::to_string(idx_num);
+			team_rows += "\n<tr><td><b>" + idx + "</b></td><td>\n"
+				"<input type=\"text\" name=\"teamName" + idx + "\" class=\"form-control form-control-sm\" placeholder=\"请输入第 " + idx + " 个队伍名称\" value=\""
+				+ html_escape(name_val) + "\" autocomplete=\"off\" required>\n"
+				"</td><td><kbd class=\"r-kbd\">" + std::string(1, key_char) + "</kbd></td>"
+				"<td class=\"text-end\"><button type=\"button\" class=\"btn btn-outline-danger btn-sm remove-team-btn\" aria-label=\"删除第 " + idx + " 队\"><i class=\"bi bi-trash\"></i></button></td></tr>";
+		};
 		if (existing != nullptr)
 		{
+			initial_team_count = existing->teams.size();
 			for (size_t i = 1; i <= existing->teams.size(); ++i)
-			{
-				const std::string idx = std::to_string(i);
-				team_rows += "\n<tr><td><b>" + idx + "</b></td><td>\n"
-					"<input type=\"text\" name=\"teamName" + idx + "\" class=\"form-control form-control-sm\" placeholder=\"请输入第 " + idx + " 个队伍名称\" value=\""
-					+ html_escape(existing->teams[i - 1].first) + "\" autocomplete=\"off\" required>\n"
-					"</td><td><kbd class=\"r-kbd\">" + std::string(1, existing->teams[i - 1].second) + "</kbd></td></tr>";
-			}
+				append_team_row(i, existing->teams[i - 1].first, existing->teams[i - 1].second);
+		}
+		else
+		{
+			initial_team_count = 2;
+			append_team_row(1, "", 'A');
+			append_team_row(2, "", 'B');
+		}
+
+		int choice_avail = 0;
+		int completion_avail = 0;
+		int info_avail = 0;
+		{
+			std::lock_guard<std::mutex> bank_lock(problem_bank_mutex);
+			choice_avail = problem_list::count_unused(pl.choice_problems);
+			completion_avail = problem_list::count_unused(pl.completion_problems);
+			info_avail = problem_list::count_unused(pl.info_problems);
 		}
 
 		return render_template("competition_form.html", {
@@ -172,12 +192,12 @@ namespace
 			{ "NAME_VALUE", existing ? html_escape(existing->name) : "" },
 			{ "DESC_VALUE", existing ? html_escape(existing->description) : "" },
 			{ "TEAM_ROWS", team_rows },
-			{ "INITIAL_TEAM_COUNT", std::to_string(existing ? existing->teams.size() : 0) },
-			{ "CHOICE_AVAILABLE", std::to_string(problem_list::count_unused(pl.choice_problems)) },
+			{ "INITIAL_TEAM_COUNT", std::to_string(initial_team_count) },
+			{ "CHOICE_AVAILABLE", std::to_string(choice_avail) },
 			{ "CHOICE_COUNT", std::to_string(existing ? existing->choice_count : 0) },
-			{ "COMPLETION_AVAILABLE", std::to_string(problem_list::count_unused(pl.completion_problems)) },
+			{ "COMPLETION_AVAILABLE", std::to_string(completion_avail) },
 			{ "COMPLETION_COUNT", std::to_string(existing ? existing->completion_count : 0) },
-			{ "INFO_AVAILABLE", std::to_string(problem_list::count_unused(pl.info_problems)) },
+			{ "INFO_AVAILABLE", std::to_string(info_avail) },
 			{ "INFO_COUNT", std::to_string(existing ? existing->info_count : 0) },
 			{ "CANCEL_HREF", html_escape(cancel_href) },
 			{ "SUBMIT_LABEL", html_escape(submit_label) },
@@ -190,11 +210,108 @@ namespace
 		std::string guid;
 		competition comp;
 		std::unique_lock<std::mutex> bank_lock;
+		std::shared_ptr<std::mutex> comp_mutex;
 		std::unique_lock<std::mutex> comp_lock;
 	};
 
+	bool competition_exists_on_disk(const std::string& guid)
+	{
+		return file_exists_utf8("data/competitions/" + guid + "/competition.json");
+	}
+
+	bool competition_is_known_or_on_disk(const std::string& guid)
+	{
+		if (competition_exists_on_disk(guid) || dir_exists_utf8("data/competitions/" + guid))
+			return true;
+		const std::string target_upper = normalize_competition_guid(guid);
+		const auto comlist = load_competition_list("data/competitions/list.json");
+		for (const auto& item : comlist)
+		{
+			if (normalize_competition_guid(item) == target_upper)
+				return true;
+		}
+		return false;
+	}
+
+	bool validate_competition_text_fields(const std::string& name, const std::string& desc, std::string& err_msg)
+	{
+		if (name.empty() || name.size() > 512 || !is_valid_utf8(name))
+		{
+			err_msg = "比赛名称不能为空、不能超过 512 字节且必须为有效 UTF-8 文本。";
+			return false;
+		}
+		if (desc.size() > 4096 || !is_valid_utf8(desc))
+		{
+			err_msg = "比赛简介长度不能超过 4096 字节且必须为有效 UTF-8 文本。";
+			return false;
+		}
+		return true;
+	}
+
+	bool competition_owns_problem(const competition& c, int type, int id)
+	{
+		if (id <= 0)
+			return false;
+		auto contains_id = [id](const auto& vec) {
+			for (const auto& entry : vec)
+			{
+				if (entry.first.id == id)
+					return true;
+			}
+			return false;
+		};
+		switch (type)
+		{
+		case 0: return contains_id(c.problems.choice_problems);
+		case 1: return contains_id(c.problems.completion_problems);
+		case 2: return contains_id(c.problems.info_problems);
+		default: return false;
+		}
+	}
+
+	bool parse_team_names(const request_context& ctx, std::vector<std::pair<std::string, char>>& out_teams, std::string& err_msg)
+	{
+		out_teams.clear();
+		int max_index = 0;
+		int found_count = 0;
+		for (const auto& param : ctx.params)
+		{
+			if (param.first.rfind("teamName", 0) == 0)
+			{
+				const std::string suffix = param.first.substr(8);
+				int idx = 0;
+				if (!try_parse_int(suffix, idx) || idx < 1 || idx > 4)
+				{
+					err_msg = "参赛队伍数量必须在 2–4 队之间且队伍字段名须合法。";
+					return false;
+				}
+				if (idx > max_index)
+					max_index = idx;
+				++found_count;
+			}
+		}
+		if (max_index < 2 || max_index > 4 || found_count != max_index)
+		{
+			err_msg = "参赛队伍数量必须在 2–4 队之间且队伍编号须从 1 起连续。";
+			return false;
+		}
+
+		for (int i = 1; i <= max_index; ++i)
+		{
+			const std::string team_name = ctx.get_param("teamName" + std::to_string(i));
+			if (team_name.empty() || team_name.size() > 256 || !is_valid_utf8(team_name))
+			{
+				err_msg = "参赛队伍名称不能为空、不能超过 256 字节且必须为有效 UTF-8 文本。";
+				return false;
+			}
+			const char key = static_cast<char>('A' + (i - 1));
+			out_teams.emplace_back(team_name, key);
+		}
+		return true;
+	}
+
 	bool acquire_competition_for_api(const request_context& ctx, const char* endpoint, bool lock_bank,
-		ApiCompetitionContext& out, http_response_data& err_resp)
+		ApiCompetitionContext& out, http_response_data& err_resp, bool allow_corrupt = false)
 	{
 		if (!ctx.has_param("guid"))
 		{
@@ -202,23 +319,37 @@ namespace
 			err_resp = make_json_error("guid not found", 400);
 			return false;
 		}
-		out.guid = ctx.get_param("guid");
-		if (!is_valid_competition_guid(out.guid))
+		const std::string raw_guid = ctx.get_param("guid");
+		if (!is_valid_competition_guid(raw_guid))
 		{
-			std::cout << "[WARN] POST " << endpoint << " invalid guid: " << out.guid << std::endl;
+			std::cout << "[WARN] POST " << endpoint << " invalid guid: " << raw_guid << std::endl;
 			err_resp = make_json_error("invalid guid", 400);
+			return false;
+		}
+		out.guid = normalize_competition_guid(raw_guid);
+
+		const bool found = allow_corrupt
+			? competition_is_known_or_on_disk(out.guid)
+			: competition_exists_on_disk(out.guid);
+		if (!found)
+		{
+			std::cout << "[WARN] POST " << endpoint << " competition not found: guid=" << out.guid << std::endl;
+			err_resp = make_json_error("guid not existed", 404);
 			return false;
 		}
 
 		// Lock order must always acquire problem_bank_mutex before competition mutex.
 		if (lock_bank)
 			out.bank_lock = std::unique_lock<std::mutex>(problem_bank_mutex);
-		auto comp_mutex = get_competition_mutex(out.guid);
-		out.comp_lock = std::unique_lock<std::mutex>(*comp_mutex);
+		out.comp_mutex = get_competition_mutex(out.guid);
+		out.comp_lock = std::unique_lock<std::mutex>(*out.comp_mutex);
 
-		out.comp.load(out.guid);
-		if (out.comp.teams.empty())
+		out.comp.load(out.guid, lock_bank);
+		if (!allow_corrupt && out.comp.teams.empty())
 		{
+			out.comp_lock.unlock();
+			out.comp_mutex.reset();
+			remove_competition_mutex(out.guid);
 			std::cout << "[WARN] POST " << endpoint << " competition not found: guid=" << out.guid << std::endl;
 			err_resp = make_json_error("guid not existed", 404);
 			return false;
@@ -238,7 +369,6 @@ void new_competition_page::init()
 }
 void new_competition_page::generate_page(const request_context&, page_context& page)
 {
-	std::lock_guard bank_lock(problem_bank_mutex);
 	page.content = render_competition_form(
 		"在此处填写比赛名称与简介。",
 		nullptr,
@@ -254,47 +384,54 @@ void new_competition_handler::init()
 }
 std::string new_competition_handler::generate_response(const request_context& ctx)
 {
-    int teamCount = 0;
-    for (const auto& param : ctx.params)
-        if (param.first.substr(0, 8) == "teamName")
-            teamCount++;
-
     const std::string name = ctx.get_param("name");
+    const std::string description = ctx.get_param("description");
     int choice_count = 0, completion_count = 0, info_count = 0;
-    if (name.empty() || teamCount < 2 || teamCount > 4
+    std::string text_err;
+    if (!validate_competition_text_fields(name, description, text_err)
         || !parse_int_in_range(ctx, "choiceCount", 0, 100000, choice_count)
         || !parse_int_in_range(ctx, "completionCount", 0, 100000, completion_count)
         || !parse_int_in_range(ctx, "infoCount", 0, 100000, info_count))
     {
-        std::cout << "[WARN] Rejected new competition submission: invalid parameters (name=\"" << name
-            << "\", teamCount=" << teamCount << ")" << std::endl;
-        return render_error_page_html("创建比赛失败", "比赛名称、参赛队伍数量（2–4 队）或题目数量参数无效，请返回重试。", "/main/competition/new", "返回新建比赛");
+        std::cout << "[WARN] Rejected new competition submission: invalid parameters" << std::endl;
+        return render_error_page_html("创建比赛失败",
+            text_err.empty() ? "比赛名称或题目数量参数无效，请返回重试。" : text_err,
+            "/main/competition/new", "返回新建比赛");
+    }
+
+    std::vector<std::pair<std::string, char>> teams;
+    std::string team_err;
+    if (!parse_team_names(ctx, teams, team_err))
+    {
+        std::cout << "[WARN] Rejected new competition submission: invalid teams" << std::endl;
+        return render_error_page_html("创建比赛失败", team_err, "/main/competition/new", "返回新建比赛");
     }
 
     competition c;
-	c.guid = competition::generate_guid();
+	c.guid = normalize_competition_guid(competition::generate_guid());
     c.name = name;
-	c.description = ctx.get_param("description");
+	c.description = description;
 	c.choice_count = choice_count;
 	c.completion_count = completion_count;
 	c.info_count = info_count;
 	c.competition_status = competition::NOT_STARTED;
-	for (int i = 1; i <= teamCount; i++)
-    {
-        std::string teamName = ctx.get_param("teamName" + std::to_string(i));
-        if (teamName.empty())
-        {
-            std::cout << "[WARN] Rejected new competition submission: empty teamName" << i << std::endl;
-            return render_error_page_html("创建比赛失败", "参赛队伍名称不能为空，请返回检查后重试。", "/main/competition/new", "返回新建比赛");
-        }
-        char key = 64 + i; // 从 A 开始绑定按键
-        c.teams.push_back(std::make_pair(teamName, key));
-    }
-    c.save();
+	c.teams = std::move(teams);
 
-    auto comlist = load_competition_list("data/competitions/list.json");
-	comlist.push_back(c.guid);
-	save_competition_list("data/competitions/list.json", comlist);
+    if (!c.save(true))
+    {
+        RemoveDir(("data/competitions/" + c.guid).c_str());
+        std::cout << "[ERROR] Failed to persist new competition guid=" << c.guid << std::endl;
+        return render_error_page_html("创建比赛失败", "保存比赛数据失败，请检查输入内容及磁盘权限后重试。", "/main/competition/new", "返回新建比赛");
+    }
+
+    if (!update_competition_list("data/competitions/list.json", [&](std::vector<std::string>& comlist) {
+        comlist.push_back(c.guid);
+    }))
+    {
+        RemoveDir(("data/competitions/" + c.guid).c_str());
+        std::cout << "[ERROR] Failed to update competition list for guid=" << c.guid << std::endl;
+        return render_error_page_html("创建比赛失败", "写入比赛列表失败，请检查磁盘空间及文件权限后重试。", "/main/competition/new", "返回新建比赛");
+    }
 
     std::cout << "Created competition: guid=" << c.guid << " (" << c.name << "), status="
         << competition_status_name(c.competition_status) << std::endl;
@@ -312,26 +449,38 @@ void competition_edit_page::init()
 }
 void competition_edit_page::generate_page(const request_context& ctx, page_context& page)
 {
-	std::lock_guard bank_lock(problem_bank_mutex);
     if (!ctx.has_param("guid"))
     {
         std::cout << "[WARN] GET /main/competition/edit missing guid" << std::endl;
         render_error(page, "缺少比赛 ID", "请求缺少 guid 参数，无法打开编辑页面。", 400);
         return;
     }
-    const std::string guid = ctx.get_param("guid");
-    if (!is_valid_competition_guid(guid))
+    const std::string raw_guid = ctx.get_param("guid");
+    if (!is_valid_competition_guid(raw_guid))
     {
-        std::cout << "[WARN] GET /main/competition/edit invalid guid: " << guid << std::endl;
+        std::cout << "[WARN] GET /main/competition/edit invalid guid: " << raw_guid << std::endl;
         render_error(page, "无效的比赛 ID", "比赛 ID 格式不合法。", 400);
         return;
     }
+    const std::string guid = normalize_competition_guid(raw_guid);
+    if (!competition_exists_on_disk(guid))
+    {
+        std::cout << "[WARN] GET /main/competition/edit competition not found: guid=" << guid << std::endl;
+        render_error(page, "比赛不存在", "找不到对应的比赛记录（guid=" + guid + "）。", 404);
+        return;
+    }
+
+    auto comp_mutex = get_competition_mutex(guid);
+    std::unique_lock<std::mutex> comp_lock(*comp_mutex);
 
     competition c;
-    c.load(guid);
+    c.load(guid, false);
 
     if (c.teams.size() == 0)
     {
+        comp_lock.unlock();
+        comp_mutex.reset();
+        remove_competition_mutex(guid);
         std::cout << "[WARN] GET /main/competition/edit competition not found: guid=" << guid << std::endl;
         render_error(page, "比赛不存在", "找不到对应的比赛记录（guid=" + guid + "）。", 404);
         return;
@@ -349,6 +498,7 @@ void competition_edit_page::generate_page(const request_context& ctx, page_conte
     page.browser_title = html_escape(c.name) + " - 编辑比赛 - Responder";
     page.breadcrumb = R"(<li><a href="/main">主页</a></li><li><a href="/main/competition/detail?guid=)" + html_escape(c.guid) + R"(">)" + html_escape(c.name) + R"(</a></li><li>编辑比赛</li>)";
     page.page_title = "<b>" + html_escape(c.name) + "</b> - 编辑比赛";
+    comp_lock.unlock();
 
     page.content = render_competition_form(
         "在此处修改比赛名称与简介。",
@@ -370,21 +520,30 @@ std::string competition_edit_handler::generate_response(const request_context& c
         std::cout << "[WARN] POST /main/competition/edit missing guid" << std::endl;
         return render_error_page_html("缺少比赛 ID", "请求缺少 guid 参数，无法保存修改。");
     }
-    const std::string guid = ctx.get_param("guid");
-    if (!is_valid_competition_guid(guid))
+    const std::string raw_guid = ctx.get_param("guid");
+    if (!is_valid_competition_guid(raw_guid))
     {
-        std::cout << "[WARN] POST /main/competition/edit invalid guid: " << guid << std::endl;
+        std::cout << "[WARN] POST /main/competition/edit invalid guid: " << raw_guid << std::endl;
         return render_error_page_html("无效的比赛 ID", "比赛 ID 格式不合法。");
+    }
+    const std::string guid = normalize_competition_guid(raw_guid);
+    if (!competition_exists_on_disk(guid))
+    {
+        std::cout << "[WARN] POST /main/competition/edit competition not found: guid=" << guid << std::endl;
+        return render_error_page_html("比赛不存在", "找不到对应的比赛记录（guid=" + guid + "）。");
     }
 
     auto comp_mutex = get_competition_mutex(guid);
-    std::lock_guard<std::mutex> comp_lock(*comp_mutex);
+    std::unique_lock<std::mutex> comp_lock(*comp_mutex);
 
     competition c;
-    c.load(guid);
+    c.load(guid, false);
 
     if (c.teams.size() == 0)
     {
+        comp_lock.unlock();
+        comp_mutex.reset();
+        remove_competition_mutex(guid);
         std::cout << "[WARN] POST /main/competition/edit competition not found: guid=" << guid << std::endl;
         return render_error_page_html("比赛不存在", "找不到对应的比赛记录（guid=" + guid + "）。");
     }
@@ -397,44 +556,42 @@ std::string competition_edit_handler::generate_response(const request_context& c
             "/main/competition/detail?guid=" + guid, "返回比赛详情");
     }
 
-    int teamCount = 0;
-    for (const auto& param : ctx.params)
-        if (param.first.substr(0, 8) == "teamName")
-            teamCount++;
-
     const std::string name = ctx.get_param("name");
+    const std::string description = ctx.get_param("description");
     int choice_count = 0, completion_count = 0, info_count = 0;
-    if (name.empty() || teamCount < 2 || teamCount > 4
+    std::string text_err;
+    if (!validate_competition_text_fields(name, description, text_err)
         || !parse_int_in_range(ctx, "choiceCount", 0, 100000, choice_count)
         || !parse_int_in_range(ctx, "completionCount", 0, 100000, completion_count)
         || !parse_int_in_range(ctx, "infoCount", 0, 100000, info_count))
     {
         std::cout << "[WARN] POST /main/competition/edit invalid params: guid=" << guid << std::endl;
-        return render_error_page_html("保存修改失败", "比赛名称、参赛队伍数量（2–4 队）或题目数量参数无效，请返回重试。",
+        return render_error_page_html("保存修改失败",
+            text_err.empty() ? "比赛名称或题目数量参数无效，请返回重试。" : text_err,
             "/main/competition/edit?guid=" + guid, "返回编辑比赛");
     }
 
     std::vector<std::pair<std::string, char>> next_teams;
-    for (int i = 1; i <= teamCount; i++)
+    std::string team_err;
+    if (!parse_team_names(ctx, next_teams, team_err))
     {
-        std::string teamName = ctx.get_param("teamName" + std::to_string(i));
-        if (teamName.empty())
-        {
-            std::cout << "[WARN] POST /main/competition/edit empty teamName" << i << ": guid=" << guid << std::endl;
-            return render_error_page_html("保存修改失败", "参赛队伍名称不能为空。",
-                "/main/competition/edit?guid=" + guid, "返回编辑比赛");
-        }
-        char key = 64 + i; // 从 A 开始绑定按键
-        next_teams.push_back(std::make_pair(teamName, key));
+        std::cout << "[WARN] POST /main/competition/edit invalid teams: guid=" << guid << std::endl;
+        return render_error_page_html("保存修改失败", team_err,
+            "/main/competition/edit?guid=" + guid, "返回编辑比赛");
     }
 
     c.name = name;
-    c.description = ctx.get_param("description");
+    c.description = description;
     c.choice_count = choice_count;
     c.completion_count = completion_count;
     c.info_count = info_count;
     c.teams = std::move(next_teams);
-    c.save();
+    if (!c.save(false))
+    {
+        std::cout << "[ERROR] POST /main/competition/edit failed to save: guid=" << guid << std::endl;
+        return render_error_page_html("保存修改失败", "保存比赛数据失败，请检查输入字符或磁盘权限后重试。",
+            "/main/competition/edit?guid=" + guid, "返回编辑比赛");
+    }
 
     return R"(
 <script> window.location.href = "/main/competition/detail?guid=)" + c.guid + R"("; </script>
@@ -450,17 +607,8 @@ void competition_delete_handler::init()
 }
 http_response_data competition_delete_handler::generate_http_response(const request_context& ctx)
 {
-    ApiCompetitionContext api;
-    http_response_data err_resp;
-    if (!acquire_competition_for_api(ctx, "/main/competition/delete", true, api, err_resp))
-        return err_resp;
-
-    competition& c = api.comp;
-    if (c.competition_status == competition::status::ONGOING)
-    {
-        std::cout << "[WARN] POST /main/competition/delete rejected for ongoing competition: guid=" << api.guid << std::endl;
-        return make_json_error("competition is ongoing", 409);
-    }
+    const std::string ac = ctx.get_param("allow_corrupt");
+    const bool allow_corrupt = (ac == "1" || ac == "true" || ac == "True");
 
     bool return_problems = true;
     if (ctx.has_param("return_problems"))
@@ -468,6 +616,67 @@ http_response_data competition_delete_handler::generate_http_response(const requ
         const std::string rp = ctx.get_param("return_problems");
         if (rp == "0" || rp == "false" || rp == "False")
             return_problems = false;
+    }
+    if (allow_corrupt && return_problems)
+        return make_json_error("allow_corrupt requires return_problems=0", 400);
+
+    ApiCompetitionContext api;
+    http_response_data err_resp;
+    if (!acquire_competition_for_api(ctx, "/main/competition/delete", return_problems, api, err_resp, allow_corrupt))
+        return err_resp;
+
+    competition& c = api.comp;
+    if ((!allow_corrupt || !c.teams.empty()) && c.competition_status == competition::status::ONGOING)
+    {
+        std::cout << "[WARN] POST /main/competition/delete rejected for ongoing competition: guid=" << api.guid << std::endl;
+        return make_json_error("competition is ongoing", 409);
+    }
+
+    const std::string target_guid = c.guid.empty() ? api.guid : c.guid;
+    const std::string comp_dir = "data/competitions/" + target_guid;
+    const std::string probs_file = comp_dir + "/problems.json";
+    if (return_problems && file_exists_utf8(probs_file) && !c.problems_loaded)
+    {
+        std::cout << "[ERROR] POST /main/competition/delete failed to load problems for guid=" << api.guid << std::endl;
+        return make_json_error("failed to load competition problems", 500);
+    }
+
+    const std::string staging_dir = "data/competitions/.deleting_" + target_guid;
+    const bool has_comp_dir = path_exists_utf8(comp_dir);
+    if (has_comp_dir)
+    {
+        if (path_exists_utf8(staging_dir))
+            RemoveDir(staging_dir.c_str());
+        if (!move_file_replace_utf8(comp_dir, staging_dir, 0))
+        {
+            std::cout << "[ERROR] Failed to stage competition directory for deletion: " << comp_dir << std::endl;
+            return make_json_error("failed to delete competition directory", 500);
+        }
+    }
+
+    const std::string target_upper = normalize_competition_guid(target_guid);
+    bool removed_from_list = false;
+    if (!update_competition_list("data/competitions/list.json", [&](std::vector<std::string>& comlist) {
+        const size_t before_sz = comlist.size();
+        comlist.erase(
+            std::remove_if(comlist.begin(), comlist.end(), [&](const std::string& item) {
+                return normalize_competition_guid(item) == target_upper;
+            }),
+            comlist.end());
+        removed_from_list = (comlist.size() != before_sz);
+    }))
+    {
+        bool rollback_failed = false;
+        if (has_comp_dir && !move_file_replace_utf8(staging_dir, comp_dir, 0))
+        {
+            rollback_failed = true;
+            std::cout << "[CRITICAL] Failed to roll back deletion staging directory "
+                << staging_dir << " -> " << comp_dir << std::endl;
+        }
+        std::cout << "[ERROR] Failed to remove guid from competition list: guid=" << target_guid << std::endl;
+        return make_json_error(
+            rollback_failed ? "failed to update competition list (rollback failed; check staging dir)" : "failed to update competition list",
+            500);
     }
 
     size_t restored_count = 0;
@@ -479,27 +688,41 @@ http_response_data competition_delete_handler::generate_http_response(const requ
         }
         catch (const std::exception& e)
         {
+            if (removed_from_list)
+            {
+                update_competition_list("data/competitions/list.json", [&](std::vector<std::string>& comlist) {
+                    comlist.push_back(target_guid);
+                });
+            }
+            bool rollback_failed = false;
+            if (has_comp_dir && !move_file_replace_utf8(staging_dir, comp_dir, 0))
+            {
+                rollback_failed = true;
+                std::cout << "[CRITICAL] Failed to roll back deletion staging directory "
+                    << staging_dir << " -> " << comp_dir << std::endl;
+            }
             std::cout << "[ERROR] Failed to return problems to bank while deleting competition guid="
                 << api.guid << ": " << e.what() << std::endl;
-            return make_json_error("failed to return problems", 500);
+            return make_json_error(
+                rollback_failed ? "failed to return problems (rollback failed; check staging dir)" : "failed to return problems",
+                500);
         }
     }
 
-    competition_session::clear(c.guid);
-    RemoveDir(("data/competitions/" + c.guid).c_str());
+    const std::string deleted_guid = target_guid;
+    const std::string deleted_name = c.name;
+    api.comp_lock.unlock();
+    api.comp_mutex.reset();
+    if (api.bank_lock.owns_lock())
+        api.bank_lock.unlock();
+    remove_competition_mutex(deleted_guid);
 
-	auto comlist = load_competition_list("data/competitions/list.json");
-    for (auto it = comlist.begin(); it != comlist.end(); it++)
+    if (has_comp_dir && !RemoveDir(staging_dir.c_str()) && path_exists_utf8(staging_dir))
     {
-        if (*it == c.guid)
-        {
-            comlist.erase(it);
-            break;
-        }
-	}
-	save_competition_list("data/competitions/list.json", comlist);
+        std::cout << "[WARN] Failed to clean staging directory after competition deletion: " << staging_dir << std::endl;
+    }
 
-    std::cout << "Deleted competition: guid=" << c.guid << " (" << c.name << "), return_problems="
+    std::cout << "Deleted competition: guid=" << deleted_guid << " (" << deleted_name << "), return_problems="
         << (return_problems ? "true" : "false") << ", restored_count=" << restored_count << std::endl;
 
     return make_json_ok({ { "restored_count", restored_count } });
@@ -513,28 +736,59 @@ void competition_detail_page::init()
 }
 void competition_detail_page::generate_page(const request_context& ctx, page_context& page)
 {
-	std::lock_guard bank_lock(problem_bank_mutex);
     if (!ctx.has_param("guid"))
     {
         std::cout << "[WARN] GET /main/competition/detail missing guid" << std::endl;
         render_error(page, "缺少比赛 ID", "请求缺少 guid 参数，无法查看比赛详情。", 400);
         return;
     }
-    const std::string guid = ctx.get_param("guid");
-    if (!is_valid_competition_guid(guid))
+    const std::string raw_guid = ctx.get_param("guid");
+    if (!is_valid_competition_guid(raw_guid))
     {
-        std::cout << "[WARN] GET /main/competition/detail invalid guid: " << guid << std::endl;
+        std::cout << "[WARN] GET /main/competition/detail invalid guid: " << raw_guid << std::endl;
         render_error(page, "无效的比赛 ID", "比赛 ID 格式不合法。", 400);
         return;
     }
-
-    competition c;
-    c.load(guid);
-
-    if (c.teams.size() == 0)
+    const std::string guid = normalize_competition_guid(raw_guid);
+    if (!competition_is_known_or_on_disk(guid))
     {
         std::cout << "[WARN] GET /main/competition/detail competition not found: guid=" << guid << std::endl;
         render_error(page, "比赛不存在", "找不到对应的比赛记录（guid=" + guid + "）。", 404);
+        return;
+    }
+
+    auto comp_mutex = get_competition_mutex(guid);
+    std::unique_lock<std::mutex> comp_lock(*comp_mutex);
+
+    competition c;
+    c.load(guid);
+    comp_lock.unlock();
+
+    if (!competition_exists_on_disk(guid) || c.teams.size() == 0)
+    {
+        comp_mutex.reset();
+        remove_competition_mutex(guid);
+        std::cout << "[WARN] GET /main/competition/detail corrupted or incomplete competition: guid=" << guid << std::endl;
+        const std::string display_name = c.name.empty() ? ("损坏记录 (" + guid + ")") : (c.name + " (损坏)");
+        page.browser_title = html_escape(display_name) + " - 损坏修复 - Responder";
+        page.breadcrumb = R"(<li><a href="/main">主页</a></li><li>损坏记录</li>)";
+        page.page_title = "<b>" + html_escape(display_name) + "</b> - 损坏修复";
+        page.content = render_template("competition_detail.html", {
+            { "COMP_NAME", html_escape(display_name) },
+            { "COMP_DESC", "该比赛记录缺少 competition.json 或文件损坏，无法正常使用。请使用右侧“强制清理损坏记录”将其移除（不退回题目）。" },
+            { "STATUS_BADGE", R"(<span class="badge text-bg-secondary">记录损坏</span>)" },
+            { "TEAM_ROWS", R"(<tr><td colspan="3" class="text-danger small">无法读取队伍列表</td></tr>)" },
+            { "PROBLEMS_TABLE", R"(<div class="alert alert-warning mb-0 small">比赛数据文件损坏，无法读取题目配置。</div>)" },
+            { "PRIMARY_ACTIONS", R"(<button class="btn btn-danger" type="button" onclick="ForceCleanupCorruptCompetition();"><i class="bi bi-trash"></i> 强制清理损坏记录</button><a class="btn btn-outline-secondary" href="/main"><i class="bi bi-arrow-left"></i> 返回主页</a>)" },
+            { "RESULT_SECTION", R"(<p class="text-secondary mb-0" style="font-size:14px;">无可用结果。</p>)" },
+            { "DRAWN_TOTAL", "0" },
+            { "DRAWN_CHOICE", "0" },
+            { "DRAWN_COMPLETION", "0" },
+            { "DRAWN_INFO", "0" },
+            { "DETAIL_GUID_JSON", safe_json_for_script(json(guid)) },
+            { "DETAIL_NAME_JSON", safe_json_for_script(json(display_name)) },
+            { "BUILD_VERSION", PROGRAM_BUILD_S }
+        });
         return;
     }
 
@@ -596,6 +850,16 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
     const size_t drawn_info = c.problems.info_problems.size();
     const size_t drawn_total = drawn_choice + drawn_completion + drawn_info;
 
+    int choice_avail = 0;
+    int completion_avail = 0;
+    int info_avail = 0;
+    {
+        std::lock_guard<std::mutex> bank_lock(problem_bank_mutex);
+        choice_avail = problem_list::count_unused(pl.choice_problems);
+        completion_avail = problem_list::count_unused(pl.completion_problems);
+        info_avail = problem_list::count_unused(pl.info_problems);
+    }
+
     problems = R"(
 				<table class="table table-hover">
           		<thead><tr>
@@ -608,19 +872,19 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
             	  <td>选择题</td>
             	  <td class="tabular-nums">)" + std::to_string(c.choice_count) + R"(</td>
             	  <td class="tabular-nums">)" + std::to_string(drawn_choice) + R"(</td>
-            	  <td class="tabular-nums">)" + std::to_string(problem_list::count_unused(pl.choice_problems)) + R"(</td>
+            	  <td class="tabular-nums">)" + std::to_string(choice_avail) + R"(</td>
           		</tr>
 				<tr>
             	  <td>填空题</td>
             	  <td class="tabular-nums">)" + std::to_string(c.completion_count) + R"(</td>
             	  <td class="tabular-nums">)" + std::to_string(drawn_completion) + R"(</td>
-            	  <td class="tabular-nums">)" + std::to_string(problem_list::count_unused(pl.completion_problems)) + R"(</td>
+            	  <td class="tabular-nums">)" + std::to_string(completion_avail) + R"(</td>
           		</tr>
 				<tr>
             	  <td>信息题</td>
             	  <td class="tabular-nums">)" + std::to_string(c.info_count) + R"(</td>
             	  <td class="tabular-nums">)" + std::to_string(drawn_info) + R"(</td>
-            	  <td class="tabular-nums">)" + std::to_string(problem_list::count_unused(pl.info_problems)) + R"(</td>
+            	  <td class="tabular-nums">)" + std::to_string(info_avail) + R"(</td>
           		</tr>
         		</tbody></table>
 )";
@@ -699,11 +963,18 @@ void competition_display_page::generate_page(const request_context& ctx, page_co
         render_error(page, "缺少比赛 ID", "请求缺少 guid 参数，无法打开比赛大屏。", 400);
         return;
     }
-    const std::string guid = ctx.get_param("guid");
-    if (!is_valid_competition_guid(guid))
+    const std::string raw_guid = ctx.get_param("guid");
+    if (!is_valid_competition_guid(raw_guid))
     {
-        std::cout << "[WARN] GET /main/competition/display invalid guid: " << guid << std::endl;
+        std::cout << "[WARN] GET /main/competition/display invalid guid: " << raw_guid << std::endl;
         render_error(page, "无效的比赛 ID", "比赛 ID 格式不合法。", 400);
+        return;
+    }
+    const std::string guid = normalize_competition_guid(raw_guid);
+    if (!competition_exists_on_disk(guid))
+    {
+        std::cout << "[WARN] GET /main/competition/display competition not found: guid=" << guid << std::endl;
+        render_error(page, "比赛不存在", "找不到对应的比赛记录（guid=" + guid + "）。", 404);
         return;
     }
 
@@ -714,12 +985,15 @@ void competition_display_page::generate_page(const request_context& ctx, page_co
     {
         std::lock_guard<std::mutex> bank_lock(problem_bank_mutex);
         auto comp_mutex = get_competition_mutex(guid);
-        std::lock_guard<std::mutex> comp_lock(*comp_mutex);
+        std::unique_lock<std::mutex> comp_lock(*comp_mutex);
 
-        c.load(guid);
+        c.load(guid, true);
 
         if (c.teams.size() == 0)
         {
+            comp_lock.unlock();
+            comp_mutex.reset();
+            remove_competition_mutex(guid);
             std::cout << "[WARN] GET /main/competition/display competition not found: guid=" << guid << std::endl;
             render_error(page, "比赛不存在", "找不到对应的比赛记录（guid=" + guid + "）。", 404);
             return;
@@ -736,7 +1010,8 @@ void competition_display_page::generate_page(const request_context& ctx, page_co
         }
 
         has_session = session.load(c.guid, c.teams.size());
-        if (has_session && session.current_id > 0 && session.current_type >= 0 && session.current_type <= 2)
+        if (has_session && session.current_id > 0 && session.current_type >= 0 && session.current_type <= 2
+            && competition_owns_problem(c, session.current_type, session.current_id))
         {
             lookup_and_render_problem(session.current_type, session.current_id, initial_problem_html);
         }
@@ -747,16 +1022,17 @@ void competition_display_page::generate_page(const request_context& ctx, page_co
     for (size_t i = 0; i < c.teams.size(); ++i)
     {
         const std::string id_str = std::to_string(i);
+        const std::string safe_team = html_escape(c.teams[i].first);
         const int score_val = (i < c.team_scores.size()) ? c.team_scores[i] : 0;
         team_score_rows +=
             "                <tr class=\"quiz-team-row\" data-team-row=\"" + id_str + "\">\n"
-            "                  <td class=\"quiz-team-name text-start\">" + html_escape(c.teams[i].first) + "</td>\n"
+            "                  <td class=\"quiz-team-name text-start\">" + safe_team + "</td>\n"
             "                  <td class=\"quiz-team-score text-center tabular-nums\" id=\"teamscore" + id_str + "\">" + std::to_string(score_val) + "</td>\n"
             "                  <td class=\"quiz-team-actions\">\n"
             "                    <div class=\"btn-group\">\n"
-            "                      <button class=\"btn btn-success btn-sm\" id=\"btn1" + id_str + "\" onclick=\"score_add(" + id_str + ") \"><i class=\"bi bi-plus-lg\"></i></button>\n"
-            "                      <button class=\"btn btn-danger btn-sm\" id=\"btn2" + id_str + "\" onclick=\"score_sub(" + id_str + ") \"><i class=\"bi bi-dash-lg\"></i></button>\n"
-            "                      <button class=\"btn btn-secondary btn-sm\" onclick=\"score_edit(" + id_str + ") \"><i class=\"bi bi-three-dots\"></i></button>\n"
+            "                      <button class=\"btn btn-success btn-sm\" id=\"btn1" + id_str + "\" onclick=\"score_add(" + id_str + ") \" aria-label=\"为 " + safe_team + " 加 1 分\"><i class=\"bi bi-plus-lg\"></i></button>\n"
+            "                      <button class=\"btn btn-danger btn-sm\" id=\"btn2" + id_str + "\" onclick=\"score_sub(" + id_str + ") \" aria-label=\"为 " + safe_team + " 减 1 分\"><i class=\"bi bi-dash-lg\"></i></button>\n"
+            "                      <button class=\"btn btn-secondary btn-sm\" id=\"btnEdit" + id_str + "\" onclick=\"score_edit(" + id_str + ") \" aria-label=\"编辑 " + safe_team + " 分数\"><i class=\"bi bi-three-dots\"></i></button>\n"
             "                    </div>\n"
             "                  </td>\n"
             "                </tr>\n";
@@ -816,8 +1092,9 @@ http_response_data competition_display_scores_handler::generate_http_response(co
 
     int team_idx = -1;
     int new_score = 0;
+    // 分数合法区间：-1 表示已淘汰哨兵，0..10000 表示正常非负得分（拒绝 -2..-10000）
     if (!parse_int_in_range(ctx, "team", 0, static_cast<int>(c.team_scores.size()) - 1, team_idx)
-        || !parse_int_in_range(ctx, "score", -10000, 10000, new_score))
+        || !parse_int_in_range(ctx, "score", -1, 10000, new_score))
     {
         std::cout << "[WARN] POST /main/competition/display/scores out-of-range or invalid params: guid="
             << api.guid << ", team=" << ctx.get_param("team") << ", score=" << ctx.get_param("score") << std::endl;
@@ -864,30 +1141,57 @@ http_response_data competition_display_problem_handler::generate_http_response(c
 
         int target_type = -1;
         int target_id = 0;
-        if (ctx.has_param("type") && ctx.has_param("id"))
+        const bool has_explicit_target = ctx.has_param("type") || ctx.has_param("id");
+        if (has_explicit_target)
         {
-            int parsed_type = -1, parsed_id = 0;
-            if (try_parse_int(ctx.get_param("type"), parsed_type) && try_parse_int(ctx.get_param("id"), parsed_id))
+            if (!ctx.has_param("type") || !ctx.has_param("id"))
             {
-                target_type = parsed_type;
-                target_id = parsed_id;
+                std::cout << "[WARN] POST /main/competition/display/problem reshow missing type or id: guid=" << api.guid << std::endl;
+                return make_json_error("invalid problem target", 400);
+            }
+            int parsed_type = -1, parsed_id = 0;
+            if (!try_parse_int(ctx.get_param("type"), parsed_type)
+                || !try_parse_int(ctx.get_param("id"), parsed_id)
+                || parsed_type < 0 || parsed_type > 2 || parsed_id <= 0)
+            {
+                std::cout << "[WARN] POST /main/competition/display/problem reshow invalid type or id: guid=" << api.guid << std::endl;
+                return make_json_error("invalid problem target", 400);
+            }
+            target_type = parsed_type;
+            target_id = parsed_id;
+        }
+        else
+        {
+            if (has_session && session.current_id > 0
+                && session.current_type >= 0 && session.current_type <= 2)
+            {
+                target_type = session.current_type;
+                target_id = session.current_id;
+            }
+            if (target_id <= 0 && c.last_problem_id > 0
+                && c.last_problem_type >= 0 && c.last_problem_type <= 2)
+            {
+                target_type = c.last_problem_type;
+                target_id = c.last_problem_id;
+            }
+            if (target_id <= 0 || target_type < 0 || target_type > 2)
+            {
+                std::cout << "[WARN] POST /main/competition/display/problem reshow failed (no previous problem): guid=" << api.guid << std::endl;
+                return make_json_error("no previous problem", 404);
             }
         }
-        if (target_id <= 0 && has_session && session.current_id > 0)
+
+        if (!competition_owns_problem(c, target_type, target_id))
         {
-            target_type = session.current_type;
-            target_id = session.current_id;
-        }
-        if (target_id <= 0 && c.last_problem_id > 0)
-        {
-            target_type = c.last_problem_type;
-            target_id = c.last_problem_id;
+            std::cout << "[WARN] POST /main/competition/display/problem reshow rejected non-owned problem type="
+                << target_type << ", id=" << target_id << ", guid=" << api.guid << std::endl;
+            return make_json_error("problem not in competition", 403);
         }
 
         std::string reshow_html;
         if (!lookup_and_render_problem(target_type, target_id, reshow_html))
         {
-            std::cout << "[WARN] POST /main/competition/display/problem reshow failed (no previous problem): guid=" << api.guid << std::endl;
+            std::cout << "[WARN] POST /main/competition/display/problem reshow failed (problem file missing): guid=" << api.guid << std::endl;
             return make_json_error("no previous problem", 404);
         }
 
@@ -924,6 +1228,14 @@ http_response_data competition_display_problem_handler::generate_http_response(c
             });
         }
 
+        if (c.last_problem_type != target_type || c.last_problem_id != target_id)
+        {
+            c.last_problem_type = target_type;
+            c.last_problem_id = target_id;
+            if (!c.save(false))
+                std::cout << "[WARN] POST /main/competition/display/problem reshow failed to sync last_problem on disk: guid=" << api.guid << std::endl;
+        }
+
         return make_json_ok({
             { "type", target_type },
             { "id", target_id },
@@ -947,6 +1259,12 @@ http_response_data competition_display_problem_handler::generate_http_response(c
 
     if (ctx.has_param("requestcomplexity")) // 用于轮答，请求一种数量足够的难度，失败则返回0; 参数只用于标记，忽略其值
     {
+        if (!pl.integrity_ok)
+        {
+            std::cout << "[ERROR] POST /main/competition/display/problem requestcomplexity blocked due to corrupted main problem bank: guid="
+                << api.guid << std::endl;
+            return make_json_error("problem_bank_corrupted", 500);
+        }
         return make_json_ok({
             { "complexity", bank_ops::choose_round_complexity(pl, req_type, c.teams.size()) }
         });
@@ -963,20 +1281,105 @@ http_response_data competition_display_problem_handler::generate_http_response(c
 		}
     }
 
+    std::string draw_token = ctx.get_param("draw_token");
+    if (draw_token.size() > 128)
+        draw_token.clear();
+
+    if (!draw_token.empty())
+    {
+        competition_session existing_session;
+        if (existing_session.load(c.guid, c.teams.size())
+            && !existing_session.last_draw_token.empty()
+            && existing_session.last_draw_token == draw_token
+            && existing_session.last_draw_type >= 0 && existing_session.last_draw_type <= 2
+            && existing_session.last_draw_id > 0)
+        {
+            std::string replay_html;
+            if (lookup_and_render_problem(existing_session.last_draw_type, existing_session.last_draw_id, replay_html))
+            {
+                return make_json_ok({
+                    { "type", existing_session.last_draw_type },
+                    { "id", existing_session.last_draw_id },
+                    { "html", replay_html },
+                    { "deduplicated", true },
+                    { "draw_token", draw_token }
+                });
+            }
+        }
+    }
+
+    if (ctx.has_param("expected_last_type") || ctx.has_param("expected_last_id"))
+    {
+        int exp_type = -1;
+        int exp_id = 0;
+        if (!ctx.has_param("expected_last_type") || !ctx.has_param("expected_last_id")
+            || !try_parse_int(ctx.get_param("expected_last_type"), exp_type)
+            || !try_parse_int(ctx.get_param("expected_last_id"), exp_id))
+        {
+            return make_json_error("invalid expected last problem", 400);
+        }
+        if (exp_type != c.last_problem_type || exp_id != c.last_problem_id)
+        {
+            std::cout << "[WARN] POST /main/competition/display/problem rejected stale state: guid="
+                << api.guid << ", expected=" << exp_type << ":" << exp_id
+                << ", actual=" << c.last_problem_type << ":" << c.last_problem_id << std::endl;
+            return make_json_error("stale_display_state", 409, {
+                { "expected_type", exp_type },
+                { "expected_id", exp_id },
+                { "actual_type", c.last_problem_type },
+                { "actual_id", c.last_problem_id }
+            });
+        }
+    }
+
+    if (!pl.integrity_ok)
+    {
+        std::cout << "[ERROR] POST /main/competition/display/problem blocked because main problem bank failed integrity check: guid="
+            << api.guid << std::endl;
+        return make_json_error("problem_bank_corrupted", 500);
+    }
+    if (c.problems_load_attempted && !c.problems_loaded)
+    {
+        std::cout << "[ERROR] POST /main/competition/display/problem blocked because competition problems failed to load: guid="
+            << api.guid << std::endl;
+        return make_json_error("competition_problems_load_failed", 500);
+    }
+
     DrawnProblem drawn;
     std::ostringstream draw_log;
     DrawStatus status = DrawStatus::InvalidType;
+    const int prev_last_type = c.last_problem_type;
+    const int prev_last_id = c.last_problem_id;
     try
     {
         status = g_bank_service.draw_for_competition_unlocked(
             pl, pl_unused, c.problems, "data/competitions/" + c.guid + "/problems.json",
-            req_type, requested_complexity, drawn, draw_log);
+            req_type, requested_complexity, drawn, draw_log,
+            [&](int drawn_type, int drawn_id) {
+                c.last_problem_type = drawn_type;
+                c.last_problem_id = drawn_id;
+                if (!c.save(false))
+                {
+                    c.last_problem_type = prev_last_type;
+                    c.last_problem_id = prev_last_id;
+                    return false;
+                }
+                return true;
+            });
     }
     catch (const std::exception& e)
     {
+        c.last_problem_type = prev_last_type;
+        c.last_problem_id = prev_last_id;
         std::cout << "[ERROR] POST /main/competition/display/problem persist failed: guid="
             << api.guid << ", error=" << e.what() << std::endl;
         return make_json_error("problem_save_failed", 500);
+    }
+    if (status == DrawStatus::BankCorrupted)
+    {
+        std::cout << "[ERROR] POST /main/competition/display/problem blocked due to corrupted problem bank: guid="
+            << api.guid << std::endl;
+        return make_json_error("problem_bank_corrupted", 500);
     }
     if (status == DrawStatus::NoUnused)
     {
@@ -989,9 +1392,6 @@ http_response_data competition_display_problem_handler::generate_http_response(c
         return make_json_error("invalid type", 400);
 
     const int total_id = drawn.id;
-    c.last_problem_type = req_type;
-    c.last_problem_id = total_id;
-    c.save();
 
     bool saved = competition_session::update(c.guid, c.teams.size(), [&](competition_session& s, bool) {
         bool has_client_state = false;
@@ -1011,6 +1411,12 @@ http_response_data competition_display_problem_handler::generate_http_response(c
         }
         s.current_type = req_type;
         s.current_id = total_id;
+        if (!draw_token.empty())
+        {
+            s.last_draw_token = draw_token;
+            s.last_draw_type = req_type;
+            s.last_draw_id = total_id;
+        }
         s.shown_at = static_cast<std::int64_t>(std::time(nullptr));
         s.info_id = 0;
         s.show_answer = false;
@@ -1027,11 +1433,14 @@ http_response_data competition_display_problem_handler::generate_http_response(c
         });
     }
 
-    return make_json_ok({
+    json ok_payload = {
         { "type", req_type },
         { "id", total_id },
         { "html", render_drawn_problem_html(drawn) }
-    });
+    };
+    if (!draw_token.empty())
+        ok_payload["draw_token"] = draw_token;
+    return make_json_ok(ok_payload);
 }
 
 void competition_display_session_handler::init()
@@ -1135,19 +1544,21 @@ http_response_data competition_enddisplay_handler::generate_http_response(const 
     }
 
     const competition::status old_status = c.competition_status;
-    switch (action_val)
+    c.competition_status = (action_val == 0) ? competition::status::PAUSED : competition::status::FINISHED;
+    if (!c.save(false))
     {
-    case 0:
-        c.competition_status = competition::status::PAUSED;
-        competition_session::clear(c.guid);
-        break;
-
-    case 1:
-        c.competition_status = competition::status::FINISHED;
-        competition_session::clear(c.guid);
-        break;
+        c.competition_status = old_status;
+        return make_json_error("failed to save competition", 500);
     }
-    c.save();
+    const bool session_ok = (action_val == 0)
+        ? competition_session::pause_if_present(c.guid, c.teams.size())
+        : competition_session::clear(c.guid);
+    if (!session_ok)
+    {
+        c.competition_status = old_status;
+        c.save(false);
+        return make_json_error("failed to update session state", 500);
+    }
 
     std::cout << "Competition status changed: guid=" << c.guid << " (" << c.name << "), "
         << competition_status_name(old_status) << " -> " << competition_status_name(c.competition_status) << std::endl;
@@ -1178,7 +1589,11 @@ http_response_data competition_start_handler::generate_http_response(const reque
 
     const competition::status old_status = c.competition_status;
     c.competition_status = competition::status::ONGOING;
-    c.save();
+    if (!c.save(false))
+    {
+        c.competition_status = old_status;
+        return make_json_error("failed to save competition", 500);
+    }
 
     std::cout << "Competition status changed: guid=" << c.guid << " (" << c.name << "), "
         << competition_status_name(old_status) << " -> " << competition_status_name(c.competition_status) << std::endl;
@@ -1209,8 +1624,17 @@ http_response_data competition_pause_handler::generate_http_response(const reque
 
     const competition::status old_status = c.competition_status;
     c.competition_status = competition::status::PAUSED;
-    competition_session::clear(c.guid);
-    c.save();
+    if (!c.save(false))
+    {
+        c.competition_status = old_status;
+        return make_json_error("failed to save competition", 500);
+    }
+    if (!competition_session::pause_if_present(c.guid, c.teams.size()))
+    {
+        c.competition_status = old_status;
+        c.save(false);
+        return make_json_error("failed to pause session state", 500);
+    }
 
     std::cout << "Competition status changed: guid=" << c.guid << " (" << c.name << "), "
         << competition_status_name(old_status) << " -> " << competition_status_name(c.competition_status) << std::endl;
@@ -1254,9 +1678,17 @@ http_response_data competition_resume_handler::generate_http_response(const requ
 
     const competition::status old_status = c.competition_status;
     c.competition_status = (target == "paused") ? competition::status::PAUSED : competition::status::ONGOING;
-    if (old_status == competition::status::FINISHED)
-        competition_session::clear(c.guid);
-    c.save();
+    if (!c.save(false))
+    {
+        c.competition_status = old_status;
+        return make_json_error("failed to save competition", 500);
+    }
+    if (old_status == competition::status::FINISHED && !competition_session::clear(c.guid))
+    {
+        c.competition_status = old_status;
+        c.save(false);
+        return make_json_error("failed to clear finished session state", 500);
+    }
 
     std::cout << "Competition status changed: guid=" << c.guid << " (" << c.name << "), "
         << competition_status_name(old_status) << " -> " << competition_status_name(c.competition_status) << std::endl;
@@ -1287,8 +1719,17 @@ http_response_data competition_finish_handler::generate_http_response(const requ
 
     const competition::status old_status = c.competition_status;
     c.competition_status = competition::status::FINISHED;
-    competition_session::clear(c.guid);
-    c.save();
+    if (!c.save(false))
+    {
+        c.competition_status = old_status;
+        return make_json_error("failed to save competition", 500);
+    }
+    if (!competition_session::clear(c.guid))
+    {
+        c.competition_status = old_status;
+        c.save(false);
+        return make_json_error("failed to clear session state", 500);
+    }
 
     std::cout << "Competition status changed: guid=" << c.guid << " (" << c.name << "), "
         << competition_status_name(old_status) << " -> " << competition_status_name(c.competition_status) << std::endl;
@@ -1311,8 +1752,18 @@ http_response_data competition_copy_handler::generate_http_response(const reques
 
     const competition& src = api.comp;
     competition copy_c;
-    copy_c.guid = competition::generate_guid();
-    copy_c.name = src.name + " (副本)";
+    copy_c.guid = normalize_competition_guid(competition::generate_guid());
+    const std::string copy_suffix = " (副本)";
+    std::string truncated_name = src.name;
+    const size_t max_base_len = 512 - copy_suffix.size();
+    if (truncated_name.size() > max_base_len)
+    {
+        size_t cut = max_base_len;
+        while (cut > 0 && (static_cast<unsigned char>(truncated_name[cut]) & 0xC0) == 0x80)
+            --cut;
+        truncated_name.resize(cut);
+    }
+    copy_c.name = truncated_name + copy_suffix;
     copy_c.description = src.description;
     copy_c.teams = src.teams;
     copy_c.team_scores.assign(src.teams.size(), 0);
@@ -1320,11 +1771,18 @@ http_response_data competition_copy_handler::generate_http_response(const reques
     copy_c.choice_count = src.choice_count;
     copy_c.completion_count = src.completion_count;
     copy_c.info_count = src.info_count;
-    copy_c.save();
+    if (!copy_c.save(true))
+    {
+        return make_json_error("failed to save competition", 500);
+    }
 
-    auto comlist = load_competition_list("data/competitions/list.json");
-    comlist.push_back(copy_c.guid);
-    save_competition_list("data/competitions/list.json", comlist);
+    if (!update_competition_list("data/competitions/list.json", [&](std::vector<std::string>& comlist) {
+        comlist.push_back(copy_c.guid);
+    }))
+    {
+        RemoveDir(("data/competitions/" + copy_c.guid).c_str());
+        return make_json_error("failed to update competition list", 500);
+    }
 
     std::cout << "Copied competition: src_guid=" << src.guid << " -> new_guid=" << copy_c.guid
         << " (" << copy_c.name << "), status=" << competition_status_name(copy_c.competition_status) << std::endl;

@@ -63,9 +63,19 @@
             IsShowAnswer: 1,
 
             // 同步与退出标记
+            isDrawing: false,
+            timerDeadlineMs: 0,
+            serverClockOffsetSec: 0,
+            hasShownSessionSyncError: false,
+            sessionSyncFailureCount: 0,
             isRestoringSession: false,
+            hasRestoredSession: false,
             isConfirmPending: false,
             isEndingCompetition: false,
+            hasAuthRedirected: false,
+            isReadOnlyPaused: false,
+            flowEpoch: 0,
+            timerFinishDelayId: 0,
             sessionSyncChain: Promise.resolve()
         };
     }
@@ -101,13 +111,32 @@
         return state;
     }
 
-    function applyTeamPermutation(indices) {
+    function isCurrentRoundFinished() {
+        var teams = global.Teams || [];
+        var scores = global.scores || [];
+        if (teams.length === 0 || state.Round_Team >= teams.length) {
+            return true;
+        }
+        for (var i = Math.max(1, state.Round_Team + 1); i <= teams.length; i++) {
+            if (scores[i - 1] != -1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function applyTeamPermutation(indices, opts) {
         var teams = global.Teams;
         var scores = global.scores;
         var teamKeys = global.team_keys;
         if (!Array.isArray(teams) || !Array.isArray(scores) || !Array.isArray(teamKeys)) {
             return false;
         }
+        var oldLen = teams.length;
+        var wasRoundFinished = isCurrentRoundFinished();
+        var oldSelectedTeam = state.SelectedTeam;
+        var oldRoundTeam = state.Round_Team;
+
         var newTeams = [];
         var newScores = [];
         var newTeamKeys = [];
@@ -129,6 +158,25 @@
         teamKeys.push.apply(teamKeys, newTeamKeys);
         state.EarlyWarningCount.length = 0;
         state.EarlyWarningCount.push.apply(state.EarlyWarningCount, newEarlyWarningCount);
+
+        if (!(opts && opts.preserveSelectionIndices)) {
+            if (oldSelectedTeam >= 1 && oldSelectedTeam <= oldLen) {
+                var mappedSel = indices.indexOf(oldSelectedTeam - 1);
+                if (mappedSel >= 0) {
+                    state.SelectedTeam = mappedSel + 1;
+                }
+            }
+            if (!wasRoundFinished || state.IsRoundFlowRunning == 1) {
+                if (oldRoundTeam >= 1 && oldRoundTeam <= oldLen) {
+                    var mappedRound = indices.indexOf(oldRoundTeam - 1);
+                    if (mappedRound >= 0) {
+                        state.Round_Team = mappedRound + 1;
+                    }
+                }
+            } else {
+                state.Round_Team = teams.length;
+            }
+        }
         return true;
     }
 
@@ -227,6 +275,41 @@
         return true;
     }
 
+    function handleApiAuthFailure(rawOrXhr) {
+        var status = (rawOrXhr && typeof rawOrXhr.status === 'number') ? rawOrXhr.status : 0;
+        if (status === 401) {
+            if (!state.hasAuthRedirected) {
+                state.hasAuthRedirected = true;
+                state.isEndingCompetition = true;
+                state.flowEpoch = (state.flowEpoch || 0) + 1;
+                if (RD.flow && typeof RD.flow.abortInFlightDrawRequests === 'function') {
+                    RD.flow.abortInFlightDrawRequests();
+                }
+                if (RD.timer && typeof RD.timer.clearCountdownState === 'function') {
+                    RD.timer.clearCountdownState();
+                }
+                if (RD.flow && typeof RD.flow.stopAutoNextInfoTimer === 'function') {
+                    RD.flow.stopAutoNextInfoTimer();
+                }
+                global.onbeforeunload = undefined;
+                if (RD.ui && typeof RD.ui.notifyError === 'function') {
+                    RD.ui.notifyError("登录状态已失效，即将返回登录页。");
+                }
+                if (global.location) {
+                    global.location.href = "/start";
+                }
+            }
+            return true;
+        }
+        if (status === 403) {
+            if (RD.ui && typeof RD.ui.notifyError === 'function') {
+                RD.ui.notifyError("操作被安全策略拒绝（403），请刷新页面后重试。");
+            }
+            return true;
+        }
+        return false;
+    }
+
     RD.state = {
         DisplayState: state,
         createInitialState: createInitialState,
@@ -235,6 +318,8 @@
         getCurrentModeString: getCurrentModeString,
         collectSessionState: collectSessionState,
         parseApiResponse: parseApiResponse,
-        parseSessionSaveFailure: parseSessionSaveFailure
+        parseSessionSaveFailure: parseSessionSaveFailure,
+        updateSavedProblemHint: updateSavedProblemHint,
+        handleApiAuthFailure: handleApiAuthFailure
     };
 })(window);

@@ -165,7 +165,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <PreBuildEvent>
-      <Command>"$(SolutionDir)Server\build_updater.exe"</Command>
+      <Command>"$(ProjectDir)build_updater.exe"</Command>
     </PreBuildEvent>
     <PreBuildEvent>
       <Message>Updating Build Info...</Message>
