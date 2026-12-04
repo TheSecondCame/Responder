@@ -20,6 +20,9 @@ function Assert-Asset([string]$Reference, [string]$Source, [string]$BaseDirector
 $assets = Join-Path $PSScriptRoot 'assets'
 $sourceFiles = @(Get-ChildItem (Join-Path $PSScriptRoot 'Server') -Filter '*.cpp')
 $sourceFiles += @(Get-ChildItem (Join-Path $assets 'js') -Filter '*.js')
+if (Test-Path (Join-Path $assets 'templates')) {
+    $sourceFiles += @(Get-ChildItem (Join-Path $assets 'templates') -Filter '*.html')
+}
 foreach ($file in $sourceFiles) {
     $source = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8
     foreach ($match in [regex]::Matches($source, '["''](/assets/[^"''?#\r\n]+)')) {

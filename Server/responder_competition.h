@@ -47,7 +47,7 @@ struct competition_session
 	std::string mode = "responder";   // "responder" | "round" | "timer"
 	std::int64_t timer_started_at = 0;// 服务器端记录的计时起点 (Unix 秒)
 	int timer_duration = 0;           // 本次倒计时秒数
-	int timer_mode = 0;               // IntervalMode: 0=常规, 1=抢答前, 2=轮答前
+	int timer_mode = 0;               // IntervalMode: 0=常规, 1=抢答前, 2=轮答前, 3=抢答中
 	bool timer_paused = false;        // 是否已暂停
 	int timer_remaining = 0;          // 暂停时剩余秒数
 
@@ -61,12 +61,15 @@ struct competition_session
 	int auto_add_value = 1;
 	int auto_sub_value = 1;
 	int time_before = 3;
+	int time_responding = 15;
 	int time_after = 15;
 	int default_time = 15;
 	int target_complexity = 0;
 
 	int problem_number = 0;           // 页面显示的题号 ("第X题")
 	int info_id = 0;                  // 信息题已展示线索数 (0..4)
+	bool auto_next_info = true;       // 信息题是否自动显示下一信息
+	int auto_next_info_interval = 10; // 信息题自动显示下一信息间隔 (秒)
 	bool show_answer = false;         // 是否已显示答案
 	bool discarded = false;           // 当前题目是否已弃用
 	bool confirm_pending = false;     // 自动计分确认提示是否待处理

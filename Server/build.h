@@ -1,13 +1,13 @@
-// Build 526
-// build.h : ¶¨Òå³ÌĞòBuildĞÅÏ¢
+// Build 527
+// build.h : å®šä¹‰ç¨‹åºBuildä¿¡æ¯
 
-// °æÈ¨ÉùÃ÷£º
+// ç‰ˆæƒå£°æ˜ï¼š
 // Copyright (C) 2023-2026 Science & Technology Association of Chengdu No.7 High School (STA). All Rights Reserved.
 
 #ifndef _RES_BUILD_
 #define _RES_BUILD_
 
-#define PROGRAM_BUILD 526
-#define PROGRAM_BUILD_S "526"
+#define PROGRAM_BUILD 527
+#define PROGRAM_BUILD_S "527"
 
 #endif

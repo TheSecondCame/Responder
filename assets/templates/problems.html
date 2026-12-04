@@ -1,0 +1,89 @@
+    <div class="row g-4 align-items-stretch">
+
+      <div class="col-lg-5 d-flex">
+        <div class="console-card w-100">
+          <h3 class="console-card-header">题库存量</h3>
+          <p class="text-secondary mb-3" style="font-size:14px;">「剩余」指尚未在任何比赛中使用过的题目数量。比赛抽题只会从未使用的题目中选取。</p>
+{{STATS_TABLE}}
+        </div>
+      </div>
+
+      <div class="col-lg-7 d-flex">
+        <div class="console-card w-100">
+          <h3 class="console-card-header">题库操作</h3>
+          <p class="text-secondary mb-3" style="font-size:14px;">导入用的 txt 格式：第一行为「复杂度 类型」（复杂度 1–3；类型 0=选择题、1=填空题、2=信息题），其后依次为题干、选项或线索、答案。</p>
+
+          <form method="post" action="/main/problems" enctype="multipart/form-data" id="problemForm">
+            <div class="table-responsive">
+              <table class="table table-hover align-middle">
+                <tr>
+                  <th style="width:34%">操作</th>
+                  <th style="width:20%">文件</th>
+                  <th>说明</th>
+                </tr>
+                <tr>
+                  <td>
+                    <div class="form-check">
+                      <input class="form-check-input" type="radio" name="action" id="actConvert" value="convert" checked>
+                      <label class="form-check-label" for="actConvert"><strong>转换题库</strong></label>
+                    </div>
+                  </td>
+                  <td><span class="badge bg-danger">需要 txt</span></td>
+                  <td>用 txt 内容<strong>完整替换</strong>现有题库，题目 ID 从 1 重新编号，并自动去除重复题。</td>
+                </tr>
+                <tr>
+                  <td>
+                    <div class="form-check">
+                      <input class="form-check-input" type="radio" name="action" id="actMerge" value="merge">
+                      <label class="form-check-label" for="actMerge"><strong>合并题库</strong></label>
+                    </div>
+                  </td>
+                  <td><span class="badge bg-danger">需要 txt</span></td>
+                  <td>保留现有题目，把 txt 中的新题按新 ID 追加；与现有题目重复的会被跳过。</td>
+                </tr>
+                <tr>
+                  <td>
+                    <div class="form-check">
+                      <input class="form-check-input" type="radio" name="action" id="actDedup" value="dedup">
+                      <label class="form-check-label" for="actDedup"><strong>去除重复题</strong></label>
+                    </div>
+                  </td>
+                  <td><span class="badge bg-success">不需要</span></td>
+                  <td>对当前题库去重并重新连续编号，修正题目 ID。</td>
+                </tr>
+              </table>
+            </div>
+
+            <div class="mb-3">
+              <label for="problemFile" class="form-label">题库文本文件（.txt）</label>
+              <input class="form-control" type="file" name="file" id="problemFile" accept=".txt">
+              <div class="form-text">选择「去除重复题」时可以不上传文件。</div>
+            </div>
+
+            <div class="alert alert-warning py-2" role="alert">
+              <i class="bi bi-exclamation-triangle"></i>
+              所有操作执行前都会把当前题库自动备份到 <code>data/problems_backup/</code>（覆盖上一次备份）。
+            </div>
+
+            <button type="submit" class="btn btn-success">
+              <i class="bi bi-play-fill"></i> 执行操作
+            </button>
+          </form>
+
+          <hr class="my-4">
+
+          <h3 class="console-card-header mt-4">备份与恢复</h3>
+          <p class="text-secondary mb-3" style="font-size:14px;">备份目录：<code>data/problems_backup/</code>。恢复方式：停止服务端，把备份内容复制回 <code>data/problems/</code>，再重新启动。</p>
+          <form method="post" action="/main/problems">
+            <input type="hidden" name="action" value="backup">
+            <button type="submit" class="btn btn-outline-primary btn-sm">
+              <i class="bi bi-archive"></i> 立即备份当前题库
+            </button>
+          </form>
+
+        </div>
+      </div>
+
+    </div>
+
+  <script src="/assets/js/problem_manage.js?{{BUILD_VERSION}}"></script>

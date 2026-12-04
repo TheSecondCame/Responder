@@ -75,7 +75,7 @@ class competition_delete_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_detail_page : public responder_page
@@ -96,63 +96,63 @@ class competition_display_scores_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_display_problem_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_display_session_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_enddisplay_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_start_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_pause_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_resume_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_finish_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 class competition_copy_handler : public responder_post_request
 {
 protected:
 	void init() override;
-	std::string generate_response(const request_context& ctx) override;
+	http_response_data generate_http_response(const request_context& ctx) override;
 };
 
 // ===== 题库管理（原 Problems Generator 的 Web 化）=====

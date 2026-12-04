@@ -131,7 +131,7 @@ void initialize()
 	pl_unused.remove_used();
 
 	httplib::Server& svr = g_server;
-	svr.set_mount_point("/assets", "assets");
+	svr.set_mount_point("/assets", "assets", { { "Cache-Control", "no-cache" } });
 
 	// 独占绑定端口。httplib 默认会设置 SO_REUSEADDR，在 Windows 上这允许
 	// 两个进程同时绑定同一端口、请求被随机分流，容易出现"开了两份实例却不知道

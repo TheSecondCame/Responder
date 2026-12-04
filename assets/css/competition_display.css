@@ -443,12 +443,20 @@ body.display-body {
   }
 
   .display-stage {
+    flex: 0 1 auto;
     grid-template-columns: 1fr;
     overflow: visible;
   }
 
+  .quiz-question-card,
+  .display-sidebar {
+    height: auto;
+  }
+
   .quiz-problem {
-    min-height: 320px;
-    max-height: 60vh;
+    flex: 0 1 auto;
+    min-height: 220px;
+    max-height: none;
+    overflow-y: visible;
   }
 }

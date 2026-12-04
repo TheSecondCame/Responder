@@ -208,32 +208,44 @@
   <ItemGroup>
     <ResourceCompile Include="question_editor.rc" />
     <ClCompile Include="competition_pages.cpp" />
+    <ClCompile Include="competition_scoring.cpp" />
     <ClCompile Include="encoding.cpp" />
     <ClCompile Include="functions.cpp" />
-    <ClCompile Include="gui.cpp" />
+    <ClCompile Include="gui_controls.cpp" />
+    <ClCompile Include="gui_main.cpp" />
+    <ClCompile Include="gui_theme.cpp" />
+    <ClCompile Include="question_dialog.cpp" />
     <ClCompile Include="logging.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="main_pages.cpp" />
+    <ClCompile Include="problem_bank_service.cpp" />
     <ClCompile Include="problem_pages.cpp" />
     <ClCompile Include="responder_competition.cpp" />
     <ClCompile Include="responder_problem.cpp" />
     <ClCompile Include="responder_request.cpp" />
     <ClCompile Include="responder_template.cpp" />
     <ClCompile Include="Server.cpp" />
+    <ClCompile Include="template_engine.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="build.h" />
+    <ClInclude Include="competition_scoring.h" />
     <ClInclude Include="encoding.h" />
     <ClInclude Include="functions.h" />
+    <ClInclude Include="gui_controls.h" />
+    <ClInclude Include="gui_theme.h" />
+    <ClInclude Include="question_dialog.h" />
     <ClInclude Include="httplib.h" />
     <ClInclude Include="json.hpp" />
     <ClInclude Include="logging.h" />
+    <ClInclude Include="problem_bank_service.h" />
     <ClInclude Include="responder_competition.h" />
     <ClInclude Include="responder_pages.h" />
     <ClInclude Include="responder_problem.h" />
     <ClInclude Include="responder_request.h" />
     <ClInclude Include="responder_template.h" />
     <ClInclude Include="server_core.h" />
+    <ClInclude Include="template_engine.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

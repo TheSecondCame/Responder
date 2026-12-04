@@ -56,7 +56,7 @@ public:
 	void delete_duplicates(); // 删除重复题目（根据题目内容和选项/信息判断）
 
 	template <typename T>
-	static int count_unused(std::vector<std::pair<T, int>>& problems)
+	static int count_unused(const std::vector<std::pair<T, int>>& problems)
 	{
 		int ans = 0;
 		for (const auto& problem : problems)
@@ -64,7 +64,7 @@ public:
 		return ans;
 	}
 	template <typename T>
-	static int count_unused(std::vector<std::pair<T, int>>& problems, int complexity)
+	static int count_unused(const std::vector<std::pair<T, int>>& problems, int complexity)
 	{
 		int ans = 0;
 		for (const auto& problem : problems)

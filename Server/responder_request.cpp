@@ -77,6 +77,26 @@ request_context build_request_context(const httplib::Request& req, bool parse_ur
 	return ctx;
 }
 
+http_response_data make_json_ok(const nlohmann::json& data, int status)
+{
+	nlohmann::json payload = {
+		{ "ok", true },
+		{ "error", "" },
+		{ "data", data }
+	};
+	return { status, "application/json;charset=utf-8", payload.dump() };
+}
+
+http_response_data make_json_error(const std::string& error, int status, const nlohmann::json& data)
+{
+	nlohmann::json payload = {
+		{ "ok", false },
+		{ "error", error },
+		{ "data", data }
+	};
+	return { status, "application/json;charset=utf-8", payload.dump() };
+}
+
 std::string generate_random_token(size_t length, std::string charset) // by ChatGPT
 {
     // 用于生成随机数的随机数引擎
@@ -206,13 +226,24 @@ void responder_post_request::set_handler(httplib::Server& svr)
             std::string token = get_token(req);
             if (token == "" || token != authentic_token) // 没有权限访问
             {
-                res.set_content("fail : unauthorized", "text/html;charset=utf-8");
+                if (is_json_api)
+                {
+                    const auto unauth = make_json_error("unauthorized", 401);
+                    res.status = unauth.status;
+                    res.set_content(unauth.body, unauth.content_type);
+                }
+                else
+                {
+                    res.set_content("fail : unauthorized", "text/html;charset=utf-8");
+                }
                 return;
             }
         }
 
         request_context ctx = build_request_context(req, true);
-        res.set_content(generate_response(ctx), "text/html;charset=utf-8");
+        const http_response_data resp = generate_http_response(ctx);
+        res.status = resp.status;
+        res.set_content(resp.body, resp.content_type);
     });
 }
 

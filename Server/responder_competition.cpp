@@ -4,6 +4,7 @@
 // Copyright (C) 2023-2026 Science & Technology Association of Chengdu No.7 High School (STA). All Rights Reserved.
 
 #include "responder_competition.h"
+#include "competition_scoring.h"
 #include <winsock2.h>
 #include <Windows.h>
 #include <objbase.h>
@@ -175,12 +176,15 @@ void competition_session::reset_defaults(size_t team_count)
 	auto_add_value = 1;
 	auto_sub_value = 1;
 	time_before = 3;
+	time_responding = 15;
 	time_after = 15;
 	default_time = 15;
 	target_complexity = 0;
 
 	problem_number = 0;
 	info_id = 0;
+	auto_next_info = true;
+	auto_next_info_interval = 10;
 	show_answer = false;
 	discarded = false;
 	confirm_pending = false;
@@ -227,12 +231,15 @@ json competition_session::to_json() const
 	j["auto_add_value"] = auto_add_value;
 	j["auto_sub_value"] = auto_sub_value;
 	j["time_before"] = time_before;
+	j["time_responding"] = time_responding;
 	j["time_after"] = time_after;
 	j["default_time"] = default_time;
 	j["target_complexity"] = target_complexity;
 
 	j["problem_number"] = problem_number;
 	j["info_id"] = info_id;
+	j["auto_next_info"] = auto_next_info;
+	j["auto_next_info_interval"] = auto_next_info_interval;
 	j["show_answer"] = show_answer;
 	j["discarded"] = discarded;
 	j["confirm_pending"] = confirm_pending;
@@ -285,12 +292,15 @@ void competition_session::apply_client_state(const json& j, size_t team_count)
 	auto_add_value = std::max(0, read_int(j, "auto_add_value", auto_add_value));
 	auto_sub_value = std::max(0, read_int(j, "auto_sub_value", auto_sub_value));
 	time_before = std::max(0, read_int(j, "time_before", time_before));
+	time_responding = std::max(0, read_int(j, "time_responding", time_responding));
 	time_after = std::max(0, read_int(j, "time_after", time_after));
 	default_time = std::max(1, read_int(j, "default_time", default_time));
 	target_complexity = std::clamp(read_int(j, "target_complexity", target_complexity), 0, 3);
 
 	problem_number = std::max(0, read_int(j, "problem_number", problem_number));
 	info_id = std::clamp(read_int(j, "info_id", info_id), 0, 4);
+	auto_next_info = read_bool(j, "auto_next_info", auto_next_info);
+	auto_next_info_interval = std::max(1, read_int(j, "auto_next_info_interval", auto_next_info_interval));
 	show_answer = read_bool(j, "show_answer", show_answer);
 	discarded = read_bool(j, "discarded", discarded);
 	confirm_pending = read_bool(j, "confirm_pending", confirm_pending);
@@ -324,7 +334,7 @@ void competition_session::from_json(const json& j, size_t team_count)
 
 	timer_started_at = std::max<std::int64_t>(0, read_int64(j, "timer_started_at", 0));
 	timer_duration = std::max(0, read_int(j, "timer_duration", 0));
-	timer_mode = std::clamp(read_int(j, "timer_mode", 0), 0, 2);
+	timer_mode = std::clamp(read_int(j, "timer_mode", 0), 0, 3);
 	timer_paused = read_bool(j, "timer_paused", false);
 	timer_remaining = std::max(0, read_int(j, "timer_remaining", 0));
 
@@ -375,32 +385,6 @@ std::shared_ptr<std::mutex> get_competition_mutex(const std::string& guid)
 namespace
 {
 	std::mutex g_comp_list_mutex;
-
-	bool try_parse_score_line(const std::string& raw, int& out)
-	{
-		size_t start = 0;
-		size_t end = raw.size();
-		while (start < end && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r'))
-			++start;
-		while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r'))
-			--end;
-		if (start == end)
-			return false;
-		const std::string trimmed = raw.substr(start, end - start);
-		try
-		{
-			size_t idx = 0;
-			int val = std::stoi(trimmed, &idx);
-			if (idx != trimmed.size())
-				return false;
-			out = val;
-			return true;
-		}
-		catch (...)
-		{
-			return false;
-		}
-	}
 }
 
 bool is_valid_competition_guid(const std::string& guid)
@@ -554,26 +538,7 @@ void competition::load(std::string _guid)
 		fin.open(scores_file);
 		if (!fin.fail())
 		{
-			std::string line;
-			for (size_t i = 0; i < teams.size(); ++i)
-			{
-				if (!std::getline(fin, line))
-				{
-					std::cout << "[WARN] Truncated scores.json for competition " << guid
-						<< " at team index " << i << "; defaulting remaining scores to 0." << std::endl;
-					while (team_scores.size() < teams.size())
-						team_scores.push_back(0);
-					break;
-				}
-				int parsed_score = 0;
-				if (!try_parse_score_line(line, parsed_score))
-				{
-					std::cout << "[WARN] Invalid score entry in " << scores_file
-						<< " at line " << (i + 1) << ": \"" << line << "\"; defaulting to 0." << std::endl;
-					parsed_score = 0;
-				}
-				team_scores.push_back(parsed_score);
-			}
+			parse_scores_stream(fin, teams.size(), team_scores, std::cout, scores_file);
 			fin.close();
 			return;
 		}
