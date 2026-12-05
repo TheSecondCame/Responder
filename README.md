@@ -56,3 +56,16 @@ ctest --test-dir build_cmake --output-on-failure -C Release
 | `Server/build_updater.cpp` | 编译期 `build.h` 版本自增工具（支持 `--dir`、原子写入校验并受 `build_updater_tests` 覆盖） |
 | `Server/httplib.h` / `Server/json.hpp` | 第三方单头库 |
 
+
+### 一键构建和发布
+
+在 Windows 仓库根目录运行 `pwsh -File scripts/build.ps1`。脚本定位 Visual Studio 的 x64 MSBuild，
+构建 Release、校验并打包资源，在 `dist/` 下生成 ZIP 和可直接运行的解包目录，打印 ZIP 的 SHA-256。
+构建过程保留 `build.h` 的版本号。用 `Start-Process .\Server.exe -ArgumentList '--version' -NoNewWindow -Wait`
+查看解包后程序的版本，也可在资源管理器的文件属性中查看。
+
+### 离线题库查重预筛
+
+赛前对题库快照运行 `python scripts/review_duplicates.py data/problems > duplicate-review.json`。
+报告列出归一化后相同或字面相似的题干，包含题型、题号、理由和相似度，需人工核实。
+工具只读文件，不联网，不修改题库；明显不同问法的同考点题仍需语义审查。

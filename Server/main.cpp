@@ -12,6 +12,7 @@
 #include "server_core.h"
 #include "functions.h"
 #include "logging.h"
+#include "build.h"
 
 // 定义在 gui_main.cpp
 int RunGui();
@@ -110,6 +111,15 @@ static void SetupConsole()
 
 int main(int argc, char** argv)
 {
+	for (int i = 1; i < argc; ++i)
+	{
+		if (std::string(argv[i]) == "--version")
+		{
+			SetupConsole();
+			std::cout << "2.0 Beta 5 Build " PROGRAM_BUILD_S << std::endl;
+			return 0;
+		}
+	}
 	SetupWorkingDirectory();
 	EnableDpiAwareness();
 
