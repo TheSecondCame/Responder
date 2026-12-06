@@ -751,6 +751,94 @@ namespace ai
 		return url + chat_suffix + query_part;
 	}
 
+	std::string sanitize_endpoint_for_cache(const std::string& raw)
+	{
+		std::string norm = normalize_chat_completions_endpoint(raw);
+		if (norm.empty())
+			return {};
+
+		const std::wstring wurl = utf8_to_wide_local(norm);
+		URL_COMPONENTSW uc{};
+		uc.dwStructSize = sizeof(uc);
+		uc.dwSchemeLength = static_cast<DWORD>(-1);
+		uc.dwHostNameLength = static_cast<DWORD>(-1);
+		uc.dwUrlPathLength = static_cast<DWORD>(-1);
+		uc.dwExtraInfoLength = static_cast<DWORD>(-1);
+
+		if (WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)
+			&& uc.lpszHostName && uc.dwHostNameLength > 0)
+		{
+			const std::string scheme = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? "https"
+				: (uc.nScheme == INTERNET_SCHEME_HTTP ? "http"
+				: to_lower_ascii(wide_to_utf8_local(std::wstring(uc.lpszScheme, uc.dwSchemeLength))));
+			std::string host = to_lower_ascii(wide_to_utf8_local(std::wstring(uc.lpszHostName, uc.dwHostNameLength)));
+			if (host.find(':') != std::string::npos && host.front() != '[')
+				host = "[" + host + "]";
+
+			std::string port_part;
+			const bool is_default_port =
+				(scheme == "https" && uc.nPort == INTERNET_DEFAULT_HTTPS_PORT)
+				|| (scheme == "http" && uc.nPort == INTERNET_DEFAULT_HTTP_PORT)
+				|| uc.nPort == 0;
+			if (!is_default_port)
+				port_part = ":" + std::to_string(static_cast<unsigned>(uc.nPort));
+
+			std::string path = (uc.lpszUrlPath && uc.dwUrlPathLength > 0)
+				? wide_to_utf8_local(std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength))
+				: "/";
+			if (path.empty())
+				path = "/";
+
+			std::string filtered_query;
+			if (uc.lpszExtraInfo && uc.dwExtraInfoLength > 0)
+			{
+				std::string extra = wide_to_utf8_local(std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength));
+				const size_t hash_pos = extra.find('#');
+				if (hash_pos != std::string::npos)
+					extra.resize(hash_pos);
+				if (!extra.empty() && extra.front() == '?')
+				{
+					std::istringstream qss(extra.substr(1));
+					std::string pair;
+					while (std::getline(qss, pair, '&'))
+					{
+						if (pair.empty())
+							continue;
+						const size_t eq_pos = pair.find('=');
+						const std::string key = to_lower_ascii(eq_pos == std::string::npos ? pair : pair.substr(0, eq_pos));
+						const bool is_secret_param =
+							key.find("key") != std::string::npos
+							|| key.find("token") != std::string::npos
+							|| key.find("secret") != std::string::npos
+							|| key.find("pass") != std::string::npos
+							|| key.find("auth") != std::string::npos
+							|| key.find("sig") != std::string::npos
+							|| key == "pwd";
+						if (is_secret_param)
+							continue;
+						filtered_query.push_back(filtered_query.empty() ? '?' : '&');
+						filtered_query += pair;
+					}
+				}
+			}
+			return scheme + "://" + host + port_part + path + filtered_query;
+		}
+
+		const size_t q_pos = norm.find_first_of("?#");
+		if (q_pos != std::string::npos)
+			norm.resize(q_pos);
+		const size_t scheme_pos = norm.find("://");
+		if (scheme_pos != std::string::npos)
+		{
+			const size_t auth_start = scheme_pos + 3;
+			const size_t path_pos = norm.find('/', auth_start);
+			const size_t at_pos = norm.find('@', auth_start);
+			if (at_pos != std::string::npos && (path_pos == std::string::npos || at_pos < path_pos))
+				norm.erase(auth_start, at_pos - auth_start + 1);
+		}
+		return redact_secrets(norm);
+	}
+
 	bool is_loopback_endpoint(const std::string& url)
 	{
 		const std::wstring wurl = utf8_to_wide_local(trim_ascii(url));

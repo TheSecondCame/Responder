@@ -4390,6 +4390,9 @@ static void TestAiReviewPipelineCacheFailuresAndDelete(const fs::path& temp_dir)
     REQUIRE(ai::normalize_chat_completions_endpoint("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1/chat/completions");
     REQUIRE(ai::normalize_chat_completions_endpoint("https://api.deepseek.com/chat/completions") == "https://api.deepseek.com/chat/completions");
     REQUIRE(ai::normalize_chat_completions_endpoint("https://example.com/v1/chat/completions?api-version=1") == "https://example.com/v1/chat/completions?api-version=1");
+    REQUIRE(ai::sanitize_endpoint_for_cache("HTTPS://user:pass@API.Example.com:443/v1/?api-key=sk-secret123&api-version=2024-06-01#frag")
+        == "https://api.example.com/v1/chat/completions?api-version=2024-06-01");
+    REQUIRE(ai::sanitize_endpoint_for_cache("http://[::1]:11434/v1") == "http://[::1]:11434/v1/chat/completions");
     REQUIRE(ai::is_loopback_endpoint("http://127.0.0.1:11434/v1"));
     REQUIRE(!ai::is_loopback_endpoint("https://api.deepseek.com/chat/completions"));
     REQUIRE(!ai::load_ai_config("data/ai.json").enabled);
@@ -4655,6 +4658,87 @@ static void TestAiReviewPipelineCacheFailuresAndDelete(const fs::path& temp_dir)
 
         // Restore cache for original cfg
         REQUIRE(review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log).ok);
+    }
+
+    // Switching endpoint or provider with IDENTICAL model/send_content MUST invalidate BOTH cache layers & never write secrets
+    {
+        std::atomic<int> tag_calls_2{ 0 };
+        std::atomic<int> verify_calls_2{ 0 };
+        httplib::Server mock_ai_2;
+        mock_ai_2.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+            json body = json::parse(req.body, nullptr, false);
+            json user_json = json::parse(body["messages"][1]["content"].get<std::string>(), nullptr, false);
+            json reply_obj;
+            if (user_json.contains("items"))
+            {
+                ++tag_calls_2;
+                json out_items = json::array();
+                for (const auto& q : user_json["items"])
+                {
+                    const int t = q["type"].get<int>();
+                    const int id = q["id"].get<int>();
+                    out_items.push_back({
+                        { "type", t },
+                        { "id", id },
+                        { "knowledge_points", (t == 0) ? json::array({ "后端二考点" }) : json::array({ "地理后端二" }) },
+                        { "confidence", 0.90 }
+                    });
+                }
+                reply_obj = { { "items", out_items } };
+            }
+            else
+            {
+                ++verify_calls_2;
+                // Second backend concludes NO duplicates (differs from mock_ai's 1 duplicate group)
+                reply_obj = { { "groups", json::array() } };
+            }
+            res.status = 200;
+            res.set_content(json({ { "choices", json::array({ { { "message", { { "content", reply_obj.dump() } } } } }) } }).dump(),
+                "application/json");
+        });
+        const int mock_port_2 = mock_ai_2.bind_to_any_port("127.0.0.1");
+        REQUIRE(mock_port_2 > 0);
+        std::thread mock_t2([&]() { mock_ai_2.listen_after_bind(); });
+        mock_ai_2.wait_until_ready();
+        struct Mock2Stop { httplib::Server& s; std::thread& t; ~Mock2Stop() { s.stop(); if (t.joinable()) t.join(); } } stop2{ mock_ai_2, mock_t2 };
+
+        // Same model ("deepseek-chat"), same provider ("custom-deepseek-proxy"), same send_content (false), ONLY endpoint changed (+ secret URL query & body key)
+        ai::AiConfig ep2_cfg = cfg;
+        ep2_cfg.endpoint = "http://127.0.0.1:" + std::to_string(mock_port_2) + "/v1?api-key=sk-url-secret-123";
+        ep2_cfg.api_key = "sk-body-secret-456";
+
+        const auto rep_ep2 = review::run_problem_review(ep2_cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        REQUIRE(rep_ep2.ok);
+        REQUIRE(rep_ep2.skipped_cached == 0);
+        REQUIRE(rep_ep2.newly_analyzed == 3);
+        REQUIRE(tag_calls_2.load() == 2);
+        REQUIRE(verify_calls_2.load() == 1);
+        REQUIRE(rep_ep2.groups.empty());
+
+        const std::string item_cache_txt = ReadAllText(case_dir / "data" / "problems" / "analysis" / "0_1.json");
+        const std::string cluster_cache_txt = ReadAllText(case_dir / "data" / "problems" / "analysis" / "clusters_cache.json");
+        REQUIRE(item_cache_txt.find("sk-url-secret-123") == std::string::npos);
+        REQUIRE(item_cache_txt.find("sk-body-secret-456") == std::string::npos);
+        REQUIRE(cluster_cache_txt.find("sk-url-secret-123") == std::string::npos);
+        REQUIRE(cluster_cache_txt.find("sk-body-secret-456") == std::string::npos);
+        json item_cache_json = json::parse(item_cache_txt, nullptr, false);
+        REQUIRE(item_cache_json["provider"] == "custom-deepseek-proxy");
+        REQUIRE(item_cache_json["endpoint"] == ("http://127.0.0.1:" + std::to_string(mock_port_2) + "/v1/chat/completions"));
+
+        // Switching ONLY provider with identical endpoint & model & send_content MUST also miss both cache layers
+        ai::AiConfig prov2_cfg = ep2_cfg;
+        prov2_cfg.provider = "another-custom-provider";
+        const auto rep_prov2 = review::run_problem_review(prov2_cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        REQUIRE(rep_prov2.ok);
+        REQUIRE(rep_prov2.skipped_cached == 0);
+        REQUIRE(rep_prov2.newly_analyzed == 3);
+        REQUIRE(tag_calls_2.load() == 4);
+        REQUIRE(verify_calls_2.load() == 2);
+
+        // Restore warm cache for original cfg before subsequent corrupt-cache test
+        const auto rep_restore_cfg = review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        REQUIRE(rep_restore_cfg.ok);
+        REQUIRE(rep_restore_cfg.groups.size() == 1);
     }
 
     // Corrupt cache resilience: bad JSON in 0_1.json recovers smoothly

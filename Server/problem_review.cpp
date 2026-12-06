@@ -380,6 +380,19 @@ namespace review
 			return out;
 		}
 
+		std::string canonical_provider_for_cache(const ai::AiConfig& cfg)
+		{
+			std::string p = trim_ascii(cfg.provider);
+			for (char& ch : p)
+				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			return p;
+		}
+
+		std::string canonical_endpoint_for_cache(const ai::AiConfig& cfg)
+		{
+			return ai::sanitize_endpoint_for_cache(cfg.endpoint);
+		}
+
 		bool load_cached_analysis(
 			const fs::path& analysis_dir,
 			const ReviewQuestionSnapshot& q,
@@ -397,7 +410,13 @@ namespace review
 			fin.close();
 			if (!j.is_object())
 				return false;
+			const std::string want_provider = canonical_provider_for_cache(cfg);
+			const std::string want_endpoint = canonical_endpoint_for_cache(cfg);
 			if (!j.contains("prompt_version") || !j["prompt_version"].is_number_integer() || j["prompt_version"].get<int>() != kPromptVersion)
+				return false;
+			if (!j.contains("provider") || !j["provider"].is_string() || trim_ascii(j["provider"].get<std::string>()) != want_provider)
+				return false;
+			if (!j.contains("endpoint") || !j["endpoint"].is_string() || j["endpoint"].get<std::string>() != want_endpoint)
 				return false;
 			if (!j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>() != cfg.model)
 				return false;
@@ -441,6 +460,8 @@ namespace review
 				{ "hash", q.hash },
 				{ "knowledge_points", item.knowledge_points },
 				{ "confidence", item.confidence },
+				{ "provider", canonical_provider_for_cache(cfg) },
+				{ "endpoint", canonical_endpoint_for_cache(cfg) },
 				{ "model", cfg.model },
 				{ "send_content", cfg.send_content },
 				{ "updated_at", updated_at }
@@ -1444,8 +1465,14 @@ namespace review
 				}
 			}
 
+			const std::string norm_provider = canonical_provider_for_cache(cfg);
+			const std::string norm_endpoint = canonical_endpoint_for_cache(cfg);
 			auto compute_cluster_sig = [&](const std::vector<size_t>& c) -> std::string {
-				std::string s = "v" + std::to_string(kPromptVersion) + "|" + cfg.model + "|" + (cfg.send_content ? "1" : "0");
+				std::string s = "v" + std::to_string(kPromptVersion)
+					+ "|" + norm_provider
+					+ "|" + norm_endpoint
+					+ "|" + cfg.model
+					+ "|" + (cfg.send_content ? "1" : "0");
 				for (size_t idx : c)
 				{
 					s += "|" + std::to_string(snapshot[idx].type)
@@ -1522,14 +1549,31 @@ namespace review
 			for (const auto& c : unique_clusters)
 			{
 				const std::string sig = compute_cluster_sig(c);
-				if (clusters_cache.contains(sig) && clusters_cache[sig].is_object()
-					&& clusters_cache[sig].contains("groups") && clusters_cache[sig]["groups"].is_array())
+				bool cluster_cache_hit = false;
+				if (clusters_cache.contains(sig) && clusters_cache[sig].is_object())
 				{
-					std::unordered_set<size_t> allowed(c.begin(), c.end());
-					parse_verified_groups_json(clusters_cache[sig]["groups"], allowed, ai_groups);
-					++cached_cluster_hits;
+					const auto& centry = clusters_cache[sig];
+					const bool meta_ok =
+						centry.contains("prompt_version") && centry["prompt_version"].is_number_integer()
+						&& centry["prompt_version"].get<int>() == kPromptVersion
+						&& centry.contains("provider") && centry["provider"].is_string()
+						&& trim_ascii(centry["provider"].get<std::string>()) == norm_provider
+						&& centry.contains("endpoint") && centry["endpoint"].is_string()
+						&& centry["endpoint"].get<std::string>() == norm_endpoint
+						&& centry.contains("model") && centry["model"].is_string()
+						&& centry["model"].get<std::string>() == cfg.model
+						&& centry.contains("send_content") && centry["send_content"].is_boolean()
+						&& centry["send_content"].get<bool>() == cfg.send_content
+						&& centry.contains("groups") && centry["groups"].is_array();
+					if (meta_ok)
+					{
+						std::unordered_set<size_t> allowed(c.begin(), c.end());
+						parse_verified_groups_json(centry["groups"], allowed, ai_groups);
+						++cached_cluster_hits;
+						cluster_cache_hit = true;
+					}
 				}
-				else
+				if (!cluster_cache_hit)
 				{
 					pending_clusters.push_back({ sig, c });
 				}
@@ -1599,6 +1643,8 @@ namespace review
 										ai_groups.push_back(std::move(g));
 									clusters_cache[pc.sig] = {
 										{ "prompt_version", kPromptVersion },
+										{ "provider", norm_provider },
+										{ "endpoint", norm_endpoint },
 										{ "model", cfg.model },
 										{ "send_content", cfg.send_content },
 										{ "groups", parsed["groups"] }
