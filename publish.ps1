@@ -18,6 +18,10 @@ function Assert-Asset([string]$Reference, [string]$Source, [string]$BaseDirector
 }
 
 $assets = Join-Path $PSScriptRoot 'assets'
+$aiExample = Join-Path $PSScriptRoot 'data\ai.example.json'
+if (!(Test-Path -LiteralPath $aiExample -PathType Leaf)) {
+    throw "Missing required AI example config: $aiExample"
+}
 $sourceFiles = @(Get-ChildItem (Join-Path $PSScriptRoot 'Server') -Filter '*.cpp')
 $sourceFiles += @(Get-ChildItem (Join-Path $assets 'js') -Filter '*.js')
 if (Test-Path (Join-Path $assets 'templates')) {
@@ -46,6 +50,9 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $stage 'Server.exe')
     Copy-Item -LiteralPath $assets -Destination $stage -Recurse
+    $stageData = Join-Path $stage 'data'
+    New-Item -ItemType Directory -Path $stageData -Force | Out-Null
+    Copy-Item -LiteralPath $aiExample -Destination (Join-Path $stageData 'ai.example.json')
     $bytes = (Get-ChildItem $stage -Recurse -File | Measure-Object -Property Length -Sum).Sum
     if ($bytes -gt 12000000) { throw "Unpacked deployment exceeds 12 MB: $bytes bytes" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem

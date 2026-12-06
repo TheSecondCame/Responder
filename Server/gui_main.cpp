@@ -9,6 +9,9 @@
 #include "gui_theme.h"
 #include "gui_controls.h"
 #include "question_dialog.h"
+#include "review_dialog.h"
+#include "ai_client.h"
+#include "problem_review.h"
 
 #include <commdlg.h>
 #include <shellapi.h>
@@ -17,6 +20,7 @@
 #include <cstdio>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,6 +71,7 @@ namespace
 	HWND g_btn_dedup = nullptr;
 	HWND g_btn_backup = nullptr;
 	HWND g_btn_restore = nullptr;
+	HWND g_btn_ai_review = nullptr;
 	HWND g_btn_browser = nullptr;
 
 	std::thread g_op_thread;
@@ -74,6 +79,9 @@ namespace
 	std::thread g_stop_thread;
 	bool g_close_pending = false;
 	std::atomic<bool> g_op_running{ false };
+	bool g_ai_enabled = false;
+	std::mutex g_gui_review_mutex;
+	std::optional<review::ProblemReviewReport> g_gui_review_report;
 	std::atomic<bool> g_stopping{ false };
 	std::atomic<bool> g_starting{ false };
 	std::string g_last_shown_pin;
@@ -359,6 +367,8 @@ namespace
 		EnableWindow(g_btn_dedup, enabled);
 		EnableWindow(g_btn_backup, enabled);
 		EnableWindow(g_btn_restore, enabled);
+		if (g_btn_ai_review)
+			EnableWindow(g_btn_ai_review, enabled && g_ai_enabled);
 		HWND hwnd = GetParent(g_btn_backup);
 		EnableWindow(GetDlgItem(hwnd, BankAdd), enabled);
 		EnableWindow(GetDlgItem(hwnd, BankFilter), enabled);
@@ -403,12 +413,13 @@ namespace
 		struct OpDoneNotifier
 		{
 			HWND target;
+			int op_id;
 			~OpDoneNotifier()
 			{
 				g_op_running = false;
-				if (target) PostMessageW(target, WM_APP_OP_FINISHED, 0, 0);
+				if (target) PostMessageW(target, WM_APP_OP_FINISHED, static_cast<WPARAM>(op_id), 0);
 			}
-		} done{ hwnd };
+		} done{ hwnd, op };
 
 		struct StagedCleanup
 		{
@@ -424,6 +435,35 @@ namespace
 				}
 			}
 		} cleanup{ &staged_upload_file };
+
+		if (op == IDC_BTN_AI_REVIEW)
+		{
+			struct GuiProcessReviewRelease
+			{
+				~GuiProcessReviewRelease() { review::end_process_review(); }
+			} processReviewGuard;
+
+			try
+			{
+				const ai::AiConfig cfg = ai::load_ai_config("data/ai.json");
+				review::ProblemReviewReport rep = review::run_problem_review(
+					cfg, g_bank_service.paths(), pl, &pl_unused, &review::process_review_cancel_token(), {}, &std::cout);
+				{
+					std::lock_guard<std::mutex> lk(g_gui_review_mutex);
+					g_gui_review_report = std::move(rep);
+				}
+			}
+			catch (const std::exception& e)
+			{
+				std::cout << "AI 审查发生异常：" << e.what() << std::endl;
+			}
+			catch (...)
+			{
+				std::cout << "AI 审查发生未知异常。" << std::endl;
+			}
+			std::cout << "=== AI 审查结束 ===" << std::endl;
+			return;
+		}
 
 		std::lock_guard bank_lock(problem_bank_mutex);
 
@@ -770,6 +810,7 @@ namespace
 		place(BankSearch, x + 32, 144, (std::max)(60, inner - 184 - 40), 20, problems);
 		place(BankClearSearch, x + inner - 176, 138, 58, 32, problems);
 		place(BankFilter, x + inner - 110, 138, 110, 32, problems);
+		place(IDC_BTN_AI_REVIEW, rightEdge - 320, 90, 104, 34, problems && g_ai_enabled);
 		place(BankEdit, rightEdge - 208, 90, 96, 34, problems);
 		place(BankAdd, rightEdge - 104, 90, 104, 34, problems);
 		g_box_bank_list = { S(x), S(180), S(x + inner), S(180 + (std::max)(46, h - 338)) };
@@ -820,7 +861,7 @@ namespace
 			IDC_BTN_COPY_LAN, IDC_BTN_COPY_PIN, IDC_BTN_RESET_AUTH, IDC_HINT, BankClearSearch, IDC_STATIC_PB2 };
 		static const int uiIds[]    = { NavService, NavProblems, NavMatches, NavSettings, MatchOpen, MatchRefresh,
 			MatchList, AutoScroll, IDC_STATIC_URL1, IDC_STATIC_URL2, IDC_STATIC_PIN, IDC_BTN_START, IDC_BTN_STOP,
-			IDC_BTN_BROWSER, BankSearchLabel, BankSearch, BankFilter, BankEdit, BankAdd, BankList,
+			IDC_BTN_BROWSER, BankSearchLabel, BankSearch, BankFilter, IDC_BTN_AI_REVIEW, BankEdit, BankAdd, BankList,
 			IDC_BTN_CONVERT, IDC_BTN_MERGE, IDC_BTN_DEDUP, IDC_BTN_BACKUP, IDC_BTN_RESTORE };
 		static const int monoIds[]  = { IDC_URL_LOCAL, IDC_URL_LAN, IDC_LOG };
 		static const int statIds[]  = { IDC_STATS };
@@ -1015,6 +1056,8 @@ namespace
 			g_btn_dedup = Mk(hwnd, L"BUTTON", L"去除重复题", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_DEDUP, fonts.ui);
 			g_btn_backup = Mk(hwnd, L"BUTTON", L"立即备份", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_BACKUP, fonts.ui);
 			g_btn_restore = Mk(hwnd, L"BUTTON", L"从备份恢复", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_RESTORE, fonts.ui);
+			g_btn_ai_review = Mk(hwnd, L"BUTTON", L"AI 审查", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_AI_REVIEW, fonts.ui);
+			g_ai_enabled = ai::load_ai_config("data/ai.json").enabled;
 
 			// ---- 日志卡片 ----
 			Mk(hwnd, L"STATIC", L"运行日志", SS_LEFT, 0, 0, 0, 0, IDC_STATIC_LOG, fonts.sect);
@@ -1186,7 +1229,11 @@ namespace
 				currentPage = id;
 				SetText(GetDlgItem(hwnd, IDC_TITLE), pageNames[id - NavService]);
 				if (id == NavMatches) RefreshMatches(hwnd);
-				if (id == NavProblems && !g_op_running) RefreshBank(hwnd);
+				if (id == NavProblems)
+				{
+					g_ai_enabled = ai::load_ai_config("data/ai.json").enabled;
+					if (!g_op_running) RefreshBank(hwnd);
+				}
 				LayoutControls(hwnd);
 				RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 				return 0;
@@ -1289,6 +1336,11 @@ namespace
 			case IDC_BTN_MERGE:
 			{
 				if (HIWORD(wp) != BN_CLICKED || g_op_running || g_close_pending) return 0;
+				if (review::is_process_review_running())
+				{
+					MessageBoxW(hwnd, L"网页端正在执行 AI 审查，请等待完成后再执行此操作。", L"提示", MB_ICONWARNING);
+					return 0;
+				}
 				std::string file = PickTextFile(hwnd);
 				if (file.empty()) return 0;
 				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
@@ -1320,6 +1372,11 @@ namespace
 			case IDC_BTN_RESTORE:
 			{
 				if (HIWORD(wp) != BN_CLICKED || g_op_running || g_close_pending) return 0;
+				if (id != IDC_BTN_BACKUP && review::is_process_review_running())
+				{
+					MessageBoxW(hwnd, L"网页端正在执行 AI 审查，请等待完成后再执行此操作。", L"提示", MB_ICONWARNING);
+					return 0;
+				}
 				if (id == IDC_BTN_DEDUP)
 				{
 					if (MessageBoxW(hwnd,
@@ -1347,6 +1404,71 @@ namespace
 					g_op_running = false;
 					SetOperationButtonsEnabled(TRUE);
 					AppendLog(L"启动题库操作线程失败：" + ToWide(e.what()));
+				}
+				return 0;
+			}
+			case IDC_BTN_AI_REVIEW:
+			{
+				if (HIWORD(wp) != BN_CLICKED || g_op_running || g_close_pending) return 0;
+				const ai::AiConfig cfg = ai::load_ai_config("data/ai.json");
+				g_ai_enabled = cfg.enabled;
+				if (!cfg.enabled)
+				{
+					LayoutControls(hwnd);
+					return 0;
+				}
+				if (!cfg.config_error.empty())
+				{
+					MessageBoxW(hwnd, ToWide(cfg.config_error).c_str(), L"AI 审查", MB_ICONERROR);
+					return 0;
+				}
+				bool bankHealthy = true;
+				{
+					std::lock_guard<std::mutex> lk(problem_bank_mutex);
+					bankHealthy = pl.integrity_ok;
+				}
+				if (!bankHealthy)
+				{
+					MessageBoxW(hwnd,
+						L"当前题库存在完整性异常（维护模式），请先从备份恢复或重新转换题库后再进行审查。",
+						L"AI 审查", MB_ICONWARNING);
+					return 0;
+				}
+				std::wstring confirmMsg = L"将执行「本地确定性预筛 + AI 重复考点审查」：\n\n"
+					L"· 模型：" + ToWide(cfg.model) + L"\n"
+					L"· 接口：" + ToWide(cfg.endpoint) + L"\n"
+					L"· 发送范围：" + (cfg.send_content
+						? L"完整题目内容（将发送题干、答案、选项/线索与难度给外部 AI）"
+						: L"脱敏模式（将发送题干与答案给外部 AI，不含选项/线索等元数据）")
+					+ L"\n\n内容未变的题目将直接命中本地缓存。审查过程中仅输出重复告警，不会自动删除或修改任何题目内容。\n\n确定开始？";
+				if (MessageBoxW(hwnd, confirmMsg.c_str(), L"确认开始 AI 审查", MB_ICONINFORMATION | MB_YESNO) != IDYES)
+					return 0;
+				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
+				if (g_op_thread.joinable()) g_op_thread.join();
+				std::string activeOwner;
+				if (!review::try_begin_process_review("desktop", activeOwner))
+				{
+					MessageBoxW(hwnd, L"网页端正在执行 AI 审查，请等待网页端审查完成或取消后再试。", L"AI 审查", MB_ICONWARNING);
+					return 0;
+				}
+				{
+					std::lock_guard<std::mutex> lk(g_gui_review_mutex);
+					g_gui_review_report.reset();
+				}
+				g_op_running = true;
+				SetOperationButtonsEnabled(FALSE);
+				SetText(g_stats, L"正在后台执行 AI 重复考点审查（可在「服务管理」日志区查看实时进度，不阻塞比赛抽题）…");
+				try
+				{
+					g_op_thread = std::thread(RunProblemOperation, IDC_BTN_AI_REVIEW, hwnd, std::string{});
+				}
+				catch (const std::exception& e)
+				{
+					review::end_process_review();
+					g_op_running = false;
+					SetOperationButtonsEnabled(TRUE);
+					AppendLog(L"启动 AI 审查线程失败：" + ToWide(e.what()));
+					RefreshBank(hwnd);
 				}
 				return 0;
 			}
@@ -1410,6 +1532,22 @@ namespace
 					SetOperationButtonsEnabled(TRUE);
 					if (currentPage == NavProblems) RefreshBank(hwnd);
 				}
+				if (static_cast<int>(wp) == IDC_BTN_AI_REVIEW)
+				{
+					std::optional<review::ProblemReviewReport> rep;
+					{
+						std::lock_guard<std::mutex> lk(g_gui_review_mutex);
+						rep = std::move(g_gui_review_report);
+						g_gui_review_report.reset();
+					}
+					if (rep.has_value() && !rep->cancelled)
+					{
+						const ReviewDialogResult dlgRes = ShowReviewResultDialog(
+							hwnd, *rep, g_bank_service, pl, pl_unused);
+						if (dlgRes.deleted && currentPage == NavProblems)
+							RefreshBank(hwnd);
+					}
+				}
 			}
 			return 0;
 		}
@@ -1429,6 +1567,8 @@ namespace
 					return 0;
 			}
 			g_close_pending = true;
+			if (review::get_process_review_owner() == "desktop")
+				review::request_cancel_process_review();
 			KillTimer(hwnd, kSearchDebounceTimerId);
 			for (int nav = NavService; nav <= NavSettings; ++nav)
 				EnableWindow(GetDlgItem(hwnd, nav), FALSE);
@@ -1447,6 +1587,7 @@ namespace
 		}
 
 		case WM_DESTROY:
+			review::request_cancel_process_review();
 			KillTimer(hwnd, kUiRefreshTimerId);
 			KillTimer(hwnd, kSearchDebounceTimerId);
 			server_core::stop();

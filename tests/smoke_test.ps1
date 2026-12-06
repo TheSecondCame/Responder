@@ -150,6 +150,11 @@ try {
     $stagedExe = Join-Path $staging "Server.exe"
     Copy-Item $resolvedExe $stagedExe -Force
     Copy-Item $resolvedAssets (Join-Path $staging "assets") -Recurse -Force
+    $bundledAiExample = Join-Path (Split-Path $resolvedAssets -Parent) "data\ai.example.json"
+    if (Test-Path -LiteralPath $bundledAiExample -PathType Leaf) {
+        New-Item -ItemType Directory -Path (Join-Path $staging "data") -Force | Out-Null
+        Copy-Item -LiteralPath $bundledAiExample (Join-Path $staging "data\ai.example.json") -Force
+    }
 
     $logPath = Join-Path $staging "server.log"
     $stdoutPath = Join-Path $staging "stdout.log"
@@ -286,6 +291,50 @@ try {
     $rProblems = Invoke-WebRequest -Uri "$baseUrl/main/problems" -WebSession $webSession -UseBasicParsing
     if ($rProblems.StatusCode -ne 200 -or $rProblems.Content -notmatch 'id="problemForm"' -or $rProblems.Content -match 'window\.location\.href\s*=\s*"/"') {
         throw "Authenticated GET /main/problems failed content validation"
+    }
+    if ($rProblems.Content -match 'id="aiReviewSection"') {
+        throw "AI review section should not render when data/ai.json is absent"
+    }
+    $rAiOff = Invoke-JsonPost -Uri "$baseUrl/main/problems/review" -Body "confirmed=1" -WebSession $webSession
+    if ($rAiOff.StatusCode -ne 403 -or $rAiOff.Json.error -ne "ai_review_disabled") {
+        throw "Expected 403 ai_review_disabled when data/ai.json is absent, got $($rAiOff.StatusCode): $($rAiOff.Raw)"
+    }
+
+    # Verify bundled ai.example.json exists and enabled-AI UI/security routes behave correctly
+    $stagedAiExample = Join-Path $staging "data\ai.example.json"
+    if (Test-Path -LiteralPath $bundledAiExample -PathType Leaf) {
+        if (-not (Test-Path -LiteralPath $stagedAiExample -PathType Leaf)) {
+            throw "Expected data/ai.example.json in published bundle staging"
+        }
+        $exampleObj = (Get-Content -LiteralPath $stagedAiExample -Raw -Encoding UTF8) | ConvertFrom-Json
+        if ($exampleObj.enabled -ne $false) {
+            throw "ai.example.json must default enabled=false"
+        }
+    }
+    $stagedAiJson = Join-Path $staging "data\ai.json"
+    try {
+        $enabledCfg = @{
+            enabled = $true
+            provider = "local-only"
+            endpoint = "https://api.example.invalid/v1/chat/completions"
+            model = "smoke-local"
+            send_content = $false
+        } | ConvertTo-Json
+        [System.IO.File]::WriteAllText($stagedAiJson, $enabledCfg, (New-Object System.Text.UTF8Encoding($false)))
+        $rProblemsAi = Invoke-WebRequest -Uri "$baseUrl/main/problems" -WebSession $webSession -UseBasicParsing
+        if ($rProblemsAi.StatusCode -ne 200 -or $rProblemsAi.Content -notmatch 'id="aiReviewSection"' -or $rProblemsAi.Content -notmatch 'id="btnCancelAiReview"') {
+            throw "Expected aiReviewSection and cancel button when AI review is enabled"
+        }
+        $rUnauthAi = Invoke-JsonPost -Uri "$baseUrl/main/problems/review" -Body "confirmed=1"
+        if ($rUnauthAi.StatusCode -ne 401) {
+            throw "Expected 401 for unauthenticated POST /main/problems/review, got $($rUnauthAi.StatusCode)"
+        }
+        $rCsrfAi = Invoke-JsonPost -Uri "$baseUrl/main/problems/review" -Body "confirmed=1" -Headers @{ Origin = "https://evil.example" } -WebSession $webSession
+        if ($rCsrfAi.StatusCode -ne 403 -or $rCsrfAi.Json.error -ne "csrf_forbidden") {
+            throw "Expected 403 csrf_forbidden for cross-origin POST /main/problems/review, got $($rCsrfAi.StatusCode)"
+        }
+    } finally {
+        Remove-Item -LiteralPath $stagedAiJson -Force -ErrorAction SilentlyContinue
     }
 
     $rBackup = Invoke-WebRequest -Uri "$baseUrl/main/problems" -Method Post -WebSession $webSession -Body "action=backup" -ContentType "application/x-www-form-urlencoded" -UseBasicParsing

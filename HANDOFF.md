@@ -6,7 +6,7 @@
 | 交接时间 | 2026-12-04 |
 | 参考文档 | 原有系统基线说明见 [开发者交接文档.md](file:///e:/Responder-main/开发者交接文档.md) 与 [README.md](file:///e:/Responder-main/README.md) |
 | 本轮目标 | 按依赖顺序完成架构重构（**#11 → #30 → #31 → #32 → #33**）、代码审查修复（**#39 → #49**）及 [01-独立复审报告.md](file:///e:/Responder-main/review/01-独立复审报告.md) 全部复审问题修复（H1–H4、M1–M21、L2/L4–L11） |
-| 当前状态 | **#11–#33（5 / 5）、#39–#49（11 / 11）与独立复审报告问题（P0/P1 全量 + 安全 P2）已全部落地并通过 Build 528 全量实测** |
+| 当前状态 | **#11–#33（5 / 5）、#39–#49（11 / 11）、独立复审全量修复，以及 Issue #2「AI 重复考点审查」+ 第三方独立审查 P0/P1 修复已全部落地并通过 Build 528 全量实测** |
 
 ---
 
@@ -20,6 +20,7 @@
 | 4 | **#32** | 剥离 C++ 内联 HTML/JS 模板，统一接口响应格式与 SweetAlert 版本 | **已完成并验证** | 建立 `template_engine`、12 个 HTML 模板、4 个页面 JS、统一 `{ ok, error, data }` JSON API 与 SweetAlert2；删除 `sweetalert.min.js` |
 | 5 | **#33** | 模块化拆分 `assets/js/competition_display.js`，收敛全局状态机 | **已完成并验证** | 拆分为 6 个独立 IIFE 模块 + 1 个薄入口并收敛至 `DisplayState`，扩展信息题自动下一信息与可抢答倒计时，18 组 JS 单测全绿 |
 | 6 | **复审全量修复** | 落地 [01-独立复审报告.md](file:///e:/Responder-main/review/01-独立复审报告.md) 全部 P0/P1/P2 修复 | **已完成并验证** | 覆盖 H1–H4（严格 `.txt`/预发布校验与多代恢复、去全局死锁+`503`、全方法/chunked pre-routing 门禁、前端 401/403 恢复）、M1–M21（大屏状态机/单飞锁/幂等/`session` 落盘/维护模式/日志轮转/测试真绿/`build_updater` CTest）与 L2/L4–L11，CTest 3/3 + 冒烟 + 实测探针全绿 |
+| 7 | **#2 + 第三方复审修复** | AI 重复考点审查及全量安全/一致性加固 | **已完成并验证** | 覆盖 P0 本地预筛（归一化/SimHash/3-gram 倒排与四段鸽笼索引）+ P1 AI 语义标注/双层缓存/簇内判重（支持自定义 `provider`、异步取消、`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`）+ P2 桌面端与网页端审删面板，以及第三方独立审查 P0-1..P0-4、P1 全项与 `info_12.json` 修复 |
 
 ---
 
@@ -208,22 +209,34 @@
 
 ---
 
-## 3. 实测验证记录（Build 528，独立复审全量修复后实测）
+### 2.7 Issue #2「AI 重复考点审查」与独立审查 P0/P1 全量修复
+
+1. **核心模块与桌面/网页协同**
+   - [Server/ai_client.h](file:///e:/Responder-main/Server/ai_client.h) / [Server/ai_client.cpp](file:///e:/Responder-main/Server/ai_client.cpp)：采用 `WINHTTP_FLAG_ASYNC` 实现 ~50ms 级可取消外部调用（支持环境变量 `RESPONDER_AI_KEY`、任意自定义 `provider`）；设置 `WINHTTP_OPTION_REDIRECT_POLICY_NEVER` 严格拒绝 3xx 跨主机重定向（绝不转发 `Authorization` 或重放请求体）；默认拒绝非回环 `http://`（需显式 `allow_insecure_http=true`）；提供 `compute_endpoint_cache_digest` 对规范化端点计算不可逆 SHA-256 摘要（`endpoint_hash`，使用 WinHTTP URL 拆解与 Windows CNG `BCrypt`，排除 `api_key`、磁盘绝不落盘任何明文端点 URL 或密钥）；错误响应体白名单摘要抽取与 `Bearer`/`sk-` 密钥脱敏（`redact_secrets`）。
+   - [Server/problem_review.h](file:///e:/Responder-main/Server/problem_review.h) / [Server/problem_review.cpp](file:///e:/Responder-main/Server/problem_review.cpp)：P0 本地确定性预筛（保留数学/代码运算符、$O(N)$ 精确去重 + 3-gram 前缀倒排索引 + SimHash 四段 16-bit 鸽笼索引，8,000 题毫秒级完成）与 P1 AI 语义标注/簇内判重；进程级 `try_begin_process_review`/`end_process_review` 实现桌面端与 Web 端及题库变更操作完全互斥；先判定 `report.ok` 再落盘 `review_YYYYMMDD_HHMMSS_mmm_seq.json`（保留最近 20 份）；`kPromptVersion=2` 双层缓存（同时绑定规范化 `provider`、不可逆 `endpoint_hash`、`model`、`send_content` 与题目内容摘要，不写入任何明文端点 URL 或密钥）及 `bank_signature` 过期告警与重叠组合并；通过 `ProblemBankService::update_tags_unlocked` 原子回写 `tags`。
+   - [Server/problem_pages.cpp](file:///e:/Responder-main/Server/problem_pages.cpp) / [Server/review_dialog.h](file:///e:/Responder-main/Server/review_dialog.h) / [Server/review_dialog.cpp](file:///e:/Responder-main/Server/review_dialog.cpp) / [assets/js/problem_manage.js](file:///e:/Responder-main/assets/js/problem_manage.js)：新增 `POST /main/problems/review/cancel` 与桌面后台删题线程；删题接口强制要求非空 `hash` 且必须命中最近审查报告；修复 [assets/js/main.js](file:///e:/Responder-main/assets/js/main.js) 与 [assets/js/problem_manage.js](file:///e:/Responder-main/assets/js/problem_manage.js) 中 SweetAlert2 位置参数 `html` XSS，区分 `!report.ok` 与空结果并恢复按钮与进度条状态。
+2. **题库容错、发布打包与工作区修复**
+   - [Server/responder_problem.cpp](file:///e:/Responder-main/Server/responder_problem.cpp)：可选字段 `tags` 采用宽松容错解析（`null`/非字符串/空串警告跳过而不触发整库维护模式），`publish_problem_bank` 检查回滚 `MoveFileExW` 返回值并记录 `[ERROR]`。
+   - [Server/problem_bank_service.cpp](file:///e:/Responder-main/Server/problem_bank_service.cpp)：`delete_problems_unlocked` 与 `run_*_unlocked` 统一检查 `is_review_active()`；`delete_problems_unlocked` 提交落盘后立即写入含转义与 `old_id->new_id` 映射的 `[AUDIT]` 日志、使用唯一 `.tmp` 文件并原子交换 `analysis/` 缓存；`run_restore_unlocked` 恢复前备份当前有效库并保留历史审查报告。
+   - [publish.ps1](file:///e:/Responder-main/publish.ps1) / [.github/workflows/windows-ci.yml](file:///e:/Responder-main/.github/workflows/windows-ci.yml) / [tests/smoke_test.ps1](file:///e:/Responder-main/tests/smoke_test.ps1) / [README.md](file:///e:/Responder-main/README.md)：发布包默认附带 [data/ai.example.json](file:///e:/Responder-main/data/ai.example.json)（不包含 `data/ai.json`）；`/W4 /WX` 扩展至全部 15 个核心与 Win32 GUI 源文件；冒烟测试增加 AI 禁用/启用/401/CSRF 校验；修复工作区损坏文件 `data/problems/info_12.json` 与 `data/problems_backup/info_12.json` 并新增 `.gitignore`。
+
+---
+
+## 3. 实测验证记录（Build 528，Issue #2 与独立复审全量修复后实测）
 
 | 验证项 | 执行命令 / 范围 | 实测结果 |
 |---|---|---|
-| MSBuild 全量清理重建 `Debug\|x64` | `msbuild "Responder by STA.slnx" /p:Configuration=Debug /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m` | **通过**（`0 个警告，0 个错误`，`45.47s`） |
-| MSBuild 全量清理重建 `Release\|x64` | `msbuild "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m` | **通过**（`0 个警告，0 个错误`，`43.63s`，同步至根 `Server.exe`） |
-| `/W4 /WX` 核心模块静态检查 | `cl /nologo /c /EHsc /std:c++20 /utf-8 /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /IServer ...`（`encoding.cpp`、`logging.cpp`、`template_engine.cpp`、`competition_scoring.cpp`、`problem_bank_service.cpp`、`build_updater.cpp`） | **通过**（6 模块全部 0 警告 0 错误） |
-| CMake + CTest 全量套件 | `cmake -B build_cmake -S . && cmake --build build_cmake --config Release && ctest --test-dir build_cmake --output-on-failure -C Release` | **100% 通过（3 / 3）**：`cpp_regression_tests`（**37** 组测试函数，`6.54 sec`；含 20/20 连续压力通过）、`js_display_flow_tests`（**18** 组测试，`0.14 sec`）、`build_updater_tests`（`0.12 sec`）
-| JS 模块单测与流程测试 | `node .\tests\display_flow_test.js` | **通过**：`All JS display flow tests passed.`（18 组全绿） |
-| 产物与资产校验打包 | `powershell -ExecutionPolicy Bypass -File .\publish.ps1` | **通过**：`Responder-x64.zip` `2,857,881` bytes，解包 `4,520,815` bytes；ZIP SHA256 `6F5EEC496FB128BEC9CA623AF1FDBF5613F7ECABF3C220C7DD2094CD4384EB03` |
+| MSBuild 全量清理重建 `Debug\|x64` | `msbuild "Responder by STA.slnx" /t:Rebuild /p:Configuration=Debug /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m` | **通过**（`0 个警告，0 个错误`，`47.89s`） |
+| MSBuild 全量清理重建 `Release\|x64` | `msbuild "Responder by STA.slnx" /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m` | **通过**（`0 个警告，0 个错误`，`47.51s`，同步至根 `Server.exe`） |
+| `/W4 /WX` 核心与 GUI 全模块检查 | 10 核心服务端（`ai_client.cpp`、`encoding.cpp`、`logging.cpp`、`template_engine.cpp`、`competition_scoring.cpp`、`problem_bank_service.cpp`、`problem_review.cpp`、`problem_pages.cpp`、`Server.cpp`、`build_updater.cpp`）+ 5 GUI 模块（`gui_controls.cpp`、`gui_theme.cpp`、`question_dialog.cpp`、`review_dialog.cpp`、`gui_main.cpp`） | **通过**（15 模块全部 0 警告 0 错误） |
+| CMake + CTest 全量套件 | `cmake -B build_cmake -S . -DRESPONDER_REQUIRE_NODE_TESTS=ON && cmake --build build_cmake --config Release && ctest --test-dir build_cmake --output-on-failure -C Release` | **100% 通过（3 / 3，14.07s）**：`cpp_regression_tests`（**40** 组函数，`13.77 sec`）、`js_display_flow_tests`（`0.16 sec`）、`build_updater_tests`（`0.13 sec`） |
+| JS 流程单测 | `node .\tests\display_flow_test.js` | **通过**：`All JS display flow tests passed.` |
+| 产物与资产校验打包 | `powershell -ExecutionPolicy Bypass -File .\publish.ps1` | **通过**：`Responder-x64.zip` `3,036,586` bytes，解包 `4,924,893` bytes（含 `data/ai.example.json`、不含 `data/ai.json`），ZIP SHA256 `BC7C79E09E88343D65D35EC1B5BFB2BF0CF79C864E23DA711C4925B18E5E496F` |
 | PE 头检验 | `.\tests\smoke_test.ps1 -ExePath .\x64\Release\Server.exe -VerifyPeOnly` | **通过**：`machine=0x8664 (x64)`, `magic=0x020B (PE32+)`, `subsystem=2 (Windows GUI)` |
-| 全量 HTTP + 多端口并发冒烟 | `.\tests\smoke_test.ps1 -ExePath .\Server.exe -AssetsDir .\assets`（默认 `8087`）与 `-Port 18087` | **全部通过**：占位端口 `--console` 非零退出、20 个页面资产与 `Cache-Control: no-cache`、真暂停恢复、100 并发计分确定性终值及跨端口 `--port 18087` 全部通过 |
-| 隔离副本专项 HTTP 探针 | 覆盖 H1（畸形导入不毁坏题库与恢复）、H3（未认证非 POST/chunked pre-routing 拒绝）、L11（CSP 等安全头）、M13（`POST /logout_all`）、200 并发 `GET /main` | **全部通过**：`h1=pass`、`h3=pass`、`l11=pass`、`m13=pass`、200 并发 `200`（`0` RST/`503`） |
-| 根目录发布产物 | 根目录 `Server.exe`（与 `x64\Release\Server.exe` 一致） | `1,179,648` bytes，SHA256：`38222798DB8C7DF9F41889DC4B334165600528646FB89078E80D7F49FBBDEDDA` |
+| 解包 HTTP 冒烟校验 | `.\tests\smoke_test.ps1 -ExePath .\build_publish\Server.exe -AssetsDir .\build_publish\assets` | **通过**：20 个页面资产与 HTTP 全链路冒烟通过（`http://127.0.0.1:8087`） |
+| 根目录发布产物 | 根目录 `Server.exe`（与 `x64\Release\Server.exe` 一致） | `1,557,504` bytes，SHA256：`3426291009B37FF58DDF8CA96E23C1B286E5A005DC4B49972FF90C0BC1EF075C` |
 
-> 构建测试完成后，临时目录（`build_cmake`、`build_publish`、`build_ci`、`Responder-x64.zip`、`x64`、`Server\x64`、`Server\Server` 以及 `%TEMP%\responder_*`）已清理，保留根目录 `Server.exe` 与 [Server/build_updater.exe](file:///e:/Responder-main/Server/build_updater.exe) 使工作区保持可发布状态；工作区无残留 `data/` 或 `server.log`。
+> 构建测试完成后，临时目录（`build_cmake`、`build_publish`、`build_ci`、`Responder-x64.zip`、`x64`、`Server\x64`、`Server\Server` 以及 `%TEMP%\responder_*`）已清理，保留根目录 `Server.exe` 与 [Server/build_updater.exe](file:///e:/Responder-main/Server/build_updater.exe) 使工作区保持可发布状态；工作区不存在 `data/ai.json` 或测试残留 `server.log`。
 
 ---
 

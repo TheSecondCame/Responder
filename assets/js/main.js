@@ -96,13 +96,13 @@
             } else {
               btn.disabled = false;
               const msg = data.message || "清理失败";
-              if (typeof Swal !== "undefined") Swal.fire("清理失败", msg, "error");
+              if (typeof Swal !== "undefined") Swal.fire({ title: "清理失败", text: msg, icon: "error" });
               else alert(msg);
             }
           })
           .catch(() => {
             btn.disabled = false;
-            if (typeof Swal !== "undefined") Swal.fire("网络错误", "请求失败，请检查服务是否在线。", "error");
+            if (typeof Swal !== "undefined") Swal.fire({ title: "网络错误", text: "请求失败，请检查服务是否在线。", icon: "error" });
             else alert("请求失败，请检查服务是否在线。");
           });
       };

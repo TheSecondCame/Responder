@@ -1,0 +1,22 @@
+# Build outputs & CI/local temporary directories
+x64/
+Win32/
+Debug/
+Release/
+build/
+build_ci/
+build_cmake/
+build_publish/
+*.user
+*.suo
+*.aps
+*.ipch
+*.tlog
+*.log
+.vs/
+Responder-x64.zip
+
+# Runtime generated state & secrets (never commit API keys, live problem banks, or logs)
+data/*
+!data/ai.example.json
+server.log

@@ -1,0 +1,11 @@
+{
+  "enabled": false,
+  "provider": "openai-compatible",
+  "endpoint": "https://api.deepseek.com/chat/completions",
+  "model": "deepseek-chat",
+  "api_key": "",
+  "batch_size": 30,
+  "concurrency": 4,
+  "timeout_ms": 60000,
+  "send_content": false
+}
