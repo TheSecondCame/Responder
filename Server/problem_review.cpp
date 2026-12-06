@@ -388,9 +388,9 @@ namespace review
 			return p;
 		}
 
-		std::string canonical_endpoint_for_cache(const ai::AiConfig& cfg)
+		std::string endpoint_hash_for_cache(const ai::AiConfig& cfg)
 		{
-			return ai::sanitize_endpoint_for_cache(cfg.endpoint);
+			return ai::compute_endpoint_cache_digest(cfg.endpoint);
 		}
 
 		bool load_cached_analysis(
@@ -411,12 +411,12 @@ namespace review
 			if (!j.is_object())
 				return false;
 			const std::string want_provider = canonical_provider_for_cache(cfg);
-			const std::string want_endpoint = canonical_endpoint_for_cache(cfg);
+			const std::string want_endpoint_hash = endpoint_hash_for_cache(cfg);
 			if (!j.contains("prompt_version") || !j["prompt_version"].is_number_integer() || j["prompt_version"].get<int>() != kPromptVersion)
 				return false;
 			if (!j.contains("provider") || !j["provider"].is_string() || trim_ascii(j["provider"].get<std::string>()) != want_provider)
 				return false;
-			if (!j.contains("endpoint") || !j["endpoint"].is_string() || j["endpoint"].get<std::string>() != want_endpoint)
+			if (!j.contains("endpoint_hash") || !j["endpoint_hash"].is_string() || j["endpoint_hash"].get<std::string>() != want_endpoint_hash)
 				return false;
 			if (!j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>() != cfg.model)
 				return false;
@@ -461,7 +461,7 @@ namespace review
 				{ "knowledge_points", item.knowledge_points },
 				{ "confidence", item.confidence },
 				{ "provider", canonical_provider_for_cache(cfg) },
-				{ "endpoint", canonical_endpoint_for_cache(cfg) },
+				{ "endpoint_hash", endpoint_hash_for_cache(cfg) },
 				{ "model", cfg.model },
 				{ "send_content", cfg.send_content },
 				{ "updated_at", updated_at }
@@ -1466,11 +1466,11 @@ namespace review
 			}
 
 			const std::string norm_provider = canonical_provider_for_cache(cfg);
-			const std::string norm_endpoint = canonical_endpoint_for_cache(cfg);
+			const std::string norm_endpoint_hash = endpoint_hash_for_cache(cfg);
 			auto compute_cluster_sig = [&](const std::vector<size_t>& c) -> std::string {
 				std::string s = "v" + std::to_string(kPromptVersion)
 					+ "|" + norm_provider
-					+ "|" + norm_endpoint
+					+ "|" + norm_endpoint_hash
 					+ "|" + cfg.model
 					+ "|" + (cfg.send_content ? "1" : "0");
 				for (size_t idx : c)
@@ -1558,8 +1558,8 @@ namespace review
 						&& centry["prompt_version"].get<int>() == kPromptVersion
 						&& centry.contains("provider") && centry["provider"].is_string()
 						&& trim_ascii(centry["provider"].get<std::string>()) == norm_provider
-						&& centry.contains("endpoint") && centry["endpoint"].is_string()
-						&& centry["endpoint"].get<std::string>() == norm_endpoint
+						&& centry.contains("endpoint_hash") && centry["endpoint_hash"].is_string()
+						&& centry["endpoint_hash"].get<std::string>() == norm_endpoint_hash
 						&& centry.contains("model") && centry["model"].is_string()
 						&& centry["model"].get<std::string>() == cfg.model
 						&& centry.contains("send_content") && centry["send_content"].is_boolean()
@@ -1644,7 +1644,7 @@ namespace review
 									clusters_cache[pc.sig] = {
 										{ "prompt_version", kPromptVersion },
 										{ "provider", norm_provider },
-										{ "endpoint", norm_endpoint },
+										{ "endpoint_hash", norm_endpoint_hash },
 										{ "model", cfg.model },
 										{ "send_content", cfg.send_content },
 										{ "groups", parsed["groups"] }

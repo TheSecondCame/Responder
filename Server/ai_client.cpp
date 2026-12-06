@@ -9,7 +9,9 @@
 
 #include <Windows.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
@@ -22,6 +24,11 @@
 #include <thread>
 
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
+
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(Status) ((static_cast<NTSTATUS>(Status)) >= 0)
+#endif
 
 namespace ai
 {
@@ -751,16 +758,19 @@ namespace ai
 		return url + chat_suffix + query_part;
 	}
 
-	std::string sanitize_endpoint_for_cache(const std::string& raw)
+	std::string compute_endpoint_cache_digest(const std::string& raw)
 	{
 		std::string norm = normalize_chat_completions_endpoint(raw);
 		if (norm.empty())
 			return {};
 
+		std::string canonical;
 		const std::wstring wurl = utf8_to_wide_local(norm);
 		URL_COMPONENTSW uc{};
 		uc.dwStructSize = sizeof(uc);
 		uc.dwSchemeLength = static_cast<DWORD>(-1);
+		uc.dwUserNameLength = static_cast<DWORD>(-1);
+		uc.dwPasswordLength = static_cast<DWORD>(-1);
 		uc.dwHostNameLength = static_cast<DWORD>(-1);
 		uc.dwUrlPathLength = static_cast<DWORD>(-1);
 		uc.dwExtraInfoLength = static_cast<DWORD>(-1);
@@ -771,6 +781,17 @@ namespace ai
 			const std::string scheme = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? "https"
 				: (uc.nScheme == INTERNET_SCHEME_HTTP ? "http"
 				: to_lower_ascii(wide_to_utf8_local(std::wstring(uc.lpszScheme, uc.dwSchemeLength))));
+			std::string userinfo;
+			if ((uc.lpszUserName && uc.dwUserNameLength > 0) || (uc.lpszPassword && uc.dwPasswordLength > 0))
+			{
+				const std::string u = (uc.lpszUserName && uc.dwUserNameLength > 0)
+					? wide_to_utf8_local(std::wstring(uc.lpszUserName, uc.dwUserNameLength))
+					: "";
+				const std::string p = (uc.lpszPassword && uc.dwPasswordLength > 0)
+					? wide_to_utf8_local(std::wstring(uc.lpszPassword, uc.dwPasswordLength))
+					: "";
+				userinfo = u + ":" + p + "@";
+			}
 			std::string host = to_lower_ascii(wide_to_utf8_local(std::wstring(uc.lpszHostName, uc.dwHostNameLength)));
 			if (host.find(':') != std::string::npos && host.front() != '[')
 				host = "[" + host + "]";
@@ -789,54 +810,57 @@ namespace ai
 			if (path.empty())
 				path = "/";
 
-			std::string filtered_query;
+			std::string query;
 			if (uc.lpszExtraInfo && uc.dwExtraInfoLength > 0)
 			{
-				std::string extra = wide_to_utf8_local(std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength));
-				const size_t hash_pos = extra.find('#');
+				query = wide_to_utf8_local(std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength));
+				const size_t hash_pos = query.find('#');
 				if (hash_pos != std::string::npos)
-					extra.resize(hash_pos);
-				if (!extra.empty() && extra.front() == '?')
-				{
-					std::istringstream qss(extra.substr(1));
-					std::string pair;
-					while (std::getline(qss, pair, '&'))
-					{
-						if (pair.empty())
-							continue;
-						const size_t eq_pos = pair.find('=');
-						const std::string key = to_lower_ascii(eq_pos == std::string::npos ? pair : pair.substr(0, eq_pos));
-						const bool is_secret_param =
-							key.find("key") != std::string::npos
-							|| key.find("token") != std::string::npos
-							|| key.find("secret") != std::string::npos
-							|| key.find("pass") != std::string::npos
-							|| key.find("auth") != std::string::npos
-							|| key.find("sig") != std::string::npos
-							|| key == "pwd";
-						if (is_secret_param)
-							continue;
-						filtered_query.push_back(filtered_query.empty() ? '?' : '&');
-						filtered_query += pair;
-					}
-				}
+					query.resize(hash_pos);
 			}
-			return scheme + "://" + host + port_part + path + filtered_query;
+			canonical = scheme + "://" + userinfo + host + port_part + path + query;
+		}
+		else
+		{
+			const size_t frag_pos = norm.find('#');
+			if (frag_pos != std::string::npos)
+				norm.resize(frag_pos);
+			canonical = std::move(norm);
 		}
 
-		const size_t q_pos = norm.find_first_of("?#");
-		if (q_pos != std::string::npos)
-			norm.resize(q_pos);
-		const size_t scheme_pos = norm.find("://");
-		if (scheme_pos != std::string::npos)
+		const std::string preimage = "ep_v1|" + canonical;
+		BCRYPT_ALG_HANDLE hAlg = nullptr;
+		BCRYPT_HASH_HANDLE hHash = nullptr;
+		std::array<unsigned char, 32> digest{};
+		bool ok = false;
+
+		if (NT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))
+			&& NT_SUCCESS(BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0))
+			&& NT_SUCCESS(BCryptHashData(
+				hHash,
+				reinterpret_cast<PUCHAR>(const_cast<char*>(preimage.data())),
+				static_cast<ULONG>(preimage.size()),
+				0))
+			&& NT_SUCCESS(BCryptFinishHash(hHash, digest.data(), static_cast<ULONG>(digest.size()), 0)))
 		{
-			const size_t auth_start = scheme_pos + 3;
-			const size_t path_pos = norm.find('/', auth_start);
-			const size_t at_pos = norm.find('@', auth_start);
-			if (at_pos != std::string::npos && (path_pos == std::string::npos || at_pos < path_pos))
-				norm.erase(auth_start, at_pos - auth_start + 1);
+			ok = true;
 		}
-		return redact_secrets(norm);
+		if (hHash)
+			BCryptDestroyHash(hHash);
+		if (hAlg)
+			BCryptCloseAlgorithmProvider(hAlg, 0);
+		if (!ok)
+			throw std::runtime_error("BCrypt SHA-256 failed while computing endpoint cache digest");
+
+		static constexpr char kHex[] = "0123456789abcdef";
+		std::string hex;
+		hex.reserve(64);
+		for (unsigned char b : digest)
+		{
+			hex.push_back(kHex[(b >> 4) & 0x0Fu]);
+			hex.push_back(kHex[b & 0x0Fu]);
+		}
+		return hex;
 	}
 
 	bool is_loopback_endpoint(const std::string& url)

@@ -44,8 +44,8 @@ namespace ai
 	// 将类似 http://127.0.0.1:11434/v1 的基地址规范化为 .../chat/completions 端点。
 	std::string normalize_chat_completions_endpoint(const std::string& raw);
 
-	// 规范化端点用于缓存身份比对：统一大小写与默认端口，移除 URL 凭据与密钥类查询参数（绝不落盘任何密钥）。
-	std::string sanitize_endpoint_for_cache(const std::string& raw);
+	// 计算规范化端点 URL 的不可逆 SHA-256 摘要用于缓存身份比对（绝不持久化明文端点或 URL 凭据，也不混入独立配置的 api_key）。
+	std::string compute_endpoint_cache_digest(const std::string& raw);
 
 	// 判断端点是否为本机回环地址（127.0.0.1 / localhost / ::1）。
 	bool is_loopback_endpoint(const std::string& url);
