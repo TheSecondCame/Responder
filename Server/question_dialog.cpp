@@ -397,6 +397,7 @@ namespace gui
 						ProblemRecord q;
 						q.type = type;
 						q.level = form->level;
+						q.tags = form->original.tags;
 						if (q.level < 0) throw std::runtime_error("请选择难度。");
 						q.stem = required(QE_STEM, "请输入题干。");
 						if (type != 1)

@@ -178,8 +178,87 @@ namespace
 		return all_ok;
 	}
 
+	std::string sanitize_optional_tag(const std::string& raw, bool& truncated)
+	{
+		truncated = false;
+		std::string cleaned;
+		cleaned.reserve(raw.size());
+		for (unsigned char ch : raw)
+		{
+			if (ch < 0x20 || ch == 0x7F)
+				continue;
+			cleaned.push_back(static_cast<char>(ch));
+		}
+		size_t start = 0;
+		while (start < cleaned.size() && (cleaned[start] == ' ' || cleaned[start] == '\t' || cleaned[start] == '\r' || cleaned[start] == '\n'))
+			++start;
+		size_t end = cleaned.size();
+		while (end > start && (cleaned[end - 1] == ' ' || cleaned[end - 1] == '\t' || cleaned[end - 1] == '\r' || cleaned[end - 1] == '\n'))
+			--end;
+		cleaned = cleaned.substr(start, end - start);
+		constexpr size_t kMaxTagBytes = 64;
+		if (cleaned.size() > kMaxTagBytes)
+		{
+			truncated = true;
+			size_t cut = kMaxTagBytes;
+			while (cut > 0 && (static_cast<unsigned char>(cleaned[cut]) & 0xC0) == 0x80)
+				--cut;
+			cleaned.resize(cut);
+			while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '\t'))
+				cleaned.pop_back();
+		}
+		return cleaned;
+	}
+
+	void read_optional_tags(const json& jsbuf, std::vector<std::string>& tags, const std::string& filename, std::ostream& log)
+	{
+		tags.clear();
+		if (!jsbuf.contains("tags"))
+			return;
+		const json& jtags = jsbuf["tags"];
+		if (jtags.is_null())
+		{
+			log << "[WARN] Optional field 'tags' is null in " << filename << "; ignoring tags." << std::endl;
+			return;
+		}
+		if (!jtags.is_array())
+		{
+			log << "[WARN] Optional field 'tags' is not an array in " << filename << "; ignoring tags." << std::endl;
+			return;
+		}
+		constexpr size_t kMaxTagsPerProblem = 16;
+		for (size_t i = 0; i < jtags.size(); ++i)
+		{
+			if (!jtags[i].is_string())
+			{
+				log << "[WARN] Non-string element in 'tags[" << i << "]' of " << filename << "; skipping." << std::endl;
+				continue;
+			}
+			bool truncated = false;
+			std::string tag = sanitize_optional_tag(jtags[i].get<std::string>(), truncated);
+			if (tag.empty())
+			{
+				log << "[WARN] Empty element in 'tags[" << i << "]' of " << filename << "; skipping." << std::endl;
+				continue;
+			}
+			if (truncated)
+			{
+				log << "[WARN] Overlong tag in 'tags[" << i << "]' of " << filename << " was truncated." << std::endl;
+			}
+			if (std::find(tags.begin(), tags.end(), tag) == tags.end())
+			{
+				if (tags.size() >= kMaxTagsPerProblem)
+				{
+					log << "[WARN] Too many tags in " << filename << "; truncating at " << kMaxTagsPerProblem << "." << std::endl;
+					break;
+				}
+				tags.push_back(std::move(tag));
+			}
+		}
+	}
+
 	bool read_common_problem_fields(const json& jsbuf, const std::string& filename,
-		int& id, std::string& content, std::string& answer, int& complexity, std::ostream& log)
+		int& id, std::string& content, std::string& answer, int& complexity, std::vector<std::string>& tags, std::ostream& log)
 	{
 		bool all_ok = true;
 		if (!jsbuf.contains("id") || !try_get_int(jsbuf["id"], id) || id <= 0)
@@ -224,6 +303,7 @@ namespace
 			all_ok = false;
 			log << "[WARN] Invalid or missing \"complexity\" in problem file: " << filename << std::endl;
 		}
+		read_optional_tags(jsbuf, tags, filename, log);
 		return all_ok;
 	}
 
@@ -240,6 +320,8 @@ namespace
 			item["answer"] = choice.first.answer;
 			item["options"] = choice.first.options;
 			item["complexity"] = choice.first.complexity;
+			if (!choice.first.tags.empty())
+				item["tags"] = choice.first.tags;
 			write_json_to_path(folder / ("choice_" + std::to_string(choice.first.id) + ".json"), item);
 			_list.emplace_back(choice.first.id, choice.second);
 		}
@@ -253,6 +335,8 @@ namespace
 			item["content"] = completion.first.content;
 			item["answer"] = completion.first.answer;
 			item["complexity"] = completion.first.complexity;
+			if (!completion.first.tags.empty())
+				item["tags"] = completion.first.tags;
 			write_json_to_path(folder / ("completion_" + std::to_string(completion.first.id) + ".json"), item);
 			_list.emplace_back(completion.first.id, completion.second);
 		}
@@ -267,6 +351,8 @@ namespace
 			item["answer"] = info.first.answer;
 			item["info"] = info.first.info;
 			item["complexity"] = info.first.complexity;
+			if (!info.first.tags.empty())
+				item["tags"] = info.first.tags;
 			write_json_to_path(folder / ("info_" + std::to_string(info.first.id) + ".json"), item);
 			_list.emplace_back(info.first.id, info.second);
 		}
@@ -288,6 +374,7 @@ bool problem_completion::load(std::string filename, std::ostream& log)
 	content.clear();
 	answer.clear();
 	complexity = 0;
+	tags.clear();
 
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
@@ -304,7 +391,7 @@ bool problem_completion::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	return read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
+	return read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log);
 }
 void problem_completion::save(std::string filename)
 {
@@ -313,6 +400,8 @@ void problem_completion::save(std::string filename)
 	jsbuf["content"] = content;
 	jsbuf["answer"] = answer;
 	jsbuf["complexity"] = complexity;
+	if (!tags.empty())
+		jsbuf["tags"] = tags;
 
 	write_problem_json(filename, jsbuf);
 }
@@ -324,6 +413,7 @@ bool problem_choice::load(std::string filename, std::ostream& log)
 	answer.clear();
 	options.clear();
 	complexity = 0;
+	tags.clear();
 
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
@@ -340,7 +430,7 @@ bool problem_choice::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
+	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log);
 	if (!read_string_array(jsbuf, "options", options, filename, log))
 		all_ok = false;
 	if (options.size() != 4)
@@ -358,6 +448,8 @@ void problem_choice::save(std::string filename)
 	jsbuf["answer"] = answer;
 	jsbuf["options"] = options;
 	jsbuf["complexity"] = complexity;
+	if (!tags.empty())
+		jsbuf["tags"] = tags;
 
 	write_problem_json(filename, jsbuf);
 }
@@ -369,6 +461,7 @@ bool problem_info::load(std::string filename, std::ostream& log)
 	answer.clear();
 	info.clear();
 	complexity = 0;
+	tags.clear();
 
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
@@ -385,7 +478,7 @@ bool problem_info::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, log);
+	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log);
 	if (!read_string_array(jsbuf, "info", info, filename, log))
 		all_ok = false;
 	if (info.size() != 4)
@@ -403,6 +496,8 @@ void problem_info::save(std::string filename)
 	jsbuf["answer"] = answer;
 	jsbuf["info"] = info;
 	jsbuf["complexity"] = complexity;
+	if (!tags.empty())
+		jsbuf["tags"] = tags;
 
 	write_problem_json(filename, jsbuf);
 }
@@ -688,7 +783,7 @@ bool problem_list::merge(std::string filename_in, std::string folder_out, std::o
 
 		bank_ops::merge_problem_lists(new_pl, incoming, log);
 
-		if (!publish_problem_bank(new_pl, folder_out, log, before_publish))
+		if (!publish_problem_bank(new_pl, folder_out, log, before_publish, true))
 			return false;
 
 		log << "Successfully merged problems and saved to " << folder_out << std::endl;
@@ -736,7 +831,7 @@ bool problem_list::deduplicate(std::string folder_out, std::ostream& log, int* o
 		handler.completion_problems.size() +
 		handler.info_problems.size());
 
-	if (!publish_problem_bank(handler, folder_out, log, before_publish))
+	if (!publish_problem_bank(handler, folder_out, log, before_publish, true))
 		return false;
 
 	if (out_before) *out_before = before;
@@ -757,7 +852,7 @@ void responder_problem_output_handler::output_to_folder(std::string output_folde
 	write_bank_to_path(*this, folder);
 }
 
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish)
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish, bool preserve_review_artifacts)
 {
 	namespace fs = std::filesystem;
 	std::error_code ec;
@@ -968,7 +1063,13 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 	{
 		DWORD err = GetLastError();
 		if (moved_old)
-			MoveFileExW(old.c_str(), dst.c_str(), 0);
+		{
+			if (!MoveFileExW(old.c_str(), dst.c_str(), 0))
+			{
+				DWORD rb_err = GetLastError();
+				log << "[ERROR] Publish failed (err=" << err << ") and rollback of backup bank failed (err=" << rb_err << ")" << std::endl;
+			}
+		}
 		cleanup_tmp();
 		log << "Publish failed: cannot promote staged problem bank (err=" << err << ")" << std::endl;
 		return false;
@@ -976,6 +1077,33 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 
 	if (moved_old)
 	{
+		if (preserve_review_artifacts)
+		{
+			auto move_if_exists = [&](const fs::path& src_entry, const fs::path& dst_entry) {
+				std::error_code m_ec;
+				if (!fs::exists(src_entry, m_ec) || m_ec)
+					return;
+				if (fs::exists(dst_entry, m_ec))
+					return;
+				if (!MoveFileExW(src_entry.c_str(), dst_entry.c_str(), 0))
+				{
+					log << "[WARN] Failed to preserve review artifact across bank publish: "
+						<< fs_path_to_utf8(src_entry.filename()) << " (err=" << GetLastError() << ")" << std::endl;
+				}
+			};
+			move_if_exists(old / "analysis", dst / "analysis");
+			std::error_code scan_ec;
+			for (fs::directory_iterator it(old, scan_ec), end; !scan_ec && it != end; it.increment(scan_ec))
+			{
+				const std::wstring fname = it->path().filename().wstring();
+				if (fname.rfind(L"review_", 0) == 0 && it->path().extension() == L".json")
+				{
+					std::error_code f_ec;
+					if (it->is_regular_file(f_ec) && !f_ec)
+						move_if_exists(it->path(), dst / fname);
+				}
+			}
+		}
 		std::error_code rm_old_ec;
 		fs::remove_all(old, rm_old_ec);
 		if (rm_old_ec)

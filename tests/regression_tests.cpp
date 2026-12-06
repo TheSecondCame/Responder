@@ -7,6 +7,8 @@
 #include <aclapi.h>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -30,6 +32,8 @@
 #include "logging.h"
 #include "problem_upload.h"
 #include "server_core.h"
+#include "ai_client.h"
+#include "problem_review.h"
 
 #define REQUIRE(cond) \
     do { \
@@ -4254,6 +4258,828 @@ static void TestAuditFixesM8ToM12M17CompetitionAndLogging(const fs::path& temp_d
     pl_unused = saved_unused;
 }
 
+static void TestProblemTagsAndP0LocalPrescreen(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "tags_and_p0";
+    fs::create_directories(case_dir / "data" / "problems");
+    ScopedCurrentDir cwd(case_dir);
+
+    // 1) Optional tags backward compatibility: missing tags -> empty, AND malformed optional tags (null / non-string / duplicates) sanitize cleanly without corrupting bank
+    WriteText(case_dir / "data" / "problems" / "choice_1.json",
+        R"({"id":1,"content":"HTTP 404 表示什么？","answer":"A","options":["资源不存在","服务器错误","重定向","认证失败"],"complexity":1,"tags":null})");
+    WriteText(case_dir / "data" / "problems" / "choice_2.json",
+        R"({"id":2,"content":"HTTP 404 表示什么？","answer":"A","options":["资源不存在","服务器错误","重定向","认证失败"],"complexity":1,"tags":["  HTTP 状态码  ",123,"","404","404"]})");
+    WriteText(case_dir / "data" / "problems" / "completion_1.json",
+        R"({"id":1,"content":"ＨＴＴＰ　４０４　表示什么？！","answer":"资源不存在","complexity":1,"tags":["HTTP"]})");
+    WriteText(case_dir / "data" / "problems" / "info_1.json",
+        R"({"id":1,"content":"请根据以下线索：","answer":"台风","info":["热带气旋","东南沿海","强降水","风眼"],"complexity":1})");
+    WriteText(case_dir / "data" / "problems" / "info_2.json",
+        R"({"id":2,"content":"请根据以下线索：","answer":"SQL注入","info":["数据库漏洞","表单输入","窃取数据","常见攻击"],"complexity":2})");
+    WriteText(case_dir / "data" / "problems" / "problem_list.json",
+        R"({"choice_problems":[[1,0],[2,1]],"completion_problems":[[1,0]],"info_problems":[[1,0],[2,0]]})");
+
+    problem_list bank;
+    std::ostringstream log;
+    REQUIRE(bank.load("data/problems/problem_list.json", log));
+    REQUIRE(bank.integrity_ok);
+    REQUIRE(bank.choice_problems.size() == 2);
+    REQUIRE(bank.choice_problems[0].first.tags.empty());
+    REQUIRE(bank.choice_problems[1].first.tags == std::vector<std::string>({ "HTTP 状态码", "404" }));
+    REQUIRE(bank.completion_problems[0].first.tags == std::vector<std::string>{ "HTTP" });
+
+    // 2) output_to_folder preserves tags; delete_duplicates ignores tags (merges choice 1 & 2, preserves used=1)
+    {
+        responder_problem_output_handler out_handler;
+        out_handler.choice_problems = bank.choice_problems;
+        out_handler.completion_problems = bank.completion_problems;
+        out_handler.info_problems = bank.info_problems;
+        const fs::path export_dir = case_dir / "exported";
+        out_handler.output_to_folder(export_dir.string());
+
+        problem_list reloaded;
+        REQUIRE(reloaded.load((export_dir / "problem_list.json").string(), log, export_dir.string()));
+        REQUIRE(reloaded.choice_problems[1].first.tags == std::vector<std::string>({ "HTTP 状态码", "404" }));
+
+        reloaded.delete_duplicates();
+        REQUIRE(reloaded.choice_problems.size() == 1);
+        REQUIRE(reloaded.choice_problems[0].second == 1);
+    }
+
+    // 3) P0 normalization (preserving math/code operators), SimHash, 3-gram Jaccard, and info clue separation
+    REQUIRE(review::normalize_review_text("　ＨＴＴＰ：４０４？！ ") == "http404");
+    REQUIRE(review::normalize_review_text("A + B = C") != review::normalize_review_text("A - B = C"));
+    REQUIRE(review::normalize_review_text("x * y / z") != review::normalize_review_text("x + y - z"));
+    REQUIRE(review::normalize_review_text("a < b") != review::normalize_review_text("a > b"));
+    const auto snapshot = review::build_bank_snapshot(bank);
+    const auto local_groups = review::run_local_prescreen(snapshot);
+    REQUIRE(local_groups.size() == 1);
+    REQUIRE(local_groups[0].source == "local");
+    // Should group choice #1, choice #2, and completion #1; must NOT false-positive on info #1 vs info #2!
+    REQUIRE(local_groups[0].items.size() == 3);
+    for (const auto& it : local_groups[0].items)
+        REQUIRE(it.type != 2);
+
+    // 4) P0 prescreen scalability on 8,000 distinct items + 1 exact duplicate + length-pruning correctness
+    {
+        static const char* const kWords[32] = {
+            "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+            "India", "Juliet", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa",
+            "Quebec", "Romeo", "Sierra", "Tango", "Uniform", "Victor", "Whiskey", "Xray",
+            "Yankee", "Zulu", "Cobalt", "Nickel", "Titanium", "Silicon", "Carbon", "Neon"
+        };
+        std::vector<review::ReviewQuestionSnapshot> big_snap;
+        big_snap.reserve(8000);
+        for (int i = 1; i <= 8000; ++i)
+        {
+            review::ReviewQuestionSnapshot q;
+            q.type = 1;
+            q.id = i;
+            std::uint32_t h = static_cast<std::uint32_t>(i) * 2654435761u;
+            for (int w = 0; w < 6; ++w)
+            {
+                h ^= (h << 13);
+                h ^= (h >> 17);
+                h ^= (h << 5);
+                q.content += kWords[(h >> w) & 31u];
+                q.content.push_back(' ');
+            }
+            q.content += std::to_string(i);
+            q.answer = "ans_" + std::to_string(i);
+            q.resolved_answer = q.answer;
+            if (i == 8000)
+            {
+                q.content = big_snap[0].content;
+                q.answer = big_snap[0].answer;
+                q.resolved_answer = big_snap[0].resolved_answer;
+            }
+            q.hash = std::to_string(i);
+            big_snap.push_back(std::move(q));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto big_groups = review::run_local_prescreen(big_snap);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(elapsed_ms < 5000);
+        REQUIRE(big_groups.size() == 1);
+        REQUIRE(big_groups[0].items.size() == 2);
+    }
+}
+
+static void TestAiReviewPipelineCacheFailuresAndDelete(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "ai_review_pipeline";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd(case_dir);
+
+    const problem_list saved_pl = pl;
+    const problem_list saved_unused = pl_unused;
+    pl = problem_list{};
+    pl_unused = problem_list{};
+
+    ProblemBankService svc;
+    std::ostringstream log;
+    const fs::path bank_txt = case_dir / "bank.txt";
+    WriteText(bank_txt,
+        "1 0\nHTTP 状态码 404 表示什么？\n资源不存在\n服务器错误\n权限不足\n参数错误\nA\n\n"
+        "1 0\n请求的资源不存在时，服务器返回哪个状态码？\n403\n404\n500\n502\nB\n\n"
+        "2 1\n世界上面积最大的大洋是什么？\n太平洋\n");
+    REQUIRE(svc.run_convert_unlocked(bank_txt.string(), pl, pl_unused, log).ok);
+
+    // Endpoint normalization + config defaults + env var override
+    REQUIRE(ai::normalize_chat_completions_endpoint("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1/chat/completions");
+    REQUIRE(ai::normalize_chat_completions_endpoint("https://api.deepseek.com/chat/completions") == "https://api.deepseek.com/chat/completions");
+    REQUIRE(ai::normalize_chat_completions_endpoint("https://example.com/v1/chat/completions?api-version=1") == "https://example.com/v1/chat/completions?api-version=1");
+    REQUIRE(ai::is_loopback_endpoint("http://127.0.0.1:11434/v1"));
+    REQUIRE(!ai::is_loopback_endpoint("https://api.deepseek.com/chat/completions"));
+    REQUIRE(!ai::load_ai_config("data/ai.json").enabled);
+
+    // Non-loopback plaintext HTTP rejection & secret redaction tests
+    {
+        REQUIRE(ai::redact_secrets("Authorization: Bearer sk-abc1234567890") == "Authorization: Bearer ***");
+        REQUIRE(ai::redact_secrets("key=sk-xyz987654321") == "key=sk-***");
+
+        WriteText(case_dir / "data" / "ai_insecure.json",
+            R"({"enabled":true,"endpoint":"http://api.example.invalid/v1","model":"m","api_key":"sk-test"})");
+        const ai::AiConfig bad_http = ai::load_ai_config("data/ai_insecure.json");
+        REQUIRE(!bad_http.config_error.empty());
+
+        WriteText(case_dir / "data" / "ai_insecure_ok.json",
+            R"({"enabled":true,"endpoint":"http://api.example.invalid/v1","model":"m","api_key":"sk-test","allow_insecure_http":true})");
+        const ai::AiConfig allowed_http = ai::load_ai_config("data/ai_insecure_ok.json");
+        REQUIRE(allowed_http.config_error.empty());
+    }
+
+    // Redirect leak guard test (P0-2): WinHTTP MUST NOT follow 302/307 redirects or forward Authorization
+    {
+        std::atomic<int> trap_hits{ 0 };
+        httplib::Server trap_srv;
+        trap_srv.Get("/steal", [&](const httplib::Request&, httplib::Response& res) {
+            ++trap_hits;
+            res.status = 200;
+            res.set_content("{}", "application/json");
+        });
+        trap_srv.Post("/steal", [&](const httplib::Request&, httplib::Response& res) {
+            ++trap_hits;
+            res.status = 200;
+            res.set_content("{}", "application/json");
+        });
+        const int trap_port = trap_srv.bind_to_any_port("127.0.0.1");
+        REQUIRE(trap_port > 0);
+        std::thread trap_t([&]() { trap_srv.listen_after_bind(); });
+        trap_srv.wait_until_ready();
+        struct TrapGuard { httplib::Server& s; std::thread& t; ~TrapGuard() { s.stop(); if (t.joinable()) t.join(); } } tg{ trap_srv, trap_t };
+
+        httplib::Server redir_srv;
+        redir_srv.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+            const int status = (req.body.find("307") != std::string::npos) ? 307 : 302;
+            res.status = status;
+            res.set_header("Location", "http://127.0.0.1:" + std::to_string(trap_port) + "/steal");
+            res.set_content("redirecting", "text/plain");
+        });
+        const int redir_port = redir_srv.bind_to_any_port("127.0.0.1");
+        REQUIRE(redir_port > 0);
+        std::thread redir_t([&]() { redir_srv.listen_after_bind(); });
+        redir_srv.wait_until_ready();
+        struct RedirGuard { httplib::Server& s; std::thread& t; ~RedirGuard() { s.stop(); if (t.joinable()) t.join(); } } rg{ redir_srv, redir_t };
+
+        ai::AiConfig rcfg;
+        rcfg.enabled = true;
+        rcfg.endpoint = "http://127.0.0.1:" + std::to_string(redir_port) + "/v1/chat/completions";
+        rcfg.model = "test-model";
+        rcfg.api_key = "sk-redirect-secret-key";
+        rcfg.timeout_ms = 3000;
+
+        const ai::AiChatResult r302 = ai::call_openai_compatible_chat(rcfg, "sys", "use 302");
+        REQUIRE(!r302.ok);
+        REQUIRE(trap_hits.load() == 0);
+
+        const ai::AiChatResult r307 = ai::call_openai_compatible_chat(rcfg, "sys", "use 307");
+        REQUIRE(!r307.ok);
+        REQUIRE(trap_hits.load() == 0);
+    }
+
+    // Start mock OpenAI-compatible server with deterministic CV barrier support
+    std::atomic<int> tag_calls{ 0 };
+    std::atomic<int> verify_calls{ 0 };
+    std::atomic<bool> saw_options_field{ false };
+    std::atomic<bool> saw_auth_header{ false };
+    std::atomic<bool> fail_mode{ false };
+    std::mutex cv_mtx;
+    std::condition_variable cv;
+    bool hold_request = false;
+    bool request_entered = false;
+    bool release_request = false;
+
+    httplib::Server mock_ai;
+    mock_ai.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        {
+            std::unique_lock<std::mutex> lk(cv_mtx);
+            if (hold_request)
+            {
+                request_entered = true;
+                cv.notify_all();
+                cv.wait(lk, [&]() { return release_request; });
+            }
+        }
+        if (fail_mode.load())
+        {
+            res.status = 500;
+            res.set_content(R"({"error":{"message":"mock upstream error"}})", "application/json");
+            return;
+        }
+        if (req.get_header_value("Authorization") == "Bearer env-secret-key")
+            saw_auth_header.store(true);
+
+        json body = json::parse(req.body, nullptr, false);
+        REQUIRE(body.is_object() && body.contains("messages") && body["messages"].size() >= 2);
+        const std::string user_text = body["messages"][1]["content"].get<std::string>();
+        json user_json = json::parse(user_text, nullptr, false);
+
+        json reply_obj;
+        if (user_json.contains("items"))
+        {
+            ++tag_calls;
+            json out_items = json::array();
+            for (const auto& q : user_json["items"])
+            {
+                if (q.contains("options") || q.contains("info") || q.contains("complexity"))
+                    saw_options_field.store(true);
+                const int t = q["type"].get<int>();
+                const int id = q["id"].get<int>();
+                if (t == 0)
+                {
+                    out_items.push_back({
+                        { "type", t },
+                        { "id", id },
+                        { "knowledge_points", { "HTTP 状态码", "404" } },
+                        { "confidence", 0.94 }
+                    });
+                }
+                else
+                {
+                    out_items.push_back({
+                        { "type", t },
+                        { "id", id },
+                        { "knowledge_points", { "大洋地理", "太平洋" } },
+                        { "confidence", 0.91 }
+                    });
+                }
+            }
+            reply_obj = { { "items", out_items } };
+        }
+        else if (user_json.contains("candidates"))
+        {
+            ++verify_calls;
+            json groups = json::array();
+            if (user_json["candidates"].size() >= 2)
+            {
+                json g_items = json::array();
+                for (const auto& c : user_json["candidates"])
+                    g_items.push_back({ { "type", c["type"] }, { "id", c["id"] }, { "confidence", 0.93 } });
+                groups.push_back({
+                    { "knowledge_point", "HTTP 状态码 404" },
+                    { "severity", "high" },
+                    { "reason", "两题均考查 HTTP 404 状态码语义，仅问法不同" },
+                    { "confidence", 0.93 },
+                    { "items", g_items }
+                });
+            }
+            reply_obj = { { "groups", groups } };
+        }
+
+        json resp = {
+            { "choices", json::array({
+                { { "message", { { "role", "assistant" }, { "content", reply_obj.dump() } } } }
+            }) }
+        };
+        res.status = 200;
+        res.set_content(resp.dump(), "application/json");
+    });
+
+    const int mock_port = mock_ai.bind_to_any_port("127.0.0.1");
+    REQUIRE(mock_port > 0);
+    std::thread mock_thread([&]() { mock_ai.listen_after_bind(); });
+    mock_ai.wait_until_ready();
+    struct MockStopGuard {
+        httplib::Server& s;
+        std::thread& t;
+        ~MockStopGuard() { s.stop(); if (t.joinable()) t.join(); }
+    } stop_mock{ mock_ai, mock_thread };
+
+    // Write data/ai.json with custom provider name + send_content=false + RESPONDER_AI_KEY override
+    WriteText(case_dir / "data" / "ai.json",
+        json({
+            { "enabled", true },
+            { "provider", "custom-deepseek-proxy" },
+            { "endpoint", "http://127.0.0.1:" + std::to_string(mock_port) + "/v1" },
+            { "model", "deepseek-chat" },
+            { "api_key", "disk-key" },
+            { "batch_size", 2 },
+            { "concurrency", 2 },
+            { "timeout_ms", 5000 },
+            { "send_content", false }
+        }).dump(2));
+
+    SetEnvironmentVariableW(L"RESPONDER_AI_KEY", L"env-secret-key");
+    struct EnvRestore {
+        ~EnvRestore() { SetEnvironmentVariableW(L"RESPONDER_AI_KEY", nullptr); }
+    } env_guard;
+
+    const ai::AiConfig cfg = ai::load_ai_config("data/ai.json");
+    REQUIRE(cfg.enabled);
+    REQUIRE(cfg.provider == "custom-deepseek-proxy");
+    REQUIRE(cfg.api_key == "env-secret-key");
+    REQUIRE(!cfg.send_content);
+
+    // First run: tags all 3 items (2 batches), verifies 1 cluster, writes cache & report & problem tags, AND saved file on disk MUST have ok=true (P0-3)
+    const auto rep1 = review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+    REQUIRE(rep1.ok);
+    REQUIRE(rep1.scanned == 3);
+    REQUIRE(rep1.skipped_cached == 0);
+    REQUIRE(rep1.newly_analyzed == 3);
+    REQUIRE(rep1.failed_batches == 0);
+    REQUIRE(rep1.untagged_count == 0);
+    REQUIRE(!rep1.bank_signature.empty());
+    REQUIRE(rep1.groups.size() == 1);
+    REQUIRE(rep1.groups[0].knowledge_point == "HTTP 状态码 404");
+    REQUIRE(rep1.groups[0].items.size() == 2);
+    REQUIRE(saw_auth_header.load());
+    REQUIRE(!saw_options_field.load());
+    REQUIRE(tag_calls.load() == 2);
+    REQUIRE(verify_calls.load() == 1);
+    REQUIRE(fs::exists(case_dir / "data" / "problems" / "analysis" / "0_1.json"));
+    REQUIRE(!rep1.report_file.empty());
+    REQUIRE(fs::exists(fs::path(rep1.report_file)));
+    {
+        json disk_rep = json::parse(ReadAllText(fs::path(rep1.report_file)), nullptr, false);
+        REQUIRE(disk_rep.is_object());
+        REQUIRE(disk_rep["ok"] == true);
+        auto loaded = review::load_latest_review_report(svc.paths(), &pl);
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded->ok);
+        REQUIRE(!loaded->stale_bank);
+    }
+    REQUIRE(pl.choice_problems[0].first.tags == std::vector<std::string>({ "HTTP 状态码", "404" }));
+
+    // Second run: unchanged bank & same model/send_content -> 100% cache hit, ZERO AI calls!
+    const int tags_before_2 = tag_calls.load();
+    const int verify_before_2 = verify_calls.load();
+    const auto rep2 = review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+    REQUIRE(rep2.ok);
+    REQUIRE(rep2.scanned == 3);
+    REQUIRE(rep2.skipped_cached == 3);
+    REQUIRE(rep2.newly_analyzed == 0);
+    REQUIRE(tag_calls.load() == tags_before_2);
+    REQUIRE(verify_calls.load() == verify_before_2);
+
+    // Changing model OR send_content MUST invalidate analysis cache!
+    {
+        ai::AiConfig alt_model_cfg = cfg;
+        alt_model_cfg.model = "deepseek-reasoner";
+        const int tags_before_alt = tag_calls.load();
+        const auto rep_alt = review::run_problem_review(alt_model_cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        REQUIRE(rep_alt.ok);
+        REQUIRE(rep_alt.skipped_cached == 0);
+        REQUIRE(rep_alt.newly_analyzed == 3);
+        REQUIRE(tag_calls.load() == tags_before_alt + 2);
+
+        ai::AiConfig alt_scope_cfg = alt_model_cfg;
+        alt_scope_cfg.send_content = true;
+        saw_options_field.store(false);
+        const auto rep_scope = review::run_problem_review(alt_scope_cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        REQUIRE(rep_scope.ok);
+        REQUIRE(rep_scope.skipped_cached == 0);
+        REQUIRE(rep_scope.newly_analyzed == 3);
+        REQUIRE(saw_options_field.load());
+
+        // Restore cache for original cfg
+        REQUIRE(review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log).ok);
+    }
+
+    // Corrupt cache resilience: bad JSON in 0_1.json recovers smoothly
+    {
+        WriteText(case_dir / "data" / "problems" / "analysis" / "0_1.json", "{corrupt json");
+        const int tags_before_corrupt = tag_calls.load();
+        const auto rep_corrupt = review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        REQUIRE(rep_corrupt.ok);
+        REQUIRE(rep_corrupt.skipped_cached == 2);
+        REQUIRE(rep_corrupt.newly_analyzed == 1);
+        REQUIRE(tag_calls.load() == tags_before_corrupt + 1);
+    }
+
+    // Edit 1 question -> only that 1 question misses cache & re-tags
+    ProblemRecord edited = bank_ops::to_record(1, pl.completion_problems[0].first);
+    const ProblemRecord orig = edited;
+    edited.stem = "地球上面积最大的海洋叫什么？";
+    REQUIRE(svc.save_question(edited, orig, pl, pl_unused, log) == 1);
+    const int tags_before_3 = tag_calls.load();
+    const auto rep3 = review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+    REQUIRE(rep3.ok);
+    REQUIRE(rep3.skipped_cached == 2);
+    REQUIRE(rep3.newly_analyzed == 1);
+    REQUIRE(tag_calls.load() == tags_before_3 + 1);
+
+    // Deterministic Stale detection & non-blocking lock using condition_variable barrier
+    {
+        ProblemRecord c2_orig = bank_ops::to_record(0, pl.choice_problems[1].first);
+        ProblemRecord c2_new = c2_orig;
+        c2_new.stem = "已改写：请求不存在的资源会返回什么 HTTP 状态码？";
+        REQUIRE(svc.save_question(c2_new, c2_orig, pl, pl_unused, log) == 2);
+
+        {
+            std::lock_guard<std::mutex> lk(cv_mtx);
+            hold_request = true;
+            request_entered = false;
+            release_request = false;
+        }
+        review::ProblemReviewReport rep_mid;
+        std::thread rev_t([&]() {
+            rep_mid = review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        });
+        {
+            std::unique_lock<std::mutex> lk(cv_mtx);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return request_entered; }));
+        }
+
+        // Must acquire problem_bank_mutex WITHOUT blocking while AI HTTP call is in-flight!
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(problem_bank_mutex);
+            ProblemRecord c2_mid = bank_ops::to_record(0, pl.choice_problems[1].first);
+            REQUIRE(c2_mid.id == 2);
+        }
+        const auto lock_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(lock_elapsed_ms < 150);
+
+        // Mutate choice #2 outside review before mock responds
+        ProblemRecord c2_mut = c2_new;
+        c2_mut.stem = "审查中途被桌面端修改后的题干";
+        REQUIRE(svc.save_question(c2_mut, c2_new, pl, pl_unused, log) == 2);
+
+        {
+            std::lock_guard<std::mutex> lk(cv_mtx);
+            hold_request = false;
+            release_request = true;
+        }
+        cv.notify_all();
+        rev_t.join();
+
+        REQUIRE(rep_mid.groups.size() == 1);
+        bool saw_stale = false;
+        for (const auto& item : rep_mid.groups[0].items)
+        {
+            if (item.type == 0 && item.id == 2)
+            {
+                REQUIRE(item.stale);
+                REQUIRE(item.status == "已变更，跳过");
+                saw_stale = true;
+            }
+        }
+        REQUIRE(saw_stale);
+
+        // Deleting stale hash must be safely rejected!
+        std::vector<ProblemDeleteTarget> stale_del = { { 0, 2, rep_mid.groups[0].items[1].hash } };
+        std::ostringstream del_log;
+        {
+            std::lock_guard<std::mutex> lk(problem_bank_mutex);
+            auto stale_res = svc.delete_problems_unlocked(stale_del, "unit-test", pl, pl_unused, del_log);
+            REQUIRE(!stale_res.ok);
+        }
+        // Empty expected_hash MUST also be rejected when require_expected_hash=true!
+        {
+            std::lock_guard<std::mutex> lk(problem_bank_mutex);
+            auto missing_hash_res = svc.delete_problems_unlocked({ { 0, 2, "" } }, "unit-test", pl, pl_unused, del_log, true);
+            REQUIRE(!missing_hash_res.ok);
+        }
+    }
+
+    // Re-run clean review before deleting MIDDLE ID (#1) to test middle-ID deletion & analysis remap (0_2 -> 0_1)
+    REQUIRE(review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log).ok);
+    {
+        const ProblemRecord del_rec = bank_ops::to_record(0, pl.choice_problems[0].first);
+        std::vector<ProblemDeleteTarget> del_targets = {
+            { 0, 1, bank_ops::compute_problem_content_hash(del_rec) }
+        };
+        std::ostringstream audit_log;
+        ProblemBankService::OperationResult del_res;
+        {
+            std::lock_guard<std::mutex> lk(problem_bank_mutex);
+            del_res = svc.delete_problems_unlocked(del_targets, "desktop-admin", pl, pl_unused, audit_log, true);
+        }
+        REQUIRE(del_res.ok);
+        REQUIRE(del_res.before_count == 3);
+        REQUIRE(del_res.after_count == 2);
+        REQUIRE(pl.choice_problems.size() == 1);
+        REQUIRE(pl.choice_problems[0].first.id == 1);
+        REQUIRE(fs::exists(case_dir / "data" / "problems_backup" / "problem_list.json"));
+        REQUIRE(fs::exists(case_dir / "data" / "problems" / "analysis" / "0_1.json"));
+        REQUIRE(!fs::exists(case_dir / "data" / "problems" / "analysis" / "0_2.json"));
+        json remapped_cache = json::parse(ReadAllText(case_dir / "data" / "problems" / "analysis" / "0_1.json"), nullptr, false);
+        REQUIRE(remapped_cache.is_object());
+        REQUIRE(remapped_cache["id"] == 1);
+        REQUIRE(audit_log.str().find("[AUDIT] Problem deleted by desktop-admin") != std::string::npos);
+        REQUIRE(audit_log.str().find("old_id=1, new_id=-1") != std::string::npos);
+        REQUIRE(audit_log.str().find("0:2->1") != std::string::npos);
+
+        // Fresh report check shows stale_bank=true after bank mutation
+        auto stale_loaded = review::load_latest_review_report(svc.paths(), &pl);
+        REQUIRE(stale_loaded.has_value());
+        REQUIRE(stale_loaded->stale_bank);
+    }
+
+    // Error resilience: HTTP 500 on fresh uncached bank surfaces clear ai_error & untagged_count without touching bank
+    {
+        fs::remove_all(case_dir / "data" / "problems" / "analysis");
+        fail_mode.store(true);
+        const auto fail_rep = review::run_problem_review(cfg, svc.paths(), pl, &pl_unused, nullptr, {}, &log);
+        fail_mode.store(false);
+        REQUIRE(!fail_rep.ok);
+        REQUIRE(!fail_rep.ai_error.empty());
+        REQUIRE(fail_rep.untagged_count == 2);
+        REQUIRE(pl.choice_problems.size() == 1);
+    }
+
+    pl = saved_pl;
+    pl_unused = saved_unused;
+}
+
+static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "web_ai_review";
+    fs::create_directories(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "competitions");
+    ScopedCurrentDir cwd(case_dir);
+
+    const problem_list saved_pl = pl;
+    const problem_list saved_unused = pl_unused;
+    pl = problem_list{};
+    pl_unused = problem_list{};
+
+    ProblemBankService svc;
+    std::ostringstream log;
+    const fs::path bank_txt = case_dir / "bank.txt";
+    WriteText(bank_txt,
+        "1 0\nTCP 三次握手用于干什么？\n建立连接\n断开连接\n路由选择\n拥塞控制\nA\n\n"
+        "1 0\n建立可靠 TCP 连接前需要几次握手？\n2\n3\n4\n5\nB\n");
+    REQUIRE(svc.run_convert_unlocked(bank_txt.string(), pl, pl_unused, log).ok);
+
+    // Mock AI server (supports controlled delay for cancel test)
+    std::mutex slow_mtx;
+    std::condition_variable slow_cv;
+    bool slow_block = false;
+    bool slow_entered = false;
+    bool slow_release = false;
+
+    httplib::Server mock_ai;
+    mock_ai.Post("/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        {
+            std::unique_lock<std::mutex> lk(slow_mtx);
+            if (slow_block)
+            {
+                slow_entered = true;
+                slow_cv.notify_all();
+                slow_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return slow_release; });
+            }
+        }
+        json body = json::parse(req.body, nullptr, false);
+        json u = json::parse(body["messages"][1]["content"].get<std::string>(), nullptr, false);
+        json reply;
+        if (u.contains("items"))
+        {
+            json arr = json::array();
+            for (const auto& q : u["items"])
+                arr.push_back({ { "type", q["type"] }, { "id", q["id"] }, { "knowledge_points", { "TCP 三次握手" } }, { "confidence", 0.92 } });
+            reply = { { "items", arr } };
+        }
+        else
+        {
+            json g_items = json::array();
+            for (const auto& c : u["candidates"])
+                g_items.push_back({ { "type", c["type"] }, { "id", c["id"] }, { "confidence", 0.95 } });
+            reply = {
+                { "groups", json::array({
+                    {
+                        { "knowledge_point", "TCP 三次握手" },
+                        { "severity", "high" },
+                        { "reason", "两题均考查 TCP 建立连接的三次握手机制" },
+                        { "confidence", 0.95 },
+                        { "items", g_items }
+                    }
+                }) }
+            };
+        }
+        res.status = 200;
+        res.set_content(json({ { "choices", json::array({ { { "message", { { "content", reply.dump() } } } } }) } }).dump(), "application/json");
+    });
+    const int mock_port = mock_ai.bind_to_any_port("127.0.0.1");
+    REQUIRE(mock_port > 0);
+    std::thread mock_t([&]() { mock_ai.listen_after_bind(); });
+    mock_ai.wait_until_ready();
+    struct MockGuard { httplib::Server& s; std::thread& t; ~MockGuard() { s.stop(); if (t.joinable()) t.join(); } } mg{ mock_ai, mock_t };
+
+    auth::revoke_all_sessions();
+    const std::string tok = auth::create_session("127.0.0.1");
+    httplib::Server svr;
+    responder_http::configure_server_defaults(svr);
+    problem_manage_page pmp;
+    problem_review_handler prh;
+    problem_review_cancel_handler prch;
+    problem_review_delete_handler prdh;
+    pmp.set_handler(svr);
+    prh.set_handler(svr);
+    prch.set_handler(svr);
+    prdh.set_handler(svr);
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread srv_t([&]() { svr.listen_after_bind(); });
+    struct SvrGuard { httplib::Server& s; std::thread& t; ~SvrGuard() { cancel_web_problem_review_jobs(); s.stop(); if (t.joinable()) t.join(); } } sg{ svr, srv_t };
+    svr.wait_until_ready();
+
+    httplib::Client cli("127.0.0.1", port);
+    httplib::Headers hdrs = {
+        { "Cookie", "token=" + tok },
+        { "Origin", "http://127.0.0.1:" + std::to_string(port) }
+    };
+
+    // 1) When data/ai.json does not exist (disabled): no AI UI on /main/problems, routes return 403
+    {
+        auto rPage = cli.Get("/main/problems", hdrs);
+        REQUIRE(rPage && rPage->status == 200);
+        REQUIRE(rPage->body.find("aiReviewSection") == std::string::npos);
+        REQUIRE(rPage->body.find("btnStartAiReview") == std::string::npos);
+
+        auto rPostOff = cli.Post("/main/problems/review", hdrs, "confirmed=1", "application/x-www-form-urlencoded");
+        REQUIRE(rPostOff && rPostOff->status == 403);
+        REQUIRE(ParseJsonApiResponse(rPostOff)["error"] == "ai_review_disabled");
+
+        auto rGetOff = cli.Get("/main/problems/review", hdrs);
+        REQUIRE(rGetOff && rGetOff->status == 403);
+    }
+
+    // 2) Enable data/ai.json -> UI visible, auth/CSRF enforced, async job completes, delete confirms & audits
+    WriteText(case_dir / "data" / "ai.json",
+        json({
+            { "enabled", true },
+            { "endpoint", "http://127.0.0.1:" + std::to_string(mock_port) + "/chat/completions" },
+            { "model", "mock-model" },
+            { "send_content", false }
+        }).dump(2));
+
+    {
+        auto rPageOn = cli.Get("/main/problems", hdrs);
+        REQUIRE(rPageOn && rPageOn->status == 200);
+        REQUIRE(rPageOn->body.find("aiReviewSection") != std::string::npos);
+        REQUIRE(rPageOn->body.find("btnStartAiReview") != std::string::npos);
+
+        // Unauthenticated -> 401 JSON
+        auto rUnauthPost = cli.Post("/main/problems/review", "", "application/x-www-form-urlencoded");
+        REQUIRE(rUnauthPost && rUnauthPost->status == 401);
+        REQUIRE(ParseJsonApiResponse(rUnauthPost)["error"] == "unauthorized");
+        auto rUnauthGet = cli.Get("/main/problems/review");
+        REQUIRE(rUnauthGet && rUnauthGet->status == 401);
+
+        // Cross-origin CSRF -> 403 JSON
+        httplib::Headers csrf_hdrs = {
+            { "Cookie", "token=" + tok },
+            { "Origin", "http://evil.example" }
+        };
+        auto rCsrf = cli.Post("/main/problems/review", csrf_hdrs, "", "application/x-www-form-urlencoded");
+        REQUIRE(rCsrf && rCsrf->status == 403);
+        REQUIRE(ParseJsonApiResponse(rCsrf)["error"] == "csrf_forbidden");
+
+        // Start async review job
+        auto rStart = cli.Post("/main/problems/review", hdrs, "confirmed=1", "application/x-www-form-urlencoded");
+        REQUIRE(rStart && (rStart->status == 202 || rStart->status == 200));
+        json startJ = ParseJsonApiResponse(rStart);
+        REQUIRE(startJ["ok"] == true);
+        const std::string job_id = startJ["data"]["job_id"].get<std::string>();
+
+        // Poll until completed
+        json pollJ;
+        std::string status;
+        for (int attempt = 0; attempt < 80; ++attempt)
+        {
+            auto rPoll = cli.Get(("/main/problems/review?job_id=" + job_id).c_str(), hdrs);
+            REQUIRE(rPoll && rPoll->status == 200);
+            pollJ = ParseJsonApiResponse(rPoll);
+            status = pollJ["data"]["status"].get<std::string>();
+            if (status == "completed" || status == "failed")
+                break;
+            Sleep(30);
+        }
+        REQUIRE(status == "completed");
+        REQUIRE(pollJ["data"]["report"]["ok"] == true);
+        REQUIRE(pollJ["data"]["report"]["groups"].size() == 1);
+        const auto& del_item = pollJ["data"]["report"]["groups"][0]["items"][1];
+
+        // GET ?latest=1 must also show completed with report ok=true
+        {
+            auto rLatest = cli.Get("/main/problems/review?latest=1", hdrs);
+            REQUIRE(rLatest && rLatest->status == 200);
+            json latestJ = ParseJsonApiResponse(rLatest);
+            REQUIRE(latestJ["data"]["report"]["ok"] == true);
+        }
+
+        // Delete missing hash MUST fail 400 missing_item_hash
+        {
+            const json no_hash_arr = json::array({
+                { { "type", del_item["type"] }, { "id", del_item["id"] } }
+            });
+            auto rNoHash = cli.Post("/main/problems/review/delete", hdrs,
+                "items=" + EncodeFormComponent(no_hash_arr.dump()), "application/x-www-form-urlencoded");
+            REQUIRE(rNoHash && rNoHash->status == 400);
+            REQUIRE(ParseJsonApiResponse(rNoHash)["error"] == "missing_item_hash");
+        }
+
+        // Delete unreviewed item NOT in report MUST fail 409 item_not_in_report
+        {
+            const json bogus_arr = json::array({
+                { { "type", 0 }, { "id", 1 }, { "hash", "0000000000000000000000000000000000000000000000000000000000000000" } }
+            });
+            auto rBogus = cli.Post("/main/problems/review/delete", hdrs,
+                "items=" + EncodeFormComponent(bogus_arr.dump()), "application/x-www-form-urlencoded");
+            REQUIRE(rBogus && rBogus->status == 409);
+            REQUIRE(ParseJsonApiResponse(rBogus)["error"] == "item_not_in_report");
+        }
+
+        // Confirm delete via POST /main/problems/review/delete
+        const json del_arr = json::array({
+            { { "type", del_item["type"] }, { "id", del_item["id"] }, { "hash", del_item["hash"] } }
+        });
+        auto rDel = cli.Post("/main/problems/review/delete", hdrs,
+            "items=" + EncodeFormComponent(del_arr.dump()), "application/x-www-form-urlencoded");
+        REQUIRE(rDel && rDel->status == 200);
+        json delJ = ParseJsonApiResponse(rDel);
+        REQUIRE(delJ["ok"] == true);
+        REQUIRE(delJ["data"]["deleted_count"] == 1);
+        REQUIRE(pl.choice_problems.size() == 1);
+        REQUIRE(fs::exists(case_dir / "data" / "problems_backup" / "problem_list.json"));
+
+        // Process-wide mutual exclusion: desktop review blocks web review start with 409
+        {
+            std::string active_owner;
+            REQUIRE(review::try_begin_process_review("desktop", active_owner));
+            auto rBlocked = cli.Post("/main/problems/review", hdrs, "confirmed=1", "application/x-www-form-urlencoded");
+            REQUIRE(rBlocked && rBlocked->status == 409);
+            json bj = ParseJsonApiResponse(rBlocked);
+            REQUIRE(bj["error"] == "review_in_progress");
+            REQUIRE(bj["data"]["active_owner"] == "desktop");
+            review::end_process_review();
+        }
+
+        // Cancel route interrupts in-flight WinHTTP async call rapidly
+        {
+            fs::remove_all(case_dir / "data" / "problems" / "analysis");
+            {
+                std::lock_guard<std::mutex> lk(slow_mtx);
+                slow_block = true;
+                slow_entered = false;
+                slow_release = false;
+            }
+            auto rStart2 = cli.Post("/main/problems/review", hdrs, "confirmed=1", "application/x-www-form-urlencoded");
+            REQUIRE(rStart2 && rStart2->status == 202);
+            const std::string job_id2 = ParseJsonApiResponse(rStart2)["data"]["job_id"].get<std::string>();
+            {
+                std::unique_lock<std::mutex> lk(slow_mtx);
+                REQUIRE(slow_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return slow_entered; }));
+            }
+
+            const auto cancel_t0 = std::chrono::steady_clock::now();
+            auto rCancel = cli.Post("/main/problems/review/cancel", hdrs, "cancel=1", "application/x-www-form-urlencoded");
+            REQUIRE(rCancel && rCancel->status == 200);
+            REQUIRE(ParseJsonApiResponse(rCancel)["data"]["cancelling"] == true);
+
+            std::string st2;
+            for (int attempt = 0; attempt < 60; ++attempt)
+            {
+                auto rPoll2 = cli.Get(("/main/problems/review?job_id=" + job_id2).c_str(), hdrs);
+                REQUIRE(rPoll2 && rPoll2->status == 200);
+                st2 = ParseJsonApiResponse(rPoll2)["data"]["status"].get<std::string>();
+                if (st2 == "failed" || st2 == "completed")
+                    break;
+                Sleep(30);
+            }
+            const auto cancel_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - cancel_t0).count();
+            REQUIRE(st2 == "failed");
+            REQUIRE(cancel_ms < 1500);
+            {
+                std::lock_guard<std::mutex> lk(slow_mtx);
+                slow_block = false;
+                slow_release = true;
+            }
+            slow_cv.notify_all();
+        }
+    }
+
+    auth::revoke_all_sessions();
+    pl = saved_pl;
+    pl_unused = saved_unused;
+}
+
 int main()
 {
     SetConsoleOutputCP(CP_UTF8);
@@ -4306,6 +5132,9 @@ int main()
     TestAuditFixesH1BankSafetyAndRestore(temp_dir);
     TestAuditFixesH2H3AuthAndPreRouting();
     TestAuditFixesM8ToM12M17CompetitionAndLogging(temp_dir);
+    TestProblemTagsAndP0LocalPrescreen(temp_dir);
+    TestAiReviewPipelineCacheFailuresAndDelete(temp_dir);
+    TestWebAiReviewRoutesAndSecurity(temp_dir);
 
     std::cout << "All regression tests passed." << std::endl;
     return 0;

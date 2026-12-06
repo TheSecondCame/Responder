@@ -17,12 +17,14 @@ enable_testing()
 add_executable(regression_tests
     tests/regression_tests.cpp
     Server/Server.cpp
+    Server/ai_client.cpp
     Server/encoding.cpp
     Server/responder_request.cpp
     Server/responder_template.cpp
     Server/template_engine.cpp
     Server/responder_problem.cpp
     Server/problem_bank_service.cpp
+    Server/problem_review.cpp
     Server/responder_competition.cpp
     Server/competition_scoring.cpp
     Server/main_pages.cpp
@@ -44,7 +46,7 @@ if (MSVC)
     target_compile_options(regression_tests PRIVATE /utf-8 /EHsc /W3)
 endif()
 
-target_link_libraries(regression_tests PRIVATE user32 ole32 ws2_32 advapi32 bcrypt iphlpapi)
+target_link_libraries(regression_tests PRIVATE user32 ole32 ws2_32 advapi32 bcrypt iphlpapi winhttp)
 
 add_test(
     NAME cpp_regression_tests

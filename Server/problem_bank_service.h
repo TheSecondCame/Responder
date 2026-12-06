@@ -34,8 +34,24 @@ struct ProblemRecord
 	std::string stem;
 	std::string answer;
 	std::vector<std::string> lines;
+	std::vector<std::string> tags;
 
 	bool operator==(const ProblemRecord&) const = default;
+};
+
+struct ProblemDeleteTarget
+{
+	int type = -1;
+	int id = 0;
+	std::string expected_hash;
+};
+
+struct ProblemTagsUpdate
+{
+	int type = -1;
+	int id = 0;
+	std::string expected_hash;
+	std::vector<std::string> tags;
 };
 
 struct ProblemTypeStat
@@ -67,13 +83,21 @@ namespace bank_ops
 	template <typename T>
 	ProblemRecord to_record(int type, const T& p)
 	{
-		ProblemRecord rec{ type, p.id, p.complexity, p.content, p.answer, {} };
+		ProblemRecord rec{ type, p.id, p.complexity, p.content, p.answer, {}, p.tags };
 		if constexpr (std::is_same_v<T, problem_choice>)
 			rec.lines = p.options;
 		else if constexpr (std::is_same_v<T, problem_info>)
 			rec.lines = p.info;
 		return rec;
 	}
+
+	std::string sha256_hex(const std::string& input);
+	std::string compute_problem_content_hash(
+		int type,
+		const std::string& content,
+		const std::string& answer,
+		const std::vector<std::string>& extras);
+	std::string compute_problem_content_hash(const ProblemRecord& rec);
 
 	template <typename T>
 	size_t find_problem_entry_index(const std::vector<std::pair<T, int>>& list, int id)
@@ -170,6 +194,22 @@ public:
 	OperationResult run_dedup_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	OperationResult run_restore_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	OperationResult run_release_orphaned_used_unlocked(problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
+	OperationResult delete_problems_unlocked(
+		const std::vector<ProblemDeleteTarget>& targets,
+		const std::string& actor,
+		problem_list& live,
+		problem_list& unused,
+		std::ostream& log = std::cout,
+		bool require_expected_hash = true) const;
+
+	size_t update_tags_unlocked(
+		const std::vector<ProblemTagsUpdate>& updates,
+		problem_list& live,
+		problem_list* unused,
+		std::ostream& log = std::cout) const;
+
+	static bool is_review_active();
+	static void set_review_active(bool active);
 	bool is_problem_owned_by_any_competition_unlocked(int type, int id, std::string* out_comp_name = nullptr) const;
 	bool release_single_used_unlocked(int type, int id, problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
 	size_t return_problems_unlocked(const problem_list& used_problems, problem_list& live, problem_list& unused) const;

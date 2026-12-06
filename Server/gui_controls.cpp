@@ -413,6 +413,7 @@ namespace gui
 			|| (id == IDC_BTN_COPY_LAN && copyFeedbackUntil[1])
 			|| (id == IDC_BTN_COPY_PIN && copyFeedbackUntil[2]);
 		bool dangerOutline = (id == IDC_BTN_STOP);
+		bool accentOutline = (id == IDC_BTN_AI_REVIEW);
 
 		COLORREF bg, fg, border;
 		if (disabled)
@@ -444,6 +445,12 @@ namespace gui
 			bg = Blend(Blend(theme::CARD, theme::WARN_SOFT, hot), RGB(254, 202, 202), press);
 			fg = Blend(theme::WARN, RGB(185, 28, 28), hot);
 			border = Blend(theme::BORDER, theme::WARN_BORDER, (std::max)(hot, press));
+		}
+		else if (accentOutline)
+		{
+			bg = Blend(Blend(theme::ACCENT_SOFT, RGB(219, 234, 254), hot), RGB(199, 221, 252), press);
+			fg = theme::ACCENT_DN;
+			border = Blend(theme::ACCENT_BORDER, theme::ACCENT, (std::max)(hot, press));
 		}
 		else
 		{

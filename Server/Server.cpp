@@ -76,6 +76,9 @@ namespace
 	// 题库管理（原 Problems Generator 的功能，现已并入服务端）
 	problem_manage_page pmp;
 	problem_manage_handler pmh;
+	problem_review_handler prh;
+	problem_review_cancel_handler prch;
+	problem_review_delete_handler prdh;
 
 	// 注册全部路由
 	void register_handlers(httplib::Server& svr)
@@ -110,6 +113,9 @@ namespace
 
 		pmp.set_handler(svr);
 		pmh.set_handler(svr);
+		prh.set_handler(svr);
+		prch.set_handler(svr);
+		prdh.set_handler(svr);
 	}
 	void cleanup_upload_tmp_dir()
 	{
@@ -344,6 +350,7 @@ bool start()
 void stop()
 {
 	auth::revoke_all_sessions();
+	cancel_web_problem_review_jobs();
 	std::unique_lock<std::mutex> lock(g_stop_mutex);
 	g_stop_requested = true;
 	if (g_stop_dispatched && g_server.is_running())

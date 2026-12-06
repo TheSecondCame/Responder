@@ -184,4 +184,33 @@ protected:
 	void generate_page(const request_context& ctx, page_context& page) override;
 };
 
+class problem_review_handler : public responder_post_request
+	// AI 重复考点审查异步接口：POST 启动任务，GET 轮询进度与结果
+{
+public:
+	~problem_review_handler() override;
+	void set_handler(httplib::Server& svr) override;
+protected:
+	void init() override;
+	http_response_data generate_http_response(const request_context& ctx) override;
+};
+
+class problem_review_cancel_handler : public responder_post_request
+	// 请求取消当前 Web AI 审查任务
+{
+protected:
+	void init() override;
+	http_response_data generate_http_response(const request_context& ctx) override;
+};
+
+class problem_review_delete_handler : public responder_post_request
+	// 人工确认后删除勾选重复题（强制自动备份 + 全文审计日志）
+{
+protected:
+	void init() override;
+	http_response_data generate_http_response(const request_context& ctx) override;
+};
+
+void cancel_web_problem_review_jobs();
+
 #endif // RESPONDER_MAIN_PAGES_H

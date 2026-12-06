@@ -88,15 +88,30 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path ".\build_ci" -Force | Out-Null
           $w4Files = @(
+            ".\Server\ai_client.cpp",
             ".\Server\encoding.cpp",
             ".\Server\logging.cpp",
             ".\Server\template_engine.cpp",
             ".\Server\competition_scoring.cpp",
             ".\Server\problem_bank_service.cpp",
+            ".\Server\problem_review.cpp",
+            ".\Server\problem_pages.cpp",
+            ".\Server\Server.cpp",
             ".\Server\build_updater.cpp"
           )
           foreach ($src in $w4Files) {
             cl /nologo /c /EHsc /std:c++20 /utf-8 /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /IServer $src /Fo".\build_ci\$([IO.Path]::GetFileNameWithoutExtension($src))_w4.obj"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $w4GuiFiles = @(
+            ".\Server\gui_controls.cpp",
+            ".\Server\gui_theme.cpp",
+            ".\Server\question_dialog.cpp",
+            ".\Server\review_dialog.cpp",
+            ".\Server\gui_main.cpp"
+          )
+          foreach ($src in $w4GuiFiles) {
+            cl /nologo /c /EHsc /std:c++20 /utf-8 /W4 /WX /DUNICODE /D_UNICODE /DNOMINMAX /IServer $src /Fo".\build_ci\$([IO.Path]::GetFileNameWithoutExtension($src))_w4.obj"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           cmake -B build_cmake -S . -DRESPONDER_REQUIRE_NODE_TESTS=ON

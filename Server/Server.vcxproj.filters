@@ -78,6 +78,15 @@
     <ClCompile Include="question_dialog.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="review_dialog.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="ai_client.cpp">
+      <Filter>源文件\database</Filter>
+    </ClCompile>
+    <ClCompile Include="problem_review.cpp">
+      <Filter>源文件\database</Filter>
+    </ClCompile>
     <ClCompile Include="main.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -144,6 +153,15 @@
     </ClInclude>
     <ClInclude Include="question_dialog.h">
       <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="review_dialog.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="ai_client.h">
+      <Filter>头文件\database</Filter>
+    </ClInclude>
+    <ClInclude Include="problem_review.h">
+      <Filter>头文件\database</Filter>
     </ClInclude>
     <ClInclude Include="logging.h">
       <Filter>头文件</Filter>

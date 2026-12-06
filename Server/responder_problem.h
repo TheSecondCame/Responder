@@ -7,6 +7,7 @@
 #define RESPONDER_PROBLEM_H
 
 #include <string>
+#include <vector>
 #include <fstream>
 #include <mutex>
 #include <functional>
@@ -25,6 +26,7 @@ public:
 	std::string content;
 	std::string answer;
 	int complexity = 0; // 1-3, 1 for easiest, 3 for hardest, 0 for undefined
+	std::vector<std::string> tags;
 	virtual bool load(std::string filename, std::ostream& log = std::cout);
 	virtual void save(std::string filename);
 };
@@ -107,7 +109,7 @@ public:
 
 // Atomically stage, verify, and swap a full problem bank into dst_dir via a same-volume
 // temporary directory. Preserves any existing dst_dir on failure with rollback protection.
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {});
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {}, bool preserve_review_artifacts = false);
 
 // Atomically back up src_dir to dst_dir via a same-volume temporary directory.
 // Keeps any existing dst_dir intact if copying or verification fails.
