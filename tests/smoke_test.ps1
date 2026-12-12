@@ -2,6 +2,7 @@ param(
     [string]$ExePath = ".\x64\Release\Server.exe",
     [string]$AssetsDir = ".\assets",
     [int]$Port = 8087,
+    [int]$ExpectedBuild = 0,
     [switch]$VerifyPeOnly
 )
 
@@ -12,6 +13,16 @@ if (-not (Test-Path $ExePath)) {
 }
 
 $resolvedExe = (Resolve-Path $ExePath).Path
+
+if ($ExpectedBuild -le 0) {
+    $repoBuildHeader = Join-Path (Split-Path -Parent $PSScriptRoot) "Server\build.h"
+    if (Test-Path -LiteralPath $repoBuildHeader -PathType Leaf) {
+        $buildHeaderText = Get-Content -LiteralPath $repoBuildHeader -Raw -Encoding UTF8
+        if ($buildHeaderText -match '(?m)^\s*#define\s+PROGRAM_BUILD\s+(\d+)\b') {
+            $ExpectedBuild = [int]$Matches[1]
+        }
+    }
+}
 
 function Assert-GuiX64Pe([string]$Path) {
     $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
@@ -57,6 +68,140 @@ function Assert-GuiX64Pe([string]$Path) {
     } finally {
         $stream.Dispose()
     }
+}
+
+function Get-EmbeddedManifestXml([string]$Path) {
+    if (-not ([System.Management.Automation.PSTypeName]'ResponderPeResourceReader').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class ResponderPeResourceReader {
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hModule);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LockResource(IntPtr hResData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+
+    public static byte[] ReadResourceBytes(string path, int resourceId, int resourceType) {
+        IntPtr hMod = LoadLibraryExW(path, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+        if (hMod == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadLibraryExW failed");
+        }
+        try {
+            IntPtr hRes = FindResourceW(hMod, (IntPtr)resourceId, (IntPtr)resourceType);
+            if (hRes == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Embedded resource not found");
+            }
+            uint size = SizeofResource(hMod, hRes);
+            if (size == 0) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Embedded resource is empty");
+            }
+            IntPtr hData = LoadResource(hMod, hRes);
+            if (hData == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadResource failed");
+            }
+            IntPtr ptr = LockResource(hData);
+            if (ptr == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "LockResource failed");
+            }
+            byte[] bytes = new byte[size];
+            Marshal.Copy(ptr, bytes, 0, (int)size);
+            return bytes;
+        } finally {
+            FreeLibrary(hMod);
+        }
+    }
+}
+"@
+    }
+    $bytes = [ResponderPeResourceReader]::ReadResourceBytes($Path, 1, 24)
+    return [System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF)
+}
+
+function Assert-VersionAndManifest([string]$Path, [int]$BuildNumber) {
+    $vi = (Get-Item -LiteralPath $Path).VersionInfo
+    $expectedPattern = '^2\.0 Beta 5 Build (\d+)$'
+    if ($vi.FileVersion -notmatch $expectedPattern) {
+        throw "Expected FileVersion matching '2.0 Beta 5 Build N', got '$($vi.FileVersion)' in $Path"
+    }
+    $actualBuild = [int]$Matches[1]
+    if ($BuildNumber -gt 0 -and $actualBuild -ne $BuildNumber) {
+        throw "Expected FileVersion build $BuildNumber, got '$($vi.FileVersion)' in $Path"
+    }
+    $expectedVersion = "2.0 Beta 5 Build $actualBuild"
+    if ($vi.ProductVersion -ne $expectedVersion) {
+        throw "Expected ProductVersion '$expectedVersion', got '$($vi.ProductVersion)' in $Path"
+    }
+    if ($vi.FileMajorPart -ne 2 -or $vi.FileMinorPart -ne 0 -or $vi.FileBuildPart -ne 5 -or $vi.FilePrivatePart -ne $actualBuild) {
+        throw "Unexpected numeric FileVersion $($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart).$($vi.FilePrivatePart) in $Path"
+    }
+    if ($vi.ProductName -ne "Responder") {
+        throw "Expected ProductName 'Responder', got '$($vi.ProductName)' in $Path"
+    }
+
+    $verScratch = Join-Path $env:TEMP ("responder_ver_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $verScratch | Out-Null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $Path
+        $psi.Arguments = "--version"
+        $psi.WorkingDirectory = $verScratch
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $stdout = $p.StandardOutput.ReadToEnd()
+        $stderr = $p.StandardError.ReadToEnd()
+        if (-not $p.WaitForExit(10000)) {
+            $p.Kill()
+            throw "$Path --version timed out"
+        }
+        if ($p.ExitCode -ne 0) {
+            throw "$Path --version exited with code $($p.ExitCode): $stderr"
+        }
+        $cliVer = $stdout.Trim()
+        if ($cliVer -ne $expectedVersion) {
+            throw "Expected --version output '$expectedVersion', got '$cliVer'"
+        }
+        if ((Test-Path (Join-Path $verScratch "data")) -or (Test-Path (Join-Path $verScratch "server.log"))) {
+            throw "--version unexpectedly created data/ or server.log in working directory"
+        }
+    } finally {
+        Remove-Item -LiteralPath $verScratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $manifestText = Get-EmbeddedManifestXml $Path
+    if ($manifestText -notmatch 'level\s*=\s*"asInvoker"') {
+        throw "Embedded manifest missing requestedExecutionLevel asInvoker:`n$manifestText"
+    }
+    if ($manifestText -notmatch 'PerMonitorV2' -or $manifestText -notmatch 'true/pm') {
+        throw "Embedded manifest missing PerMonitorV2 / true/pm DPI awareness:`n$manifestText"
+    }
+    if ($manifestText -notmatch '8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a') {
+        throw "Embedded manifest missing Windows 10/11 supportedOS GUID:`n$manifestText"
+    }
+    if ($manifestText -notmatch 'Microsoft\.Windows\.Common-Controls' -or $manifestText -notmatch '6\.0\.0\.0') {
+        throw "Embedded manifest missing Microsoft.Windows.Common-Controls v6:`n$manifestText"
+    }
+
+    Write-Host "Version & manifest verified: '$expectedVersion', asInvoker, PerMonitorV2, Common-Controls 6.0"
 }
 
 Add-Type -AssemblyName System.Net.Http
@@ -107,6 +252,7 @@ function Invoke-JsonPost {
 }
 
 Assert-GuiX64Pe $resolvedExe
+Assert-VersionAndManifest $resolvedExe $ExpectedBuild
 
 # Print dumpbin summary as an additional diagnostic when available
 $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue

@@ -165,7 +165,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <PreBuildEvent>
-      <Command>"$(ProjectDir)build_updater.exe"</Command>
+      <Command>powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)..\scripts\update_build.ps1" -Path "$(ProjectDir)build.h"</Command>
     </PreBuildEvent>
     <PreBuildEvent>
       <Message>Updating Build Info...</Message>
@@ -206,7 +206,9 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <Manifest Include="app.manifest" />
     <ResourceCompile Include="question_editor.rc" />
+    <ResourceCompile Include="version.rc" />
     <ClCompile Include="competition_pages.cpp" />
     <ClCompile Include="competition_scoring.cpp" />
     <ClCompile Include="encoding.cpp" />
@@ -232,6 +234,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="build.h" />
+    <ClInclude Include="version.h" />
     <ClInclude Include="competition_scoring.h" />
     <ClInclude Include="encoding.h" />
     <ClInclude Include="functions.h" />

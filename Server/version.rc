@@ -1,0 +1,38 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "version.h"
+
+#ifdef _DEBUG
+#define RES_FILEFLAGS (VS_FF_PRERELEASE | VS_FF_DEBUG)
+#else
+#define RES_FILEFLAGS (VS_FF_PRERELEASE)
+#endif
+
+1 VERSIONINFO
+ FILEVERSION PROGRAM_VERSION_MAJOR,PROGRAM_VERSION_MINOR,PROGRAM_VERSION_PATCH,PROGRAM_BUILD
+ PRODUCTVERSION PROGRAM_VERSION_MAJOR,PROGRAM_VERSION_MINOR,PROGRAM_VERSION_PATCH,PROGRAM_BUILD
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS RES_FILEFLAGS
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Science & Technology Association of Chengdu No.7 High School (STA)"
+            VALUE "FileDescription", "Responder by STA"
+            VALUE "FileVersion", PROGRAM_FULL_VERSION_STR
+            VALUE "InternalName", "Server.exe"
+            VALUE "LegalCopyright", "Copyright (C) 2023-2026 STA. All Rights Reserved."
+            VALUE "OriginalFilename", "Server.exe"
+            VALUE "ProductName", "Responder"
+            VALUE "ProductVersion", PROGRAM_FULL_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

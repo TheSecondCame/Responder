@@ -7,8 +7,9 @@
 #define RESPONDER_TEMPLATE_H
 
 #include "responder_request.h"
+#include "version.h"
 
-#define VERSION "2.0 Beta 5"
+#define VERSION PROGRAM_VERSION_STR
 #define BRANCH  "res_refresh"
 
 std::string get_compile_info();

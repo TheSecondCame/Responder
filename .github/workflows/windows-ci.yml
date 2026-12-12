@@ -67,21 +67,107 @@ jobs:
             Write-Warning "VS v145 (v180) MSBuild props not detected under $vsPath; verify runner Visual Studio version."
           }
 
+      - name: Verify legacy build_updater binary is removed
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath ".\Server\build_updater.exe") {
+            throw "Legacy prebuilt Server/build_updater.exe must not exist in repository"
+          }
+
       - name: Build Debug|x64
         shell: pwsh
         run: |
-          & $env:MSBUILD_EXE "Responder by STA.slnx" /p:Configuration=Debug /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m
+          New-Item -ItemType Directory -Path ".\build_ci" -Force | Out-Null
+          & $env:MSBUILD_EXE "Responder by STA.slnx" /p:Configuration=Debug /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m "/flp:LogFile=build_ci\msbuild_debug.log;Encoding=UTF-8"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $debugLog = Get-Content -LiteralPath ".\build_ci\msbuild_debug.log" -Raw -Encoding UTF8
+          if ($debugLog -match '\bC4828\b') {
+            throw "Detected C4828 encoding warning in Debug|x64 build"
+          }
 
-      - name: Build Release|x64
+      - name: Verify PreBuildEvent increments build.h cleanly without C4828
         shell: pwsh
         run: |
-          & $env:MSBUILD_EXE "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $buildHeader = ".\Server\build.h"
+          $origBytes = [System.IO.File]::ReadAllBytes((Resolve-Path $buildHeader).Path)
+          try {
+            $origText = [System.Text.Encoding]::UTF8.GetString($origBytes)
+            if ($origText -notmatch '(?m)^\s*#define\s+PROGRAM_BUILD\s+(\d+)\b') {
+              throw "Failed to parse initial PROGRAM_BUILD"
+            }
+            $origBuild = [int]$Matches[1]
+            $expectedNext = $origBuild + 1
+            pwsh -NoProfile -File .\scripts\build.ps1 -IncrementBuild -BuildOnly
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $updatedText = Get-Content -LiteralPath $buildHeader -Raw -Encoding UTF8
+            if ($updatedText -notmatch "(?m)^\s*#define\s+PROGRAM_BUILD\s+$expectedNext\b") {
+              throw "Expected PROGRAM_BUILD=$expectedNext after -IncrementBuild, got:`n$updatedText"
+            }
+            pwsh -NoProfile -File .\tests\smoke_test.ps1 -ExePath .\x64\Release\Server.exe -ExpectedBuild $expectedNext -VerifyPeOnly
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            [System.IO.File]::WriteAllBytes((Resolve-Path $buildHeader).Path, $origBytes)
+            Remove-Item -LiteralPath ".\x64\Release" -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath ".\Server\x64\Release" -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
-      - name: Verify Release|x64 PE subsystem is Windows GUI
+      - name: Build and publish Release|x64 via scripts/build.ps1
         shell: pwsh
-        run: pwsh -File .\tests\smoke_test.ps1 -ExePath .\x64\Release\Server.exe -VerifyPeOnly
+        run: |
+          & pwsh -NoProfile -File .\scripts\build.ps1 -OutputDirectory .\dist | Tee-Object -Variable buildLines
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $joined = $buildLines -join "`n"
+          if ($joined -match '\bC4828\b') {
+            throw "Detected C4828 encoding warning in Release|x64 build"
+          }
+          if ($joined -notmatch 'SHA256\s*:\s*[0-9A-Fa-f]{64}') {
+            throw "Expected scripts/build.ps1 output to print SHA256 hash"
+          }
+          if (-not (Test-Path -LiteralPath ".\dist\Responder-x64\Server.exe" -PathType Leaf)) {
+            throw "Expected runnable directory dist\Responder-x64\Server.exe"
+          }
+          if (-not (Test-Path -LiteralPath ".\dist\Responder-x64\data\ai.example.json" -PathType Leaf)) {
+            throw "Expected dist\Responder-x64\data\ai.example.json"
+          }
+          if (-not (Test-Path -LiteralPath ".\dist\Responder-x64.zip" -PathType Leaf)) {
+            throw "Expected dist\Responder-x64.zip"
+          }
+
+          # Verify republishing via scripts/build.ps1 preserves existing runtime data & logs in dist/Responder-x64
+          $distDir = ".\dist\Responder-x64"
+          $sentinelProblems = Join-Path $distDir "data\problems\choice_1.json"
+          $sentinelComp = Join-Path $distDir "data\competitions\sample\competition.json"
+          $sentinelAi = Join-Path $distDir "data\ai.json"
+          $sentinelLog = Join-Path $distDir "server.log"
+          New-Item -ItemType Directory -Path (Split-Path $sentinelProblems -Parent) -Force | Out-Null
+          New-Item -ItemType Directory -Path (Split-Path $sentinelComp -Parent) -Force | Out-Null
+          Set-Content -LiteralPath $sentinelProblems -Value '{"id":1,"content":"Keep me"}' -Encoding UTF8 -NoNewline
+          Set-Content -LiteralPath $sentinelComp -Value '{"name":"Keep match"}' -Encoding UTF8 -NoNewline
+          Set-Content -LiteralPath $sentinelAi -Value '{"enabled":true}' -Encoding UTF8 -NoNewline
+          Set-Content -LiteralPath $sentinelLog -Value "existing log`n" -Encoding UTF8 -NoNewline
+          & pwsh -NoProfile -File .\scripts\build.ps1 -OutputDirectory .\dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content -LiteralPath $sentinelProblems -Raw -Encoding UTF8) -ne '{"id":1,"content":"Keep me"}' -or
+              (Get-Content -LiteralPath $sentinelComp -Raw -Encoding UTF8) -ne '{"name":"Keep match"}' -or
+              (Get-Content -LiteralPath $sentinelAi -Raw -Encoding UTF8) -ne '{"enabled":true}' -or
+              (Get-Content -LiteralPath $sentinelLog -Raw -Encoding UTF8) -ne "existing log`n") {
+            throw "Republishing overwrote or deleted runtime data/logs under dist\Responder-x64"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipArchive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path ".\dist\Responder-x64.zip").Path)
+          try {
+            $leaked = $zipArchive.Entries | Where-Object { $_.FullName -match '^(data/(problems|competitions|ai\.json)|server\.log)' }
+            if ($leaked) {
+              throw "Republish ZIP leaked runtime files: $($leaked.FullName -join ', ')"
+            }
+          } finally {
+            $zipArchive.Dispose()
+          }
+          Remove-Item -LiteralPath (Join-Path $distDir "data\problems"), (Join-Path $distDir "data\competitions"), $sentinelAi, $sentinelLog -Recurse -Force
+
+      - name: Verify Release|x64 PE, version, and manifest
+        shell: pwsh
+        run: pwsh -File .\tests\smoke_test.ps1 -ExePath .\dist\Responder-x64\Server.exe -VerifyPeOnly
 
       - name: Strict /W4 /WX static checks and CMake + CTest suite
         shell: pwsh
@@ -97,7 +183,7 @@ jobs:
             ".\Server\problem_review.cpp",
             ".\Server\problem_pages.cpp",
             ".\Server\Server.cpp",
-            ".\Server\build_updater.cpp"
+            ".\Server\main.cpp"
           )
           foreach ($src in $w4Files) {
             cl /nologo /c /EHsc /std:c++20 /utf-8 /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /IServer $src /Fo".\build_ci\$([IO.Path]::GetFileNameWithoutExtension($src))_w4.obj"
@@ -121,7 +207,7 @@ jobs:
           ctest --test-dir build_cmake --output-on-failure -C Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Create and unpack deployment ZIP
+      - name: Create and unpack deployment ZIP via root publish.ps1
         shell: pwsh
         run: |
           ./publish.ps1

@@ -104,6 +104,12 @@
     <ResourceCompile Include="question_editor.rc">
       <Filter>资源文件</Filter>
     </ResourceCompile>
+    <ResourceCompile Include="version.rc">
+      <Filter>资源文件</Filter>
+    </ResourceCompile>
+    <Manifest Include="app.manifest">
+      <Filter>资源文件</Filter>
+    </Manifest>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="responder_pages.h">
@@ -140,6 +146,9 @@
       <Filter>头文件\database</Filter>
     </ClInclude>
     <ClInclude Include="build.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="version.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="functions.h">

@@ -72,14 +72,26 @@ else()
     endif()
 endif()
 
-add_executable(build_updater
-    Server/build_updater.cpp
-)
-if (MSVC)
-    target_compile_options(build_updater PRIVATE /utf-8 /EHsc /W4 /WX)
+find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
+if (POWERSHELL_EXECUTABLE)
+    add_test(
+        NAME build_updater_tests
+        COMMAND "${CMAKE_COMMAND}"
+            "-DPOWERSHELL_EXECUTABLE=${POWERSHELL_EXECUTABLE}"
+            "-DUPDATE_BUILD_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/update_build.ps1"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_updater.cmake"
+    )
+    set_tests_properties(build_updater_tests PROPERTIES TIMEOUT 30)
+
+    add_test(
+        NAME publish_tests
+        COMMAND "${CMAKE_COMMAND}"
+            "-DPOWERSHELL_EXECUTABLE=${POWERSHELL_EXECUTABLE}"
+            "-DPUBLISH_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish.ps1"
+            "-DTEST_EXE=$<TARGET_FILE:regression_tests>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_publish.cmake"
+    )
+    set_tests_properties(publish_tests PROPERTIES TIMEOUT 60)
+elseif (WIN32)
+    message(FATAL_ERROR "PowerShell executable not found; cannot register build_updater_tests and publish_tests.")
 endif()
-add_test(
-    NAME build_updater_tests
-    COMMAND "${CMAKE_COMMAND}" -DBUILD_UPDATER_EXE=$<TARGET_FILE:build_updater> -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build_updater.cmake"
-)
-set_tests_properties(build_updater_tests PROPERTIES TIMEOUT 30)

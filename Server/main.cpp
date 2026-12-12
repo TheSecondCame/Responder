@@ -12,6 +12,7 @@
 #include "server_core.h"
 #include "functions.h"
 #include "logging.h"
+#include "version.h"
 
 // 定义在 gui_main.cpp
 int RunGui();
@@ -40,9 +41,9 @@ static void EnableDpiAwareness()
 	auto setCtx = (SetCtxFn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
 	if (setCtx)
 	{
-		if (setCtx((void*)-4)) return; // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-		if (setCtx((void*)-3)) return; // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE
-		setCtx((void*)-2);             // DPI_AWARENESS_CONTEXT_SYSTEM_AWARE
+		if (setCtx(reinterpret_cast<void*>(static_cast<INT_PTR>(-4)))) return; // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+		if (setCtx(reinterpret_cast<void*>(static_cast<INT_PTR>(-3)))) return; // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE
+		setCtx(reinterpret_cast<void*>(static_cast<INT_PTR>(-2)));             // DPI_AWARENESS_CONTEXT_SYSTEM_AWARE
 	}
 }
 
@@ -108,10 +109,50 @@ static void SetupConsole()
 	}
 }
 
+static void PrintVersion()
+{
+	const std::string version_text = PROGRAM_FULL_VERSION_STR;
+	HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+	const DWORD outType = (hOut && hOut != INVALID_HANDLE_VALUE) ? GetFileType(hOut) : FILE_TYPE_UNKNOWN;
+	const bool outRedirected = (outType == FILE_TYPE_DISK || outType == FILE_TYPE_PIPE);
+	const bool hasConsole = (GetConsoleWindow() != nullptr);
+
+	if (outRedirected || outType == FILE_TYPE_CHAR || hasConsole)
+	{
+		if (hasConsole && !outRedirected)
+			SetConsoleOutputCP(CP_UTF8);
+		std::cout << version_text << std::endl;
+		std::cout.flush();
+		return;
+	}
+
+	if (AttachConsole(ATTACH_PARENT_PROCESS))
+	{
+		FILE* fp = nullptr;
+		freopen_s(&fp, "CONOUT$", "w", stdout);
+		SetConsoleOutputCP(CP_UTF8);
+		std::cout << version_text << std::endl;
+		std::cout.flush();
+		return;
+	}
+
+	MessageBoxW(nullptr, utf8_to_wide(version_text).c_str(), L"Responder", MB_ICONINFORMATION | MB_OK);
+}
+
 int main(int argc, char** argv)
 {
-	SetupWorkingDirectory();
 	EnableDpiAwareness();
+
+	for (int i = 1; i < argc; ++i)
+	{
+		if (std::string(argv[i]) == "--version")
+		{
+			PrintVersion();
+			return 0;
+		}
+	}
+
+	SetupWorkingDirectory();
 
 	bool console_mode = false;
 	for (int i = 1; i < argc; ++i)

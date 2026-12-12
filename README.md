@@ -2,17 +2,29 @@
 
 在 Windows 上双击 Server.exe，使用左侧导航管理服务、题库、比赛和设置。题库管理支持按题型筛选，通过题号、题干、答案、选项或线索即时搜索，以及直接新增和编辑题目。首次使用可从本机导入题库。
 
-## 从源码编译
+## 从源码编译与一键打包
 
 环境：Visual Studio 2026 / Build Tools（平台工具集 **v145**）、Windows SDK 10.0、C++20。
 
+在普通 PowerShell 中直接执行一键构建脚本即可完成定位 MSBuild、Release x64 编译、资源检查、生成可运行目录与 ZIP 并打印 SHA-256：
+
 ```powershell
-# 在 Developer Command Prompt for VS / VsDevCmd.bat (-arch=amd64) 环境中，从仓库根目录执行：
+# 一键编译并打包到 dist/Responder-x64 与 dist/Responder-x64.zip（默认保留构建号）
+.\scripts\build.ps1
+
+# 需要递增值构建号（修改 Server/build.h）时追加 -IncrementBuild；仅编译不打包可加 -BuildOnly
+.\scripts\build.ps1 -IncrementBuild
+```
+
+也可在 Developer Command Prompt / PowerShell 中手动调用 MSBuild：
+
+```powershell
 msbuild "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreBuildEventUseInBuild=false /m
 ```
 
-- `Server\build_updater.exe` 是**编译期预构建工具**（由 `Server\build_updater.cpp` 编译，已在 [CMakeLists.txt](CMakeLists.txt) 中纳管并以 `/W4 /WX` 测试，支持 `--dir <目录>`；无 `/p:PreBuildEventUseInBuild=false` 时会把 `Server\build.h` 版本号 +1）；日常手工/CI 构建请附带 `/p:PreBuildEventUseInBuild=false` 以保持版本号稳定。
-- 程序为 Windows 桌面子系统：支持命令行参数 `--port <N>`（或 `-p <N>`）指定监听端口（默认 `8087`）及 `--console` 控制台模式；图形模式下不创建控制台窗口，`--console` 模式优先附着父控制台（无父控制台时新建控制台窗口）并在终端输出首次登录 PIN（明文 PIN 不会写入 `server.log`）。
+- 编译期构建号更新已由 `scripts/update_build.ps1` 接管（以 UTF-8 无 BOM 原子递增 `Server/build.h`），不再依赖仓库内的 `build_updater.exe` 二进制；日常手工/CI 构建请附带 `/p:PreBuildEventUseInBuild=false`（或使用默认 `.\scripts\build.ps1`）以保持版本号稳定。
+- `Server.exe` 内嵌显式应用清单 [Server/app.manifest](Server/app.manifest)（声明 Per-Monitor v2 DPI 感知、`asInvoker` 权限与 Windows 7–11 兼容性）及版本资源 [Server/version.rc](Server/version.rc)（文件属性可查看 `2.0 Beta 5 Build N`）。
+- 程序为 Windows 桌面子系统：支持 `--version` 查看版本（`2.0 Beta 5 Build N`）、`--port <N>`（或 `-p <N>`）指定监听端口（默认 `8087`）及 `--console` 控制台模式；图形模式下不创建控制台窗口，`--console` 模式优先附着父控制台（无父控制台时新建控制台窗口）并在终端输出首次登录 PIN（明文 PIN 不会写入 `server.log`）。
 - 桌面端与认证管理：桌面端支持「重置 PIN」与「从备份恢复」题库（`data/problems_backup/` 与最多 10 份 `data/problems_backups/` 快照）；Web 端支持 `POST /logout` 与 `POST /logout_all` 强制注销全部会话。
 - **局域网传输说明**：服务端面向局域网现场直连提供 HTTP 服务，会话 Cookie 为 `HttpOnly; SameSite=Lax`（未设置 `Secure` 以兼容纯 HTTP 浏览器）；若在跨网段或不可信网络环境部署，请前置 IIS/Nginx/Caddy 等反向代理终结 TLS。
 - 产物默认动态链接 VC++ 运行库：**目标机若没装过 Visual Studio，需先安装
@@ -58,20 +70,22 @@ ctest --test-dir build_cmake --output-on-failure -C Release
 
 - `cpp_regression_tests`（40 组）：覆盖安全认证/会话(12h TTL+24h 上限)/CSRF/去全局死锁限流/全方法 Pre-Routing 门禁与 503 过载保护、网络端口绑定恢复、严格题库解析与多代恢复、并发比赛列表与持久化、真暂停与抽题幂等、`session` 回滚、AI 审查 P0/P1 流程（含重定向拦截、并发互斥、异步取消、缓存失效、可容错 `tags` 与确定性删除审计）以及 JSON API 契约与日志轮转。
 - `js_display_flow_tests`（18 组）：校验 `assets/templates/competition_display.html` 与大屏 6+1 JS 模块流程（401/403 恢复、轮答/抢答、确认计分、单飞锁/超时取消、键盘过滤、deadline 倒计时与恢复校准不叠加扣秒）及表单动态增删队伍。
-- `build_updater_tests`：在 `/W4 /WX` 下编译 `Server/build_updater.cpp` 并测试有效版本号自增及损坏输入原子不覆写。
+- `build_updater_tests`：测试 `scripts/update_build.ps1` 的 UTF-8 无 BOM 版本自增、损坏/GBK 输入拒写与缺失文件失败保护。
+- `publish_tests`：测试 `scripts/publish.ps1` 重复发布时仅更新发布产物（`Server.exe`、`assets/`、`data/ai.example.json`），完整保留已有运行期 `data/`（题库、比赛、`ai.json`、`desktop.ini`）与 `server.log`，且 ZIP 包不泄漏运行数据。
 
 > 面向开发者的架构说明、重构变更、接口契约与最新验证记录见
 > [`HANDOFF.md`](HANDOFF.md)（Build 526 早期历史基线归档见 [`开发者交接文档.md`](开发者交接文档.md)）。
 
 ## 打包部署
 
-完成 Release x64 编译并把 `x64\Release\Server.exe` 复制到根目录后，运行 `./publish.ps1`。脚本检查 `assets/` 静态资源引用完整性与 12 MB 体积上限，并将 `Server.exe`、`assets/` 与 `data/ai.example.json` 一并打包为 `Responder-x64.zip`。解压后保留目录相对位置即可启动，支持 `./tests/smoke_test.ps1 -ExePath .\Server.exe -Port 18087` 指定自定义端口验收（含禁用/启用 AI 路由验收）。
+若已通过 Visual Studio 或 MSBuild 编译 `x64\Release\Server.exe`，可直接运行 `./scripts/publish.ps1`（或根目录兼容入口 `./publish.ps1`）。脚本检查 `assets/` 静态资源引用完整性与 12 MB 体积上限，生成可直接运行的 `dist/Responder-x64/` 目录（含 `Server.exe`、`assets/`、`data/ai.example.json`）与 ZIP 包，并输出 SHA-256 摘要；重复执行时仅刷新 `Server.exe`、`assets/` 与 `data/ai.example.json`，不会删除 `dist/Responder-x64/` 中已有运行期 `data/` 或 `server.log`。支持 `./tests/smoke_test.ps1 -ExePath .\dist\Responder-x64\Server.exe -AssetsDir .\dist\Responder-x64\assets -Port 18087` 验证 PE/版本/清单/`--version` 及全链路 HTTP 路由。
 
 ## 源码结构（关键文件）
 
 | 文件 | 职责 |
 |---|---|
-| `Server/main.cpp` | 入口：切换工作目录、解析 `--console`/`--port`(`-p`)、初始化日志并按模式启动 |
+| `Server/main.cpp` | 入口：切换工作目录、解析 `--version`/`--console`/`--port`(`-p`)、初始化日志并按模式启动 |
+| `Server/version.h` / `Server/version.rc` / `Server/app.manifest` | 版本宏定义、Windows `VERSIONINFO` 资源与 DPI/UAC/系统兼容性清单 |
 | `Server/gui_main.cpp` / `gui_theme.cpp` / `gui_controls.cpp` / `question_dialog.cpp` / `review_dialog.cpp` | Win32 桌面控制台（含「重置 PIN」「从备份恢复」与「AI 审查」弹窗）、主题、自绘控件与增改删弹窗 |
 | `Server/ai_client.h/.cpp` | WinHTTP 异步可取消 OpenAI 兼容客户端（禁用 30x 重定向、`RESPONDER_AI_KEY`、密钥脱敏、非回环 HTTP 门禁） |
 | `Server/problem_review.h/.cpp` | P0 确定性预筛（文本归一化 / SimHash / 3-gram）与 P1 AI 语义标注、双层缓存、簇内二次判重及进程级审查互斥 |
@@ -82,6 +96,6 @@ ctest --test-dir build_cmake --output-on-failure -C Release
 | `Server/competition_scoring.h/.cpp` | 比赛成绩流解析与排名计算（`-1` 淘汰哨兵） |
 | `Server/main_pages.cpp` / `problem_pages.cpp` / `competition_pages.cpp` | 控制台主页、网页题库管理（含 AI 审查异步启动/轮询/取消/删题确认）、比赛全流程与 JSON API |
 | `Server/responder_*.{h,cpp}` | 请求上下文、鉴权会话（24h 上限 + IP 退避 + 全方法 Pre-Routing + 安全头）、模板基类、比赛与题目模型 |
-| `Server/build_updater.cpp` | 编译期 `build.h` 版本自增工具（支持 `--dir`、原子写入校验并受 `build_updater_tests` 覆盖） |
+| `scripts/build.ps1` / `scripts/publish.ps1` / `scripts/update_build.ps1` | 一键定位 MSBuild 编译打包脚本、产物校验与 SHA-256 发布脚本、`build.h` 预构建自增脚本 |
 | `Server/httplib.h` / `Server/json.hpp` | 第三方单头库 |
 
