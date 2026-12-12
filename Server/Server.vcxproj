@@ -207,6 +207,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ResourceCompile Include="question_editor.rc" />
+    <ResourceCompile Include="version.rc" />
     <ClCompile Include="competition_pages.cpp" />
     <ClCompile Include="competition_scoring.cpp" />
     <ClCompile Include="encoding.cpp" />
