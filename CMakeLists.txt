@@ -18,6 +18,7 @@ add_executable(regression_tests
     tests/regression_tests.cpp
     Server/Server.cpp
     Server/ai_client.cpp
+    Server/ai_authoring.cpp
     Server/encoding.cpp
     Server/responder_request.cpp
     Server/responder_template.cpp

@@ -225,6 +225,7 @@
     <ClCompile Include="problem_pages.cpp" />
     <ClCompile Include="problem_review.cpp" />
     <ClCompile Include="ai_client.cpp" />
+    <ClCompile Include="ai_authoring.cpp" />
     <ClCompile Include="responder_competition.cpp" />
     <ClCompile Include="responder_problem.cpp" />
     <ClCompile Include="responder_request.cpp" />
@@ -248,6 +249,8 @@
     <ClInclude Include="problem_bank_service.h" />
     <ClInclude Include="problem_review.h" />
     <ClInclude Include="ai_client.h" />
+    <ClInclude Include="ai_authoring.h" />
+    <ClInclude Include="problem_metadata.h" />
     <ClInclude Include="responder_competition.h" />
     <ClInclude Include="responder_pages.h" />
     <ClInclude Include="responder_problem.h" />

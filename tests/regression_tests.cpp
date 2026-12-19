@@ -5025,7 +5025,11 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
         json body = json::parse(req.body, nullptr, false);
         json u = json::parse(body["messages"][1]["content"].get<std::string>(), nullptr, false);
         json reply;
-        if (u.contains("items"))
+        if (u.contains("mode"))
+        {
+            reply = json::parse(R"({"items":[{"type":1,"complexity":2,"content":"2 + 2 = ?","answer":"4","tags":["算术"]}]})");
+        }
+        else if (u.contains("items"))
         {
             json arr = json::array();
             for (const auto& q : u["items"])
@@ -5066,6 +5070,8 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
     problem_review_handler prh;
     problem_review_cancel_handler prch;
     problem_review_delete_handler prdh;
+    problem_authoring_handler author;
+    author.set_handler(svr);
     pmp.set_handler(svr);
     prh.set_handler(svr);
     prch.set_handler(svr);
@@ -5128,6 +5134,23 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
         auto rCsrf = cli.Post("/main/problems/review", csrf_hdrs, "", "application/x-www-form-urlencoded");
         REQUIRE(rCsrf && rCsrf->status == 403);
         REQUIRE(ParseJsonApiResponse(rCsrf)["error"] == "csrf_forbidden");
+
+        const std::string path = "/main/problems/ai_generate";
+        const std::string form = "application/x-www-form-urlencoded";
+        auto unauth = cli.Post(path, "action=list", form);
+        REQUIRE(unauth && unauth->status == 401);
+        auto cross = cli.Post(path, csrf_hdrs, "action=add", form);
+        REQUIRE(cross && cross->status == 403);
+        const std::string media = std::string(64, 'a') + ".mp3";
+        const auto media_url = "/main/problems/media/" + media;
+        fs::create_directories(case_dir / "data" / "problems" / "media");
+        WriteText(case_dir / "data" / "problems" / "media" / media, "ID3abc");
+        auto denied = cli.Get(media_url);
+        REQUIRE(denied && denied->status == 401);
+        auto range_headers = hdrs;
+        range_headers.emplace("Range", "bytes=0-2");
+        auto range = cli.Get(media_url, range_headers);
+        REQUIRE(range && range->status == 206 && range->body == "ID3");
 
         // Start async review job
         auto rStart = cli.Post("/main/problems/review", hdrs, "confirmed=1", "application/x-www-form-urlencoded");
@@ -5252,6 +5275,33 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
             }
             slow_cv.notify_all();
         }
+
+        auto post = [&](const std::string& action, const json& payload) {
+            return cli.Post(path, hdrs, "job=test&action=" + action + "&payload=" + EncodeFormComponent(payload.dump()), form);
+        };
+        const json req = {{"mode","batch"},{"topic","算术"},{"type",1},{"complexity",2},{"count",1},{"media",""}};
+        auto generated = post("generate", req);
+        REQUIRE(generated && generated->status == 200);
+        auto q = ParseJsonApiResponse(generated)["data"]["items"].at(0);
+        REQUIRE(q["status"] == "draft" && q["source"] == "ai");
+        REQUIRE(pl.completion_problems.empty());
+        auto limited = post("generate", req);
+        REQUIRE(limited && limited->status == 429);
+        q["status"] = "ready";
+        auto rejected = post("add", {{"question",q},{"media",""}});
+        REQUIRE(rejected && rejected->status == 400 && pl.completion_problems.empty());
+        q.erase("status");
+        q.erase("source");
+        auto added = post("add", {{"question",q},{"media",""}});
+        REQUIRE(added && added->status == 200 && pl_unused.completion_problems.empty());
+        auto listed = post("list", json::object());
+        REQUIRE(listed && listed->status == 200);
+        auto entry = ParseJsonApiResponse(listed)["data"]["items"].at(0);
+        json approve = {{"type",1},{"id",entry["id"]},{"revision",entry["revision"]},{"confirmed",true}};
+        auto approved = post("approve", approve);
+        REQUIRE(approved && approved->status == 200 && pl_unused.completion_problems.size() == 1);
+        auto stale = post("approve", approve);
+        REQUIRE(stale && stale->status == 409);
     }
 
     auth::revoke_all_sessions();

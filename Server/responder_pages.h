@@ -184,6 +184,13 @@ protected:
 	void generate_page(const request_context& ctx, page_context& page) override;
 };
 
+class problem_authoring_handler : public responder_post_request
+{
+public:
+	void init() override;
+	http_response_data generate_http_response(const request_context& ctx) override;
+};
+
 class problem_review_handler : public responder_post_request
 	// AI 重复考点审查异步接口：POST 启动任务，GET 轮询进度与结果
 {

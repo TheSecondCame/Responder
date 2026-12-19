@@ -390,7 +390,7 @@ namespace review
 
 		std::string endpoint_hash_for_cache(const ai::AiConfig& cfg)
 		{
-			return ai::compute_endpoint_cache_digest(cfg.endpoint);
+			return cfg.exact_endpoint ? bank_ops::sha256_hex("exact:" + cfg.endpoint) : ai::compute_endpoint_cache_digest(cfg.endpoint);
 		}
 
 		bool load_cached_analysis(
