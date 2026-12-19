@@ -1462,7 +1462,7 @@ ProblemBankService::OperationResult ProblemBankService::run_restore_unlocked(
 		log << "恢复前已将当前有效题库备份到 " << paths_.backup_dir << std::endl;
 		return true;
 	};
-	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true))
+	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true, wide_to_utf8(chosen_backup.wstring())))
 	{
 		res.ok = false;
 		res.title = "恢复失败";

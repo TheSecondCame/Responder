@@ -19,7 +19,10 @@ namespace authoring
 
 	inline int number(const json& value, int lo, int hi)
 	{
-		require(value.is_number_integer() && value >= lo && value <= hi);
+		require(value.is_number_integer());
+		if (value.is_number_unsigned())
+			require(value.get<std::uint64_t>() <= static_cast<std::uint64_t>(hi));
+		require(value >= lo && value <= hi);
 		return value.get<int>();
 	}
 

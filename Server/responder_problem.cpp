@@ -554,7 +554,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		const bool item_loaded = item.load(make_problem_path("choice_", choice.first), log);
 		if (!item_loaded)
 			all_ok = false;
-		if (!item_loaded || item.id <= 0 || !has_non_whitespace(item.content) || !has_non_whitespace(item.answer) || item.options.size() != 4)
+		if (!item_loaded || item.id <= 0 || item.options.size() != 4)
 		{
 			all_ok = false;
 			continue;
@@ -583,7 +583,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		const bool item_loaded = item.load(make_problem_path("completion_", completion.first), log);
 		if (!item_loaded)
 			all_ok = false;
-		if (!item_loaded || item.id <= 0 || !has_non_whitespace(item.content) || !has_non_whitespace(item.answer))
+		if (!item_loaded || item.id <= 0)
 		{
 			all_ok = false;
 			continue;
@@ -612,7 +612,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		const bool item_loaded = item.load(make_problem_path("info_", info.first), log);
 		if (!item_loaded)
 			all_ok = false;
-		if (!item_loaded || item.id <= 0 || !has_non_whitespace(item.content) || !has_non_whitespace(item.answer) || info.first <= 0 || item.info.size() != 4)
+		if (!item_loaded || item.id <= 0 || info.first <= 0 || item.info.size() != 4)
 		{
 			all_ok = false;
 			continue;
@@ -859,7 +859,7 @@ void responder_problem_output_handler::output_to_folder(std::string output_folde
 	write_bank_to_path(*this, folder);
 }
 
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish, bool preserve_review_artifacts)
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish, bool preserve_review_artifacts, const std::string& restore_from)
 {
 	namespace fs = std::filesystem;
 	std::error_code ec;
@@ -1035,7 +1035,7 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 	// Stage immutable media before the directory swap, keeping the live bank intact on failure.
 	if (preserve_review_artifacts)
 	{
-		const auto media = dst / "media";
+		const auto media = (restore_from.empty() ? dst : utf8_to_fs_path(restore_from)) / "media";
 		if (fs::exists(media, ec) && !ec)
 		{
 			fs::create_directories(tmp / "media", ec);
@@ -1267,7 +1267,14 @@ bool backup_problem_bank(const std::string& src_dir, const std::string& dst_dir,
 			else if (fs::is_regular_file(st))
 			{
 				++src_file_count;
-				if (!fs::copy_file(entry_path, target, fs::copy_options::overwrite_existing, ec) || ec)
+				// Only content-addressed media is immutable. Indexes and questions stay independent.
+				bool linked = false;
+				if (rel.parent_path() == L"media" && !ProblemMedia::mime(fs_path_to_utf8(rel.filename())).empty())
+				{
+					fs::create_hard_link(entry_path, target, ec);
+					linked = !ec;
+				}
+				if (!linked && (!fs::copy_file(entry_path, target, fs::copy_options::overwrite_existing, ec) || ec))
 				{
 					log << "Backup failed copying file (" << ec.message() << ")" << std::endl;
 					cleanup_tmp(&it);

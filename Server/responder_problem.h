@@ -86,12 +86,9 @@ private:
 	template <typename T>
 	static void _remove_used(std::vector<std::pair<T, int>>& problems)
 	{
-		for (int i = 0; i < problems.size(); i++)
-			if (problems[i].second == 1 || problems[i].first.meta.status != "ready")
-			{
-				problems.erase(problems.begin() + i);
-				i--;
-			}
+		std::erase_if(problems, [](const auto& entry) {
+			return entry.second != 0 || entry.first.meta.status != "ready";
+		});
 	}
 
 public:
@@ -111,7 +108,7 @@ public:
 
 // Atomically stage, verify, and swap a full problem bank into dst_dir via a same-volume
 // temporary directory. Preserves any existing dst_dir on failure with rollback protection.
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {}, bool preserve_review_artifacts = false);
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {}, bool preserve_review_artifacts = false, const std::string& restore_from = {});
 
 // Atomically back up src_dir to dst_dir via a same-volume temporary directory.
 // Keeps any existing dst_dir intact if copying or verification fails.

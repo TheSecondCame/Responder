@@ -131,7 +131,11 @@ function validate(input, result) {
         guard(Array.isArray(result.items) && result.items.length === input.count, "生成题数不符，未保存。");
         return result.items.map(q => {
             const r = question(q);
-            shape(q,Object.keys(r));
+            if (server) {
+                const meta = input.media ? ["status","source","pending_media"] : ["status","source"];
+                shape(q,[...Object.keys(r),...meta]);
+                guard(q.status === "draft" && q.source === "ai" && (q.pending_media || "") === input.media);
+            } else shape(q,Object.keys(r));
             guard(r.type === input.type && r.complexity === input.complexity);
             return draft(r,input.media);
         });

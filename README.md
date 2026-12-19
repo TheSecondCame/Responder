@@ -31,6 +31,15 @@ msbuild "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreB
   Microsoft Visual C++ Redistributable (x64)**，否则会提示缺少
   `MSVCP140.dll` / `VCRUNTIME140.dll`。
 
+## AI 辅助出题
+
+进入「题库管理 → 打开出题工作台」。按下方步骤配置 AI 后，按主题、题型、难度每批生成 1 至 8 道题。勾选预览卡片再保存。填写题干和正确答案可以补齐三个干扰项，填写信息题答案可以生成四条渐进线索。填写完整题目和标签后可以润色题干并检查答案歧义。
+
+- **人工确认**　工作台统一保存为 AI 草稿。先检查事实、答案和选项，再在草稿箱点「确认入池」。关闭远程 AI 后仍可管理草稿。旧版程序不识别草稿标记，请勿用旧版打开含草稿的题库。
+- **离线编辑**　双击发布目录中的 `assets/author.html` 即可手动编题。关闭前点击「导出 JSON」，回到工作台用「导入到预览」接续。文件不含接口设置。可选的直连模式要求服务支持浏览器跨域，填写完整 Chat Completions 地址和模型，口令仅留在当前页面。若服务商不支持跨域，请使用 Responder 服务端模式。
+- **发送范围**　点击 AI 出题功能时会将相应主题或当前题目数据交给配置的模型。服务端的所有已登录用户都能使用同一额度和草稿箱。每次只允许一个生成任务，两次启动至少相隔 3 秒。
+- **多媒体**　可先制作标记为「待补图片」或「待补音频」的文案草稿，禁止直接入池。当前工作台未包含媒体上传和比赛播放。已有媒体引用的题目可在查重报告中预览图片、试听音频。模型只收到媒体标识，不接收二进制素材。
+
 ## AI 重复考点审查（可选功能）
 
 软件支持对题库执行「本地确定性预筛（文本归一化 / SimHash / 3-gram）+ AI 语义考点判重」，**默认关闭**。未启用时桌面端与网页端均不渲染 AI 审查入口，相关 HTTP 接口统一返回 `403 ai_review_disabled`。
@@ -47,14 +56,15 @@ msbuild "Responder by STA.slnx" /p:Configuration=Release /p:Platform=x64 /p:PreB
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `enabled` | `false` | 功能总开关 |
+| `enabled` | `false` | 远程生成和重复审查的开关，草稿管理独立可用 |
 | `provider` | `"openai-compatible"` | AI 提供商标识，由用户自行填写；`"local"`/`"local-only"`/`"none"` 不访问外部接口 |
-| `endpoint` | `""` | 接口 URL（自动补全 `/chat/completions`，支持自定义完整地址） |
-| `model` | `"gpt-4o-mini"` | 模型名称 |
+| `endpoint` | `https://api.deepseek.com/chat/completions` | Chat Completions 接口 URL |
+| `exact_endpoint` | `false` | 设为 `true` 时使用原始完整路径。默认按需补全 `/chat/completions`。仅支持 Chat Completions 请求和响应格式 |
+| `model` | `"deepseek-chat"` | 模型名称 |
 | `api_key` | `""` | API 密钥；若设置了环境变量 `RESPONDER_AI_KEY`，优先使用环境变量 |
-| `send_content` | `false` | `false`（脱敏模式）：向 AI 发送题干与答案，不发送选项、线索与难度；`true`（完整模式）：额外发送选项/线索与难度 |
+| `send_content` | `false` | 仅控制重复审查。`false` 时发送题干、答案与媒体标识，不发送选项、线索与难度；`true`（完整模式）：额外发送选项/线索与难度 |
 | `allow_insecure_http` | `false` | 安全护栏：默认拒绝非本机回环（non-loopback）的明文 `http://` 接口，仅在内网明确可信时显式设为 `true` |
-| `batch_size` / `concurrency` / `timeout_ms` | `12` / `2` / `45000` | 语义标注批大小、并发数与单次请求超时（毫秒） |
+| `batch_size` / `concurrency` / `timeout_ms` | `30` / `4` / `60000` | 语义标注批大小、并发数与单次请求超时（毫秒） |
 
 > 安全边界：AI HTTP 客户端严格禁用 30x 跨主机重定向（绝不转发 `Authorization` 头或重放请求体）；审查过程仅在开头快照与结尾回写 `tags` 时短暂加锁，不阻塞比赛抽题；任何题目删除均须人工勾选确认并提前自动备份至 `data/problems_backup/`、记录 `[AUDIT]` 全文日志，且在存在进行中/已抽题比赛时一律拦截。
 
@@ -68,7 +78,8 @@ cmake --build build_cmake --config Release
 ctest --test-dir build_cmake --output-on-failure -C Release
 ```
 
-- `cpp_regression_tests`（40 组）：覆盖安全认证/会话(12h TTL+24h 上限)/CSRF/去全局死锁限流/全方法 Pre-Routing 门禁与 503 过载保护、网络端口绑定恢复、严格题库解析与多代恢复、并发比赛列表与持久化、真暂停与抽题幂等、`session` 回滚、AI 审查 P0/P1 流程（含重定向拦截、并发互斥、异步取消、缓存失效、可容错 `tags` 与确定性删除审计）以及 JSON API 契约与日志轮转。
+- `authoring_schema_tests` 和 `js_authoring_tests` 覆盖结构校验、草稿隔离及离线和服务端两种出题流程。
+- `cpp_regression_tests`：覆盖安全认证/会话(12h TTL+24h 上限)/CSRF/去全局死锁限流/全方法 Pre-Routing 门禁与 503 过载保护、网络端口绑定恢复、严格题库解析与多代恢复、并发比赛列表与持久化、真暂停与抽题幂等、`session` 回滚、AI 审查 P0/P1 流程（含重定向拦截、并发互斥、异步取消、缓存失效、可容错 `tags` 与确定性删除审计）以及 JSON API 契约与日志轮转。
 - `js_display_flow_tests`（18 组）：校验 `assets/templates/competition_display.html` 与大屏 6+1 JS 模块流程（401/403 恢复、轮答/抢答、确认计分、单飞锁/超时取消、键盘过滤、deadline 倒计时与恢复校准不叠加扣秒）及表单动态增删队伍。
 - `build_updater_tests`：测试 `scripts/update_build.ps1` 的 UTF-8 无 BOM 版本自增、损坏/GBK 输入拒写与缺失文件失败保护。
 - `publish_tests`：测试 `scripts/publish.ps1` 重复发布时仅更新发布产物（`Server.exe`、`assets/`、`data/ai.example.json`），完整保留已有运行期 `data/`（题库、比赛、`ai.json`、`desktop.ini`）与 `server.log`，且 ZIP 包不泄漏运行数据。

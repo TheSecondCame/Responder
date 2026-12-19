@@ -30,6 +30,16 @@ namespace
 		}
 	};
 
+	json parse_object(const std::string& s)
+	{
+		auto j = json::parse(s, [](int depth, json::parse_event_t, json&) {
+			authoring::require(depth <= 8);
+			return true;
+		});
+		authoring::require(j.is_object());
+		return j;
+	}
+
 	http_response_data generate(const request_context& ctx, const json& input)
 	{
 		const auto cfg = ai::load_ai_config();
@@ -56,15 +66,17 @@ namespace
 		if (!result.ok)
 		{
 			// Never forward provider messages, URLs, response bodies or exception text.
-			const auto code = ai::redact_secrets("HTTP " + std::to_string(result.http_status));
+			const auto code = "HTTP " + std::to_string(result.http_status);
 			return make_json_error(result.http_status ? "模型接口请求失败，" + code : "模型连接失败，请检查服务端配置。", 502);
 		}
 		try
 		{
 			authoring::require(result.content.size() <= 96 * 1024);
-			auto parsed = json::parse(ai::extract_json_from_llm_text(result.content));
+			auto parsed = parse_object(ai::extract_json_from_llm_text(result.content));
 			auto data = authoring::validate_reply(input, parsed);
-			if (cfg.api_key.size() >= 6 && data.dump().find(cfg.api_key) != std::string::npos)
+			const auto output = data.dump();
+			if (ai::redact_secrets(output) != output ||
+				(!cfg.api_key.empty() && output.find(cfg.api_key) != std::string::npos))
 				return make_json_error("模型输出含敏感信息，已丢弃。", 502);
 			return make_json_ok(data);
 		}
@@ -184,7 +196,7 @@ http_response_data problem_authoring_handler::generate_http_response(const reque
 		if (action == "list") return list_drafts();
 		const auto payload = ctx.get_param("payload");
 		authoring::require(payload.size() <= 16384);
-		const auto input = json::parse(payload);
+		const auto input = parse_object(payload);
 		if (action == "generate") return generate(ctx, input);
 		if (action == "add" || action == "edit" || action == "approve") return save(action, input);
 	}
