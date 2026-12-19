@@ -73,7 +73,7 @@ article b,article small{display:block}article div{margin:6px 0}.actions{display:
 </section>
 <section>
 <div class="row"><h2 id="draftTitle">草稿箱</h2><button id="reload" hidden>刷新</button></div>
-<small>待补媒体的题目不能参赛。请在配齐素材后再核对。</small>
+<small>大屏暂不支持媒体。含媒体或待补媒体的题目仅供审查，不能参赛。</small>
 <div class="actions"><button id="download">导出 JSON</button><button id="upload">导入到预览</button><input hidden type="file" id="file" accept=".json"></div>
 <div id="drafts"></div>
 </section>
@@ -295,7 +295,7 @@ function render(list, preview) {
             box.type = "checkbox";
         }
         bind(label(row,"button","编辑"),() => fill(q,!preview));
-        if (server && !preview && !q.pending_media) {
+        if (server && !preview && !q.pending_media && !q.image && !q.audio && !q.images) {
             bind(label(row,"button","确认入池"),async () => {
                 guard(!editing,"请先保存正在编辑的内容。");
                 if (!confirm("已人工核对事实、选项、答案和歧义，确认加入比赛抽题池？")) return;

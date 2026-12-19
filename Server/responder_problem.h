@@ -66,7 +66,7 @@ public:
 	{
 		int ans = 0;
 		for (const auto& problem : problems)
-			ans += (problem.first.meta.status == "ready" && problem.second == 0);
+			ans += (problem.first.meta.drawable() && problem.second == 0);
 		return ans;
 	}
 	template <typename T>
@@ -74,7 +74,7 @@ public:
 	{
 		int ans = 0;
 		for (const auto& problem : problems)
-			ans += (problem.first.meta.status == "ready" && problem.second == 0 && problem.first.complexity == complexity);
+			ans += (problem.first.meta.drawable() && problem.second == 0 && problem.first.complexity == complexity);
 		return ans;
 	}
 
@@ -87,7 +87,7 @@ private:
 	static void _remove_used(std::vector<std::pair<T, int>>& problems)
 	{
 		std::erase_if(problems, [](const auto& entry) {
-			return entry.second != 0 || entry.first.meta.status != "ready";
+			return entry.second != 0 || !entry.first.meta.drawable();
 		});
 	}
 

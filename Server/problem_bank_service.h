@@ -60,7 +60,7 @@ struct ProblemTypeStat
 	const char* name = "";
 	int total = 0;
 	int unused = 0;
-	int drafts = 0;
+	int excluded = 0;
 };
 
 struct DrawnProblem

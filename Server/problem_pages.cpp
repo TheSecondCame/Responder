@@ -46,12 +46,12 @@ namespace
 		std::string html;
 		for (const auto& r : bank_ops::collect_bank_stats(pl))
 		{
-			int used = r.total - r.unused - r.drafts;
+			int used = r.total - r.unused - r.excluded;
 			int percent = (r.total > 0) ? static_cast<int>(100.0 * r.unused / r.total) : 0;
 
 			html += "<tr><td>" + std::string(r.name) + "</td>";
 			html += "<td>" + std::to_string(r.unused) + " / " + std::to_string(r.total) + "</td>";
-			html += "<td>" + std::to_string(used) + "</td><td>" + std::to_string(r.drafts) + "</td>";
+			html += "<td>" + std::to_string(used) + "</td><td>" + std::to_string(r.excluded) + "</td>";
 			html += R"(<td><div class="progress" role="progressbar" style="height:8px;"><div class="progress-bar" style="width:)";
 			html += std::to_string(percent);
 			html += R"(%"></div></div></td></tr>)";
@@ -67,7 +67,7 @@ namespace
               <tr>
                 <th>题型</th>
                 <th>剩余 / 总数</th>
-                <th>已使用</th><th>草稿</th>
+                <th>已使用</th><th>暂不可抽</th>
                 <th>比例</th>
               </tr>
             </thead>

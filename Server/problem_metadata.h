@@ -65,6 +65,13 @@ struct ProblemMetadata
 	ProblemMedia media;
 	bool operator==(const ProblemMetadata&) const = default;
 
+	// Until the competition renderer supports media (#58), a ready record
+	// can be reviewed but must not consume a text-only draw slot.
+	bool drawable() const
+	{
+		return status == "ready" && pending_media.empty() && media.empty();
+	}
+
 	bool load(const nlohmann::json& j, bool choice)
 	{
 		try

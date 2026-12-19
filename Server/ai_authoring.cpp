@@ -141,8 +141,8 @@ namespace
 		{
 			authoring::keys(input, {"id","type","revision","confirmed"});
 			authoring::require(input.at("confirmed") == true);
-			if (!original.meta.pending_media.empty())
-				return make_json_error("待补媒体的草稿不能加入比赛。", 409);
+			if (!original.meta.pending_media.empty() || !original.meta.media.empty())
+				return make_json_error("大屏暂不支持媒体，含媒体或待补媒体的草稿不能加入比赛。", 409);
 			record = original;
 			record.meta.status = "ready";
 		}

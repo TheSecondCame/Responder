@@ -1062,6 +1062,35 @@ static void TestCompetitionStateMachineAndErrorPages(const fs::path& workdir)
         assert(rBadComp->status == 400 && j["ok"] == false && j["error"] == "invalid complexity");
     }
 
+    // The current display is text-only. Even an unfiltered pool must not
+    // return an empty stem, an image-only option, or an audio-dependent card.
+    {
+        problem_list original, pool;
+        {
+            std::lock_guard guard(problem_bank_mutex);
+            original = pl;
+            pool = pl_unused;
+            auto& choices = pl.choice_problems;
+            REQUIRE(choices.size() == 4);
+            choices[0].first.content.clear();
+            choices[0].first.meta.media.image = std::string(64, 'a') + ".png";
+            choices[1].first.options[0].clear();
+            choices[1].first.meta.media.images[0] = std::string(64, 'b') + ".jpg";
+            choices[2].first.meta.media.audio = std::string(64, 'c') + ".mp3";
+            choices[3].first.meta.status = "draft";
+            pl_unused = pl;
+            REQUIRE(problem_list::count_unused(choices) == 0);
+            REQUIRE(bank_ops::choose_round_complexity(pl, 0, 1) == 0);
+        }
+        auto blocked = cli.Post("/main/competition/display/problem?guid=" + guid1 + "&type=0",
+            hdrs, "", "application/x-www-form-urlencoded");
+        REQUIRE(blocked && blocked->status == 409);
+        REQUIRE(ParseJsonApiResponse(blocked)["error"] == "no unused choice problems");
+        std::lock_guard guard(problem_bank_mutex);
+        pl = original;
+        pl_unused = pool;
+    }
+
     // Draw 3 choice problems for #6
     for (int k = 0; k < 3; ++k)
     {
@@ -4299,7 +4328,10 @@ static void TestDraftAndMediaReview(const fs::path& temp_dir)
     REQUIRE(report.groups.size() == 1);
     auto restored = review::report_from_json(review::report_to_json(report));
     REQUIRE(restored && restored->groups.at(0).items.at(0).media.image == file);
-    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::Ok);
+    REQUIRE(unused.completion_problems.empty());
+    REQUIRE(problem_list::count_unused(bank.completion_problems, 2) == 0);
+    unused = bank;
+    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::NoUnused);
 }
 
 static void TestProblemTagsAndP0LocalPrescreen(const fs::path& temp_dir)
