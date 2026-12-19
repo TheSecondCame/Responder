@@ -31,7 +31,7 @@ namespace review
 	{
 		namespace fs = std::filesystem;
 
-		constexpr int kPromptVersion = 2;
+		constexpr int kPromptVersion = 3;
 		constexpr size_t kMaxSavedReports = 20;
 
 		std::mutex g_process_review_mutex;
@@ -477,6 +477,8 @@ namespace review
 				{ "content", q.content },
 				{ "answer", q.resolved_answer }
 			};
+			if (!q.media.empty())
+				obj["media"] = q.media.fields();
 			if (send_content)
 			{
 				obj["complexity"] = q.complexity;
@@ -499,6 +501,7 @@ namespace review
 			e.content = q.content;
 			e.answer = q.resolved_answer;
 			e.extras = q.extras;
+			e.media = q.media;
 			e.hash = q.hash;
 			e.confidence = confidence;
 			e.stale = false;
@@ -689,6 +692,7 @@ namespace review
 
 		for (const auto& [p, flag] : bank.choice_problems)
 		{
+			if (!p.meta.pending_media.empty()) continue;
 			ReviewQuestionSnapshot s;
 			s.type = 0;
 			s.id = p.id;
@@ -699,11 +703,13 @@ namespace review
 			s.resolved_answer = resolve_choice_answer(p.answer, p.options);
 			s.extras = p.options;
 			s.tags = p.tags;
-			s.hash = bank_ops::compute_problem_content_hash(s.type, s.content, s.answer, s.extras);
+			s.media = p.meta.media;
+			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(s.type, p));
 			out.push_back(std::move(s));
 		}
 		for (const auto& [p, flag] : bank.completion_problems)
 		{
+			if (!p.meta.pending_media.empty()) continue;
 			ReviewQuestionSnapshot s;
 			s.type = 1;
 			s.id = p.id;
@@ -713,11 +719,13 @@ namespace review
 			s.answer = p.answer;
 			s.resolved_answer = trim_ascii(p.answer);
 			s.tags = p.tags;
-			s.hash = bank_ops::compute_problem_content_hash(s.type, s.content, s.answer, s.extras);
+			s.media = p.meta.media;
+			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(s.type, p));
 			out.push_back(std::move(s));
 		}
 		for (const auto& [p, flag] : bank.info_problems)
 		{
+			if (!p.meta.pending_media.empty()) continue;
 			ReviewQuestionSnapshot s;
 			s.type = 2;
 			s.id = p.id;
@@ -728,7 +736,8 @@ namespace review
 			s.resolved_answer = trim_ascii(p.answer);
 			s.extras = p.info;
 			s.tags = p.tags;
-			s.hash = bank_ops::compute_problem_content_hash(s.type, s.content, s.answer, s.extras);
+			s.media = p.meta.media;
+			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(s.type, p));
 			out.push_back(std::move(s));
 		}
 		return out;
@@ -738,6 +747,29 @@ namespace review
 		const std::vector<ReviewQuestionSnapshot>& snapshot,
 		const std::atomic<bool>* cancel_flag)
 	{
+		// Keep all three local indexes in the same media partition. A common
+		// placeholder stem must never join two different pictures or recordings.
+		std::map<std::string, std::vector<size_t>> partitions;
+		for (size_t i = 0; i < snapshot.size(); ++i)
+		{
+			if (cancel_flag && cancel_flag->load()) return {};
+			const auto& m = snapshot[i].media;
+			partitions[m.empty() ? std::string{} : m.fields().dump()].push_back(i);
+		}
+		if (partitions.size() > 1)
+		{
+			std::vector<ReviewGroup> groups;
+			for (const auto& [key, indices] : partitions)
+			{
+				if (cancel_flag && cancel_flag->load()) return {};
+				if (indices.size() < 2) continue;
+				std::vector<ReviewQuestionSnapshot> subset;
+				for (auto i : indices) subset.push_back(snapshot[i]);
+				for (auto& group : run_local_prescreen(subset, cancel_flag))
+					groups.push_back(std::move(group));
+			}
+			return groups;
+		}
 		const size_t n = snapshot.size();
 		if (n < 2)
 			return {};
@@ -1212,7 +1244,7 @@ namespace review
 			std::atomic<int> failed_batches{ 0 };
 
 			const std::string tag_system_prompt =
-				"你是竞赛题库考点标注助手。请为每道题目提炼 1~3 个精准、标准化的中文核心考点标签"
+				"你是竞赛题库考点标注助手。media 仅为媒体标识，不要推测媒体内容。请为每道题目提炼 1~3 个精准、标准化的中文核心考点标签"
 				"（例如 \"HTTP 状态码 404\"、\"阿拉伯半岛\"、\"二分查找\"），避免仅写泛学科词（如 \"地理\"、\"历史\"、\"计算机\"）。"
 				"请严格输出合法 JSON 对象，格式如下（禁止输出额外解释）："
 				"{\"items\":[{\"type\":0,\"id\":12,\"knowledge_points\":[\"考点1\",\"考点2\"],\"confidence\":0.90}]}。"
@@ -1583,7 +1615,7 @@ namespace review
 			if (!pending_clusters.empty())
 			{
 				const std::string verify_system_prompt =
-					"你是竞赛题库重复考点审查助手。下面给出一个候选题目组（每题含 type、id、题干、答案等）。"
+					"你是竞赛题库重复考点审查助手。media 是媒体标识，标识不同时不能仅因题干相同判重。下面给出一个候选题目组（每题含 type、id、题干、答案等）。"
 					"请判断组内哪些题目确实考查“同一核心考点/同一知识点”（即同一考点不同问法，比赛中不宜同时出现），"
 					"并将它们归为重复组；若只是同大类主题但考点不同（如分别考 HTTP 404 与 502），请勿归入。"
 					"请严格输出合法 JSON 对象："
@@ -1797,6 +1829,15 @@ namespace review
 
 		for (auto& fg : final_groups)
 		{
+			// Enforce after cache lookup and overlap merging, even if the LLM
+			// ignored the media markers or a local high-risk group was absorbed.
+			if (!fg.items.empty() && std::any_of(fg.items.begin(), fg.items.end(),
+				[&](const auto& item) { return item.media != fg.items.front().media; }))
+			{
+				fg.severity = "low";
+				fg.confidence = (std::min)(fg.confidence, 0.49);
+				fg.reason = "媒体不同，模型未查看图片或收听音频，请人工核对。";
+			}
 			std::sort(fg.items.begin(), fg.items.end(),
 				[](const ReviewItemEntry& a, const ReviewItemEntry& b) {
 					if (a.type != b.type) return a.type < b.type;
@@ -1927,6 +1968,7 @@ namespace review
 					{ "content", it.content },
 					{ "answer", it.answer },
 					{ "extras", it.extras },
+					{ "media", it.media.fields() },
 					{ "hash", it.hash },
 					{ "confidence", it.confidence },
 					{ "stale", it.stale },
@@ -2015,6 +2057,7 @@ namespace review
 							e.extras.push_back(ex.get<std::string>());
 					}
 				}
+				if (ij.contains("media") && !e.media.load(ij["media"], e.type == 0)) return std::nullopt;
 				e.hash = ij.value("hash", std::string{});
 				e.confidence = ij.value("confidence", rg.confidence);
 				e.stale = ij.value("stale", false);

@@ -13,6 +13,7 @@
 #include <functional>
 #include <iostream>
 #include "json.hpp"
+#include "problem_metadata.h"
 
 using json = nlohmann::json;
 
@@ -27,6 +28,7 @@ public:
 	std::string answer;
 	int complexity = 0; // 1-3, 1 for easiest, 3 for hardest, 0 for undefined
 	std::vector<std::string> tags;
+	ProblemMetadata meta;
 	virtual bool load(std::string filename, std::ostream& log = std::cout);
 	virtual void save(std::string filename);
 };
@@ -64,7 +66,7 @@ public:
 	{
 		int ans = 0;
 		for (const auto& problem : problems)
-			ans += (problem.second == 0);
+			ans += (problem.first.meta.status == "ready" && problem.second == 0);
 		return ans;
 	}
 	template <typename T>
@@ -72,7 +74,7 @@ public:
 	{
 		int ans = 0;
 		for (const auto& problem : problems)
-			ans += (problem.second == 0 && problem.first.complexity == complexity);
+			ans += (problem.first.meta.status == "ready" && problem.second == 0 && problem.first.complexity == complexity);
 		return ans;
 	}
 
@@ -85,7 +87,7 @@ private:
 	static void _remove_used(std::vector<std::pair<T, int>>& problems)
 	{
 		for (int i = 0; i < problems.size(); i++)
-			if (problems[i].second == 1)
+			if (problems[i].second == 1 || problems[i].first.meta.status != "ready")
 			{
 				problems.erase(problems.begin() + i);
 				i--;

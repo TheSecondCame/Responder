@@ -4258,6 +4258,50 @@ static void TestAuditFixesM8ToM12M17CompetitionAndLogging(const fs::path& temp_d
     pl_unused = saved_unused;
 }
 
+static void TestDraftAndMediaReview(const fs::path& temp_dir)
+{
+    const auto dir = temp_dir / "draft_and_media";
+    fs::create_directories(dir / "data" / "problems" / "media");
+    ScopedCurrentDir cwd(dir);
+    problem_list bank, unused, competition;
+    ProblemBankService service;
+    ProblemRecord draft{ 1, 0, 2, "请识别下图中的建筑", "故宫", {} };
+    draft.meta.source = "ai";
+    draft.meta.status = "draft";
+    draft.meta.pending_media = "image";
+    REQUIRE(service.save_question(draft, {}, bank, unused) == 1);
+    REQUIRE(service.reload_unlocked(bank, unused));
+    REQUIRE(bank.completion_problems.front().first.meta == draft.meta);
+    REQUIRE(unused.completion_problems.empty());
+    REQUIRE(problem_list::count_unused(bank.completion_problems) == 0);
+    unused = bank; // Even an unfiltered copy must not yield drafts.
+    DrawnProblem drawn;
+    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::NoUnused);
+
+    const std::string file = std::string(64, 'a') + ".png";
+    WriteText(dir / "data" / "problems" / "media" / file, "media");
+    auto original = bank_ops::to_record(1, bank.completion_problems.front().first);
+    draft.meta.pending_media.clear();
+    draft.meta.media.image = file;
+    draft.meta.status = "ready";
+    REQUIRE(service.save_question(draft, original, bank, unused) == 1);
+    draft.meta.media.image = std::string(64, 'b') + ".png";
+    REQUIRE(service.save_question(draft, {}, bank, unused) == 2);
+    REQUIRE(service.run_dedup_unlocked(bank, unused).ok);
+    REQUIRE(fs::exists(dir / "data" / "problems" / "media" / file));
+    auto snapshot = review::build_bank_snapshot(bank);
+    REQUIRE(snapshot.size() == 2);
+    REQUIRE(snapshot[0].hash != snapshot[1].hash);
+    REQUIRE(review::run_local_prescreen(snapshot).empty());
+    snapshot[1].media = snapshot[0].media;
+    review::ProblemReviewReport report;
+    report.groups = review::run_local_prescreen(snapshot);
+    REQUIRE(report.groups.size() == 1);
+    auto restored = review::report_from_json(review::report_to_json(report));
+    REQUIRE(restored && restored->groups.at(0).items.at(0).media.image == file);
+    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::Ok);
+}
+
 static void TestProblemTagsAndP0LocalPrescreen(const fs::path& temp_dir)
 {
     const fs::path case_dir = temp_dir / "tags_and_p0";
@@ -5267,6 +5311,7 @@ int main()
     TestAuditFixesH1BankSafetyAndRestore(temp_dir);
     TestAuditFixesH2H3AuthAndPreRouting();
     TestAuditFixesM8ToM12M17CompetitionAndLogging(temp_dir);
+    TestDraftAndMediaReview(temp_dir);
     TestProblemTagsAndP0LocalPrescreen(temp_dir);
     TestAiReviewPipelineCacheFailuresAndDelete(temp_dir);
     TestWebAiReviewRoutesAndSecurity(temp_dir);

@@ -112,7 +112,7 @@ namespace
 		return false;
 	}
 
-	bool read_string_array(const json& j, const char* key, std::vector<std::string>& out, const std::string& filename, std::ostream& log)
+	bool read_string_array(const json& j, const char* key, std::vector<std::string>& out, const std::string& filename, std::ostream& log, const ProblemMedia* media = nullptr)
 	{
 		out.clear();
 		if (!j.contains(key) || !j[key].is_array())
@@ -126,7 +126,7 @@ namespace
 			if (item.is_string())
 			{
 				const std::string val = item.get<std::string>();
-				if (!is_valid_utf8(val) || !has_non_whitespace(val))
+				if (!is_valid_utf8(val) || (!has_non_whitespace(val) && (!media || out.size() >= 4 || media->images[out.size()].empty())))
 				{
 					all_ok = false;
 					log << "[WARN] Empty or invalid UTF-8 string element in \"" << key << "\" in " << filename << std::endl;
@@ -258,9 +258,10 @@ namespace
 	}
 
 	bool read_common_problem_fields(const json& jsbuf, const std::string& filename,
-		int& id, std::string& content, std::string& answer, int& complexity, std::vector<std::string>& tags, std::ostream& log)
+		int& id, std::string& content, std::string& answer, int& complexity, std::vector<std::string>& tags, std::ostream& log, ProblemMetadata& meta)
 	{
-		bool all_ok = true;
+		bool all_ok = meta.load(jsbuf, jsbuf.contains("options"));
+		if (!all_ok) log << "[WARN] Invalid problem metadata in " << filename << std::endl;
 		if (!jsbuf.contains("id") || !try_get_int(jsbuf["id"], id) || id <= 0)
 		{
 			id = 0;
@@ -275,7 +276,7 @@ namespace
 		else
 		{
 			jsbuf["content"].get_to(content);
-			if (!is_valid_utf8(content) || !has_non_whitespace(content))
+			if (!is_valid_utf8(content) || (!has_non_whitespace(content) && meta.media.image.empty() && meta.media.audio.empty()))
 			{
 				all_ok = false;
 				content.clear();
@@ -320,6 +321,7 @@ namespace
 			item["answer"] = choice.first.answer;
 			item["options"] = choice.first.options;
 			item["complexity"] = choice.first.complexity;
+			choice.first.meta.write(item);
 			if (!choice.first.tags.empty())
 				item["tags"] = choice.first.tags;
 			write_json_to_path(folder / ("choice_" + std::to_string(choice.first.id) + ".json"), item);
@@ -335,6 +337,7 @@ namespace
 			item["content"] = completion.first.content;
 			item["answer"] = completion.first.answer;
 			item["complexity"] = completion.first.complexity;
+			completion.first.meta.write(item);
 			if (!completion.first.tags.empty())
 				item["tags"] = completion.first.tags;
 			write_json_to_path(folder / ("completion_" + std::to_string(completion.first.id) + ".json"), item);
@@ -351,6 +354,7 @@ namespace
 			item["answer"] = info.first.answer;
 			item["info"] = info.first.info;
 			item["complexity"] = info.first.complexity;
+			info.first.meta.write(item);
 			if (!info.first.tags.empty())
 				item["tags"] = info.first.tags;
 			write_json_to_path(folder / ("info_" + std::to_string(info.first.id) + ".json"), item);
@@ -391,7 +395,7 @@ bool problem_completion::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	return read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log);
+	return read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log, meta);
 }
 void problem_completion::save(std::string filename)
 {
@@ -400,6 +404,7 @@ void problem_completion::save(std::string filename)
 	jsbuf["content"] = content;
 	jsbuf["answer"] = answer;
 	jsbuf["complexity"] = complexity;
+	meta.write(jsbuf);
 	if (!tags.empty())
 		jsbuf["tags"] = tags;
 
@@ -430,8 +435,8 @@ bool problem_choice::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log);
-	if (!read_string_array(jsbuf, "options", options, filename, log))
+	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log, meta);
+	if (!read_string_array(jsbuf, "options", options, filename, log, &meta.media))
 		all_ok = false;
 	if (options.size() != 4)
 	{
@@ -448,6 +453,7 @@ void problem_choice::save(std::string filename)
 	jsbuf["answer"] = answer;
 	jsbuf["options"] = options;
 	jsbuf["complexity"] = complexity;
+	meta.write(jsbuf);
 	if (!tags.empty())
 		jsbuf["tags"] = tags;
 
@@ -478,7 +484,7 @@ bool problem_info::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log);
+	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log, meta);
 	if (!read_string_array(jsbuf, "info", info, filename, log))
 		all_ok = false;
 	if (info.size() != 4)
@@ -496,6 +502,7 @@ void problem_info::save(std::string filename)
 	jsbuf["answer"] = answer;
 	jsbuf["info"] = info;
 	jsbuf["complexity"] = complexity;
+	meta.write(jsbuf);
 	if (!tags.empty())
 		jsbuf["tags"] = tags;
 
@@ -1020,6 +1027,38 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 			log << "Publish verification failed: staged problem bank failed full loader validation." << std::endl;
 			if (!verify_log.str().empty())
 				log << verify_log.str();
+			cleanup_tmp();
+			return false;
+		}
+	}
+
+	// Stage immutable media before the directory swap, keeping the live bank intact on failure.
+	if (preserve_review_artifacts)
+	{
+		const auto media = dst / "media";
+		if (fs::exists(media, ec) && !ec)
+		{
+			fs::create_directories(tmp / "media", ec);
+			if (!ec)
+			{
+				for (fs::directory_iterator it(media, ec), end; !ec && it != end; it.increment(ec))
+				{
+					const auto file = it->path();
+					if (!it->is_regular_file(ec) || ec || it->is_symlink(ec) || ec)
+					{
+						cleanup_tmp();
+						return false;
+					}
+					const auto target = tmp / "media" / file.filename();
+					fs::create_hard_link(file, target, ec);
+					if (ec) fs::copy_file(file, target, ec);
+					if (ec) break;
+				}
+			}
+		}
+		if (ec)
+		{
+			log << "Failed to stage problem media: " << ec.message() << std::endl;
 			cleanup_tmp();
 			return false;
 		}

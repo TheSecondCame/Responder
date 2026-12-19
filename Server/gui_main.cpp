@@ -219,7 +219,7 @@ namespace
 			selectType = visibleQuestions[static_cast<size_t>(selected)].type;
 			selectId = visibleQuestions[static_cast<size_t>(selected)].id;
 		}
-		int used = 0;
+		int used = 0, drafts = 0;
 		bool bankHealthy = true;
 		bool redraw = IsWindowVisible(list) != FALSE;
 		if (redraw) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
@@ -232,6 +232,7 @@ namespace
 			{
 				auto id = std::to_wstring(p.id);
 				auto stem = ToWide(p.content);
+				if (!p.meta.media.empty()) stem = L"[媒体] " + stem;
 				auto question = bank_ops::to_record(type, p);
 				if (!query.empty() && id != query && !contains(stem) && !contains(ToWide(p.answer))
 					&& std::none_of(question.lines.begin(), question.lines.end(),
@@ -246,9 +247,10 @@ namespace
 				ListView_SetItemText(list, row, 1, const_cast<wchar_t*>(typeNames[type]));
 				ListView_SetItemText(list, row, 2, stem.data());
 				ListView_SetItemText(list, row, 3, level.data());
-				ListView_SetItemText(list, row, 4, const_cast<wchar_t*>(flag ? L"已用" : L"未用"));
+				ListView_SetItemText(list, row, 4, const_cast<wchar_t*>(flag ? L"已用" : p.meta.status == "draft" ? L"草稿" : L"未用"));
 				visibleQuestions.push_back(std::move(question));
 				if (flag) ++used;
+				else if (p.meta.status == "draft") ++drafts;
 				if (type == selectType && p.id == selectId)
 				{
 					ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -280,7 +282,7 @@ namespace
 			return;
 		}
 		SetText(g_stats, (query.empty() ? L"共 " : L"找到 ") + std::to_wstring(visibleQuestions.size()) + L" 题    ·    未用 "
-			+ std::to_wstring(visibleQuestions.size() - static_cast<size_t>(used)) + L"    ·    已用 " + std::to_wstring(used));
+			+ std::to_wstring(visibleQuestions.size() - static_cast<size_t>(used + drafts)) + L"    ·    草稿 " + std::to_wstring(drafts) + L"    ·    已用 " + std::to_wstring(used));
 	}
 
 	void OpenQuestion(HWND hwnd, bool adding)

@@ -46,12 +46,12 @@ namespace
 		std::string html;
 		for (const auto& r : bank_ops::collect_bank_stats(pl))
 		{
-			int used = r.total - r.unused;
+			int used = r.total - r.unused - r.drafts;
 			int percent = (r.total > 0) ? static_cast<int>(100.0 * r.unused / r.total) : 0;
 
 			html += "<tr><td>" + std::string(r.name) + "</td>";
 			html += "<td>" + std::to_string(r.unused) + " / " + std::to_string(r.total) + "</td>";
-			html += "<td>" + std::to_string(used) + "</td>";
+			html += "<td>" + std::to_string(used) + "</td><td>" + std::to_string(r.drafts) + "</td>";
 			html += R"(<td><div class="progress" role="progressbar" style="height:8px;"><div class="progress-bar" style="width:)";
 			html += std::to_string(percent);
 			html += R"(%"></div></div></td></tr>)";
@@ -67,7 +67,7 @@ namespace
               <tr>
                 <th>题型</th>
                 <th>剩余 / 总数</th>
-                <th>已使用</th>
+                <th>已使用</th><th>草稿</th>
                 <th>比例</th>
               </tr>
             </thead>
@@ -385,6 +385,27 @@ void problem_review_handler::init()
 void problem_review_handler::set_handler(httplib::Server& svr)
 {
 	responder_post_request::set_handler(svr);
+
+	svr.Get(R"(/main/problems/media/([a-f0-9]{64}\.[a-z0-9]{3,4}))", [](const httplib::Request& req, httplib::Response& res) {
+		if (!auth::validate_session(get_token(req))) { res.status = 401; return; }
+		const auto name = req.matches[1].str();
+		const auto mime = ProblemMedia::mime(name);
+		const auto dir = g_bank_service.paths().problem_dir + "media/";
+		const auto path = dir + name;
+		auto safe = [](const std::string& file) {
+			const DWORD attrs = GetFileAttributesW(utf8_to_fs_path(file).c_str());
+			return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+		};
+		if (mime.empty() || !safe(dir.substr(0, dir.size() - 1)) || !safe(path))
+		{
+			res.status = 404;
+			return;
+		}
+		res.set_header("Cache-Control", "private, no-cache");
+		res.set_header("Accept-Ranges", "bytes");
+		res.set_header("X-Content-Type-Options", "nosniff");
+		res.set_file_content(path, mime);
+	});
 
 	svr.Get(address, [](const httplib::Request& req, httplib::Response& res) {
 		res.set_header("Cache-Control", "no-store");

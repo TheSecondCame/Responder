@@ -35,6 +35,7 @@ struct ProblemRecord
 	std::string answer;
 	std::vector<std::string> lines;
 	std::vector<std::string> tags;
+	ProblemMetadata meta;
 
 	bool operator==(const ProblemRecord&) const = default;
 };
@@ -59,6 +60,7 @@ struct ProblemTypeStat
 	const char* name = "";
 	int total = 0;
 	int unused = 0;
+	int drafts = 0;
 };
 
 struct DrawnProblem
@@ -83,7 +85,7 @@ namespace bank_ops
 	template <typename T>
 	ProblemRecord to_record(int type, const T& p)
 	{
-		ProblemRecord rec{ type, p.id, p.complexity, p.content, p.answer, {}, p.tags };
+		ProblemRecord rec{ type, p.id, p.complexity, p.content, p.answer, {}, p.tags, p.meta };
 		if constexpr (std::is_same_v<T, problem_choice>)
 			rec.lines = p.options;
 		else if constexpr (std::is_same_v<T, problem_info>)
@@ -122,7 +124,8 @@ namespace bank_ops
 	template <typename T>
 	bool is_duplicate_problem(const T& a, const T& b)
 	{
-		if (a.content != b.content || a.answer != b.answer)
+		if (a.content != b.content || a.answer != b.answer || a.meta.media != b.meta.media
+			|| a.meta.status != b.meta.status || a.meta.pending_media != b.meta.pending_media)
 			return false;
 		if constexpr (std::is_same_v<T, problem_choice>)
 			return a.options == b.options;
