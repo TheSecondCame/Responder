@@ -67,6 +67,14 @@
             .replace(/'/g, '&#39;');
     }
 
+    function preview(name) {
+        if (typeof name !== 'string' || !/^[a-f0-9]{64}\.(png|jpe?g|webp|gif|mp3|wav|ogg|m4a)$/.test(name)) return '';
+        var path = '/main/problems/media/' + encodeURIComponent(name);
+        if (/\.(mp3|wav|ogg|m4a)$/.test(name))
+            return '<audio controls preload="none" src="' + path + '"></audio>';
+        return '<a target="_blank" rel="noopener" href="' + path + '"><img loading="lazy" alt="查看原图" style="max-width:140px;max-height:90px" src="' + path + '"></a>';
+    }
+
     function formatApiError(codeOrMsg, payload) {
         var code = String(codeOrMsg || '');
         var data = (payload && payload.data) || {};
@@ -268,12 +276,13 @@
                 var statusBadge = it.stale
                     ? '<span class="badge text-bg-secondary">已变更，跳过</span>'
                     : (it.used ? '<span class="badge text-bg-warning">已用</span>' : '<span class="badge text-bg-success">未用</span>');
+                var media = it.media || {};
                 var extrasHtml = '';
                 if (it.extras && it.extras.length > 0) {
                     extrasHtml = '<div class="small text-muted mt-1">'
                         + it.extras.map(function (ex, idx) {
                             var prefix = (it.type === 0) ? (String.fromCharCode(65 + idx) + '. ') : ((idx + 1) + '. ');
-                            return esc(prefix + ex);
+                            return esc(prefix + ex) + preview(media.images && media.images[idx]);
                         }).join(' ｜ ')
                         + '</div>';
                 }
@@ -288,7 +297,7 @@
                 html += '<td>' + statusBadge + '</td>';
                 html += '<td><div class="fw-semibold">' + esc(it.content) + '</div>'
                     + '<div class="small text-primary mt-1">答案：' + esc(it.answer) + '</div>'
-                    + extrasHtml + '</td>';
+                    + preview(media.image) + preview(media.audio) + extrasHtml + '</td>';
                 html += '<td class="tabular-nums">' + itemPct + '%</td>';
                 html += '</tr>';
             }

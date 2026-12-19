@@ -1062,6 +1062,35 @@ static void TestCompetitionStateMachineAndErrorPages(const fs::path& workdir)
         assert(rBadComp->status == 400 && j["ok"] == false && j["error"] == "invalid complexity");
     }
 
+    // The current display is text-only. Even an unfiltered pool must not
+    // return an empty stem, an image-only option, or an audio-dependent card.
+    {
+        problem_list original, pool;
+        {
+            std::lock_guard guard(problem_bank_mutex);
+            original = pl;
+            pool = pl_unused;
+            auto& choices = pl.choice_problems;
+            REQUIRE(choices.size() == 4);
+            choices[0].first.content.clear();
+            choices[0].first.meta.media.image = std::string(64, 'a') + ".png";
+            choices[1].first.options[0].clear();
+            choices[1].first.meta.media.images[0] = std::string(64, 'b') + ".jpg";
+            choices[2].first.meta.media.audio = std::string(64, 'c') + ".mp3";
+            choices[3].first.meta.status = "draft";
+            pl_unused = pl;
+            REQUIRE(problem_list::count_unused(choices) == 0);
+            REQUIRE(bank_ops::choose_round_complexity(pl, 0, 1) == 0);
+        }
+        auto blocked = cli.Post("/main/competition/display/problem?guid=" + guid1 + "&type=0",
+            hdrs, "", "application/x-www-form-urlencoded");
+        REQUIRE(blocked && blocked->status == 409);
+        REQUIRE(ParseJsonApiResponse(blocked)["error"] == "no unused choice problems");
+        std::lock_guard guard(problem_bank_mutex);
+        pl = original;
+        pl_unused = pool;
+    }
+
     // Draw 3 choice problems for #6
     for (int k = 0; k < 3; ++k)
     {
@@ -4258,6 +4287,53 @@ static void TestAuditFixesM8ToM12M17CompetitionAndLogging(const fs::path& temp_d
     pl_unused = saved_unused;
 }
 
+static void TestDraftAndMediaReview(const fs::path& temp_dir)
+{
+    const auto dir = temp_dir / "draft_and_media";
+    fs::create_directories(dir / "data" / "problems" / "media");
+    ScopedCurrentDir cwd(dir);
+    problem_list bank, unused, competition;
+    ProblemBankService service;
+    ProblemRecord draft{ 1, 0, 2, "请识别下图中的建筑", "故宫", {} };
+    draft.meta.source = "ai";
+    draft.meta.status = "draft";
+    draft.meta.pending_media = "image";
+    REQUIRE(service.save_question(draft, {}, bank, unused) == 1);
+    REQUIRE(service.reload_unlocked(bank, unused));
+    REQUIRE(bank.completion_problems.front().first.meta == draft.meta);
+    REQUIRE(unused.completion_problems.empty());
+    REQUIRE(problem_list::count_unused(bank.completion_problems) == 0);
+    unused = bank; // Even an unfiltered copy must not yield drafts.
+    DrawnProblem drawn;
+    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::NoUnused);
+
+    const std::string file = std::string(64, 'a') + ".png";
+    WriteText(dir / "data" / "problems" / "media" / file, "media");
+    auto original = bank_ops::to_record(1, bank.completion_problems.front().first);
+    draft.meta.pending_media.clear();
+    draft.meta.media.image = file;
+    draft.meta.status = "ready";
+    REQUIRE(service.save_question(draft, original, bank, unused) == 1);
+    draft.meta.media.image = std::string(64, 'b') + ".png";
+    REQUIRE(service.save_question(draft, {}, bank, unused) == 2);
+    REQUIRE(service.run_dedup_unlocked(bank, unused).ok);
+    REQUIRE(fs::exists(dir / "data" / "problems" / "media" / file));
+    auto snapshot = review::build_bank_snapshot(bank);
+    REQUIRE(snapshot.size() == 2);
+    REQUIRE(snapshot[0].hash != snapshot[1].hash);
+    REQUIRE(review::run_local_prescreen(snapshot).empty());
+    snapshot[1].media = snapshot[0].media;
+    review::ProblemReviewReport report;
+    report.groups = review::run_local_prescreen(snapshot);
+    REQUIRE(report.groups.size() == 1);
+    auto restored = review::report_from_json(review::report_to_json(report));
+    REQUIRE(restored && restored->groups.at(0).items.at(0).media.image == file);
+    REQUIRE(unused.completion_problems.empty());
+    REQUIRE(problem_list::count_unused(bank.completion_problems, 2) == 0);
+    unused = bank;
+    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::NoUnused);
+}
+
 static void TestProblemTagsAndP0LocalPrescreen(const fs::path& temp_dir)
 {
     const fs::path case_dir = temp_dir / "tags_and_p0";
@@ -4981,7 +5057,11 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
         json body = json::parse(req.body, nullptr, false);
         json u = json::parse(body["messages"][1]["content"].get<std::string>(), nullptr, false);
         json reply;
-        if (u.contains("items"))
+        if (u.contains("mode"))
+        {
+            reply = json::parse(R"({"items":[{"type":1,"complexity":2,"content":"2 + 2 = ?","answer":"4","tags":["算术"]}]})");
+        }
+        else if (u.contains("items"))
         {
             json arr = json::array();
             for (const auto& q : u["items"])
@@ -5022,6 +5102,8 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
     problem_review_handler prh;
     problem_review_cancel_handler prch;
     problem_review_delete_handler prdh;
+    problem_authoring_handler author;
+    author.set_handler(svr);
     pmp.set_handler(svr);
     prh.set_handler(svr);
     prch.set_handler(svr);
@@ -5084,6 +5166,23 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
         auto rCsrf = cli.Post("/main/problems/review", csrf_hdrs, "", "application/x-www-form-urlencoded");
         REQUIRE(rCsrf && rCsrf->status == 403);
         REQUIRE(ParseJsonApiResponse(rCsrf)["error"] == "csrf_forbidden");
+
+        const std::string path = "/main/problems/ai_generate";
+        const std::string form = "application/x-www-form-urlencoded";
+        auto unauth = cli.Post(path, "action=list", form);
+        REQUIRE(unauth && unauth->status == 401);
+        auto cross = cli.Post(path, csrf_hdrs, "action=add", form);
+        REQUIRE(cross && cross->status == 403);
+        const std::string media = std::string(64, 'a') + ".mp3";
+        const auto media_url = "/main/problems/media/" + media;
+        fs::create_directories(case_dir / "data" / "problems" / "media");
+        WriteText(case_dir / "data" / "problems" / "media" / media, "ID3abc");
+        auto denied = cli.Get(media_url);
+        REQUIRE(denied && denied->status == 401);
+        auto range_headers = hdrs;
+        range_headers.emplace("Range", "bytes=0-2");
+        auto range = cli.Get(media_url, range_headers);
+        REQUIRE(range && range->status == 206 && range->body == "ID3");
 
         // Start async review job
         auto rStart = cli.Post("/main/problems/review", hdrs, "confirmed=1", "application/x-www-form-urlencoded");
@@ -5208,6 +5307,33 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
             }
             slow_cv.notify_all();
         }
+
+        auto post = [&](const std::string& action, const json& payload) {
+            return cli.Post(path, hdrs, "job=test&action=" + action + "&payload=" + EncodeFormComponent(payload.dump()), form);
+        };
+        const json req = {{"mode","batch"},{"topic","算术"},{"type",1},{"complexity",2},{"count",1},{"media",""}};
+        auto generated = post("generate", req);
+        REQUIRE(generated && generated->status == 200);
+        auto q = ParseJsonApiResponse(generated)["data"]["items"].at(0);
+        REQUIRE(q["status"] == "draft" && q["source"] == "ai");
+        REQUIRE(pl.completion_problems.empty());
+        auto limited = post("generate", req);
+        REQUIRE(limited && limited->status == 429);
+        q["status"] = "ready";
+        auto rejected = post("add", {{"question",q},{"media",""}});
+        REQUIRE(rejected && rejected->status == 400 && pl.completion_problems.empty());
+        q.erase("status");
+        q.erase("source");
+        auto added = post("add", {{"question",q},{"media",""}});
+        REQUIRE(added && added->status == 200 && pl_unused.completion_problems.empty());
+        auto listed = post("list", json::object());
+        REQUIRE(listed && listed->status == 200);
+        auto entry = ParseJsonApiResponse(listed)["data"]["items"].at(0);
+        json approve = {{"type",1},{"id",entry["id"]},{"revision",entry["revision"]},{"confirmed",true}};
+        auto approved = post("approve", approve);
+        REQUIRE(approved && approved->status == 200 && pl_unused.completion_problems.size() == 1);
+        auto stale = post("approve", approve);
+        REQUIRE(stale && stale->status == 409);
     }
 
     auth::revoke_all_sessions();
@@ -5267,6 +5393,7 @@ int main()
     TestAuditFixesH1BankSafetyAndRestore(temp_dir);
     TestAuditFixesH2H3AuthAndPreRouting();
     TestAuditFixesM8ToM12M17CompetitionAndLogging(temp_dir);
+    TestDraftAndMediaReview(temp_dir);
     TestProblemTagsAndP0LocalPrescreen(temp_dir);
     TestAiReviewPipelineCacheFailuresAndDelete(temp_dir);
     TestWebAiReviewRoutesAndSecurity(temp_dir);

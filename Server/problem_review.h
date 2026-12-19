@@ -32,6 +32,7 @@ namespace review
 		std::vector<std::string> extras;
 		std::vector<std::string> tags;
 		std::string hash;
+		ProblemMedia media;
 	};
 
 	struct ReviewItemEntry
@@ -45,6 +46,7 @@ namespace review
 		std::string answer;
 		std::vector<std::string> extras;
 		std::string hash;
+		ProblemMedia media;
 		double confidence = 0.0;
 		bool stale = false;
 		std::string status = "未用";

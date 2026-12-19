@@ -5,6 +5,7 @@
 // Copyright (C) 2023-2026 Science & Technology Association of Chengdu No.7 High School (STA). All Rights Reserved.
 
 #include <iostream>
+#include <filesystem>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -76,6 +77,7 @@ namespace
 	// 题库管理（原 Problems Generator 的功能，现已并入服务端）
 	problem_manage_page pmp;
 	problem_manage_handler pmh;
+	problem_authoring_handler authoring_handler;
 	problem_review_handler prh;
 	problem_review_cancel_handler prch;
 	problem_review_delete_handler prdh;
@@ -113,6 +115,7 @@ namespace
 
 		pmp.set_handler(svr);
 		pmh.set_handler(svr);
+		authoring_handler.set_handler(svr);
 		prh.set_handler(svr);
 		prch.set_handler(svr);
 		prdh.set_handler(svr);
@@ -250,7 +253,13 @@ void initialize()
 		}
 		else
 		{
-			std::cout << "[WARN] Problem bank initial load incomplete or missing." << std::endl;
+			// Allow the first draft on clean installations. A missing index
+			// alongside existing files must still enter maintenance mode.
+			std::error_code ec;
+			if (std::filesystem::is_empty("data/problems", ec) && !ec)
+				pl.integrity_ok = true;
+			else
+				std::cout << "[WARN] Problem bank initial load incomplete or missing." << std::endl;
 		}
 	}
 	pl_unused = pl;

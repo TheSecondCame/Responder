@@ -267,12 +267,12 @@ namespace
 		valid_indices.reserve(unused_group.size());
 		for (size_t i = 0; i < unused_group.size(); ++i)
 		{
-			if (unused_group[i].first.id > 0)
+			if (unused_group[i].first.id > 0 && unused_group[i].first.meta.drawable() && !unused_group[i].second)
 				valid_indices.push_back(i);
 		}
 		if (valid_indices.empty())
 		{
-			log << "[WARN] No valid unused " << type_label << " problems left (all remaining ids <= 0)" << std::endl;
+			log << "[WARN] No valid unused " << type_label << " problems left (no eligible entries)" << std::endl;
 			return DrawStatus::NoUnused;
 		}
 
@@ -667,6 +667,7 @@ namespace
 		p.answer = draft.answer;
 		p.complexity = draft.level;
 		p.tags = draft.tags;
+		p.meta = draft.meta;
 		if constexpr (std::is_same_v<T, problem_choice>)
 			p.options = draft.lines;
 		if constexpr (std::is_same_v<T, problem_info>)
@@ -829,7 +830,9 @@ namespace bank_ops
 
 	std::string compute_problem_content_hash(const ProblemRecord& rec)
 	{
-		return compute_problem_content_hash(rec.type, rec.stem, rec.answer, rec.lines);
+		const auto base = compute_problem_content_hash(rec.type, rec.stem, rec.answer, rec.lines);
+		if (rec.meta.media.empty() && rec.meta.pending_media.empty()) return base;
+		return sha256_hex(base + "|" + rec.meta.pending_media + "|" + rec.meta.media.fields().dump());
 	}
 
 	bool parse_problems_stream(std::istream& in, problem_list& out, std::ostream& log, bool log_parsed)
@@ -998,10 +1001,14 @@ namespace bank_ops
 
 	std::vector<ProblemTypeStat> collect_bank_stats(const problem_list& bank)
 	{
+		auto excluded = [](const auto& entries) {
+			return static_cast<int>(std::count_if(entries.begin(), entries.end(),
+				[](const auto& e) { return !e.second && !e.first.meta.drawable(); }));
+		};
 		return {
-			{ "选择题", static_cast<int>(bank.choice_problems.size()),     problem_list::count_unused(bank.choice_problems) },
-			{ "填空题", static_cast<int>(bank.completion_problems.size()), problem_list::count_unused(bank.completion_problems) },
-			{ "信息题", static_cast<int>(bank.info_problems.size()),       problem_list::count_unused(bank.info_problems) }
+			{ "选择题", static_cast<int>(bank.choice_problems.size()),     problem_list::count_unused(bank.choice_problems), excluded(bank.choice_problems) },
+			{ "填空题", static_cast<int>(bank.completion_problems.size()), problem_list::count_unused(bank.completion_problems), excluded(bank.completion_problems) },
+			{ "信息题", static_cast<int>(bank.info_problems.size()),       problem_list::count_unused(bank.info_problems), excluded(bank.info_problems) }
 		};
 	}
 
@@ -1455,7 +1462,7 @@ ProblemBankService::OperationResult ProblemBankService::run_restore_unlocked(
 		log << "恢复前已将当前有效题库备份到 " << paths_.backup_dir << std::endl;
 		return true;
 	};
-	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true))
+	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true, wide_to_utf8(chosen_backup.wstring())))
 	{
 		res.ok = false;
 		res.title = "恢复失败";

@@ -23,6 +23,7 @@ namespace ai
 		int timeout_ms = 60000;
 		bool send_content = false;
 		bool allow_insecure_http = false;
+		bool exact_endpoint = false;
 
 		bool loaded_from_file = false;
 		std::string config_error;

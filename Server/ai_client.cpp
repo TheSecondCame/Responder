@@ -984,6 +984,7 @@ namespace ai
 			cfg.concurrency = std::clamp(j["concurrency"].get<int>(), 1, 16);
 		if (j.contains("timeout_ms") && j["timeout_ms"].is_number_integer())
 			cfg.timeout_ms = std::clamp(j["timeout_ms"].get<int>(), 1000, 600000);
+		cfg.exact_endpoint = j.contains("exact_endpoint") && j["exact_endpoint"] == true;
 		if (j.contains("send_content") && j["send_content"].is_boolean())
 			cfg.send_content = j["send_content"].get<bool>();
 		if (j.contains("allow_insecure_http") && j["allow_insecure_http"].is_boolean())
@@ -1021,7 +1022,7 @@ namespace ai
 			result.error = "当前配置为仅本地预筛模式（provider=" + cfg.provider + "）";
 			return result;
 		}
-		const std::string endpoint_url = normalize_chat_completions_endpoint(cfg.endpoint);
+		const std::string endpoint_url = cfg.exact_endpoint ? cfg.endpoint : normalize_chat_completions_endpoint(cfg.endpoint);
 		if (endpoint_url.empty())
 		{
 			result.error = "未配置 AI endpoint";

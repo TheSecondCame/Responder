@@ -174,6 +174,7 @@ namespace gui
 			text += L"【题目信息】" + ToWide(item.type_name) + L" #" + std::to_wstring(item.id)
 				+ L" · 难度 " + std::to_wstring(item.complexity)
 				+ L" · 状态：" + ToWide(item.status) + L"\r\n";
+			if (!item.media.empty()) text += L"【含媒体】请在网页报告中预览或试听。\r\n";
 			text += L"【题干】" + ToWide(item.content) + L"\r\n";
 			if (!item.extras.empty())
 			{
@@ -330,6 +331,7 @@ namespace gui
 							std::wstring idStr = L"#" + std::to_wstring(item.id);
 							std::wstring statusStr = ToWide(item.status);
 							std::wstring stemStr = ToWide(item.content);
+							if (!item.media.empty()) stemStr = L"[含媒体] " + stemStr;
 
 							LVITEMW lvi{};
 							lvi.mask = LVIF_TEXT;

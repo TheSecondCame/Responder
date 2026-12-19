@@ -2,6 +2,7 @@
   "enabled": false,
   "provider": "openai-compatible",
   "endpoint": "https://api.deepseek.com/chat/completions",
+  "exact_endpoint": false,
   "model": "deepseek-chat",
   "api_key": "",
   "batch_size": 30,
