@@ -4,22 +4,37 @@
         <span class="text-secondary">批量生成、补全选项或线索。草稿须人工核对后才能参赛。</span></div>
       <a class="btn btn-primary" href="/assets/author.html?server=1">打开出题工作台</a>
     </div>
+    <link rel="stylesheet" href="/assets/css/editor.css?{{BUILD_VERSION}}">
+    <div class="row g-4 mb-4">
+      <div class="col-12">
+        <div class="console-card">
+          <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3 pb-2 border-bottom">
+            <div>
+              <h3 class="mb-0 border-0 pb-0" style="font-size:16px;font-weight:700;">多媒体题库工作台</h3>
+              <div class="small text-secondary mt-1">支持图文/音频题目增删改查、Ctrl+V 粘贴截图、16:9 投屏实时预览、<code>.zip</code> 题库包预检合并与导出。离线编辑版：<a href="/assets/editor/index.html" target="_blank" rel="noopener">独立页面打开</a>。</div>
+            </div>
+          </div>
+          <div id="problemEditorHost" style="min-height:680px;"></div>
+        </div>
+      </div>
+    </div>
+
     <div class="row g-4 align-items-stretch">
 
       <div class="col-lg-5 d-flex">
         <div class="console-card w-100">
           <h3 class="console-card-header">题库存量</h3>
-          <p class="text-secondary mb-3" style="font-size:14px;">「剩余」只统计未使用且已确认的纯文字题。草稿和含媒体题暂不可抽。</p>
+          <p class="text-secondary mb-3" style="font-size:14px;">「剩余」指尚未在任何比赛中使用过的就绪题目数量。草稿与已用题目不会被比赛抽题选中。</p>
 {{STATS_TABLE}}
         </div>
       </div>
 
       <div class="col-lg-7 d-flex">
         <div class="console-card w-100">
-          <h3 class="console-card-header">题库操作</h3>
-          <p class="text-secondary mb-3" style="font-size:14px;">导入用的 txt 格式：第一行为「复杂度 类型」（复杂度 1–3；类型 0=选择题、1=填空题、2=信息题），其后依次为题干、选项或线索、答案。</p>
+          <h3 class="console-card-header">旧版文本导入与题库操作</h3>
+          <p class="text-secondary mb-3" style="font-size:14px;">导入用的 txt 格式：第一行为「复杂度 类型」（复杂度 1–3；类型 0=选择题、1=填空题、2=信息题），其后依次为题干、选项或线索、答案。含多媒体题库请优先使用上方 <code>.zip</code> 题库包。</p>
 
-          <form method="post" action="/main/problems" enctype="multipart/form-data" id="problemForm">
+          <form method="post" action="/main/problems" enctype="multipart/form-data" id="problemForm" data-has-media="{{BANK_HAS_MEDIA}}">
             <div class="table-responsive">
               <table class="table table-hover align-middle">
                 <tr>
@@ -78,8 +93,8 @@
 
           <hr class="my-4">
 
-          <h3 class="console-card-header mt-4">备份、恢复与维护</h3>
-          <p class="text-secondary mb-3" style="font-size:14px;">备份目录：<code>data/problems_backup/</code>（历史快照：<code>data/problems_backups/</code>）。如遇题库损坏或误操作，可直接在下方一键从最新有效备份恢复。</p>
+          <h3 class="console-card-header mt-4">备份、恢复与媒体维护</h3>
+          <p class="text-secondary mb-3" style="font-size:14px;">备份目录：<code>data/problems_backup/</code>（历史快照：<code>data/problems_backups/</code>）。孤立媒体清理会扫描当前题库、全部历史备份和比赛快照，并跳过 1 小时内新增文件。</p>
           <div class="d-flex flex-wrap gap-2">
             <form method="post" action="/main/problems" class="m-0">
               <input type="hidden" name="action" value="backup">
@@ -99,11 +114,22 @@
                 <i class="bi bi-unlock"></i> 清理无主已用标记
               </button>
             </form>
+            <button type="button" class="btn btn-outline-secondary btn-sm" id="btnPreviewMediaGc">
+              <i class="bi bi-hdd"></i> 扫描孤立媒体
+            </button>
+            <button type="button" class="btn btn-outline-danger btn-sm d-none" id="btnRunMediaGc">
+              <i class="bi bi-trash3"></i> 执行孤立媒体清理
+            </button>
           </div>
+          <div id="mediaGcStatus" class="small mt-2 text-secondary d-none"></div>
 
         </div>
       </div>
 
     </div>
 {{AI_REVIEW_SECTION}}
+  <script src="/assets/vendor/fflate/fflate.min.js?{{BUILD_VERSION}}"></script>
+  <script src="/assets/js/editor_core.js?{{BUILD_VERSION}}"></script>
+  <script src="/assets/js/editor_stores.js?{{BUILD_VERSION}}"></script>
+  <script src="/assets/js/editor_app.js?{{BUILD_VERSION}}"></script>
   <script src="/assets/js/problem_manage.js?{{BUILD_VERSION}}"></script>

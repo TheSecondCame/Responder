@@ -7,6 +7,7 @@
 #define RESPONDER_PROBLEM_BANK_SERVICE_H
 
 #include "responder_problem.h"
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <iostream>
@@ -35,6 +36,16 @@ struct ProblemRecord
 	std::string answer;
 	std::vector<std::string> lines;
 	std::vector<std::string> tags;
+	std::string uid;
+	std::string status = "ready"; // "ready" | "draft"
+	std::string author;
+	std::string updated_by;
+	std::string notes;
+	std::string image;
+	std::string audio;
+	double audio_start = 0.0;
+	double audio_end = 0.0;
+	std::array<std::string, 4> option_images{};
 	ProblemMetadata meta;
 
 	bool operator==(const ProblemRecord&) const = default;
@@ -60,7 +71,7 @@ struct ProblemTypeStat
 	const char* name = "";
 	int total = 0;
 	int unused = 0;
-	int excluded = 0;
+	int draft = 0;
 };
 
 struct DrawnProblem
@@ -70,6 +81,13 @@ struct DrawnProblem
 	std::string content;
 	std::string answer;
 	std::string extras[4];
+	std::string uid;
+	std::string status = "ready";
+	std::string image;
+	std::string audio;
+	double audio_start = 0.0;
+	double audio_end = 0.0;
+	std::string option_images[4];
 };
 
 enum class DrawStatus
@@ -80,16 +98,67 @@ enum class DrawStatus
 	BankCorrupted
 };
 
+struct MediaGcItem
+{
+	std::string filename;
+	uint64_t size = 0;
+};
+
+struct MediaGcReport
+{
+	bool ok = false;
+	int http_status = 200;
+	std::string error;
+	size_t scanned_files = 0;
+	size_t referenced_count = 0;
+	size_t skipped_recent_count = 0;
+	size_t deleted_count = 0;
+	uint64_t reclaimable_bytes = 0;
+	uint64_t reclaimed_bytes = 0;
+	std::vector<MediaGcItem> candidates;
+	std::vector<std::string> warnings;
+};
+
 namespace bank_ops
 {
 	template <typename T>
 	ProblemRecord to_record(int type, const T& p)
 	{
-		ProblemRecord rec{ type, p.id, p.complexity, p.content, p.answer, {}, p.tags, p.meta };
+		ProblemRecord rec;
+		rec.type = type;
+		rec.id = p.id;
+		rec.level = p.complexity;
+		rec.stem = p.content;
+		rec.answer = p.answer;
+		rec.tags = p.tags;
+		rec.uid = p.uid;
+		rec.status = effective_problem_status(p.status);
+		rec.author = p.author;
+		rec.updated_by = p.updated_by;
+		rec.notes = p.notes;
+		rec.image = p.image;
+		rec.audio = p.audio;
+		rec.audio_start = p.audio_start;
+		rec.audio_end = p.audio_end;
+		rec.meta = p.meta;
+		rec.meta.status = rec.status;
+		rec.meta.media.image = rec.image;
+		rec.meta.media.audio = rec.audio;
 		if constexpr (std::is_same_v<T, problem_choice>)
+		{
 			rec.lines = p.options;
+			rec.option_images = p.option_images;
+			rec.meta.media.images = p.option_images;
+		}
 		else if constexpr (std::is_same_v<T, problem_info>)
+		{
 			rec.lines = p.info;
+			rec.meta.media.images = {};
+		}
+		else
+		{
+			rec.meta.media.images = {};
+		}
 		return rec;
 	}
 
@@ -99,7 +168,19 @@ namespace bank_ops
 		const std::string& content,
 		const std::string& answer,
 		const std::vector<std::string>& extras);
+	std::string compute_problem_content_hash(
+		int type,
+		const std::string& content,
+		const std::string& answer,
+		const std::vector<std::string>& extras,
+		const std::string& image,
+		const std::string& audio,
+		const std::array<std::string, 4>& option_images,
+		double audio_start = 0.0,
+		double audio_end = 0.0);
 	std::string compute_problem_content_hash(const ProblemRecord& rec);
+	// 全字段修订哈希（含 uid/status/level/tags/author/updated_by/notes/媒体与音频片段），用于 CRUD 乐观锁
+	std::string compute_problem_revision_hash(const ProblemRecord& rec);
 
 	template <typename T>
 	size_t find_problem_entry_index(const std::vector<std::pair<T, int>>& list, int id)
@@ -124,11 +205,14 @@ namespace bank_ops
 	template <typename T>
 	bool is_duplicate_problem(const T& a, const T& b)
 	{
-		if (a.content != b.content || a.answer != b.answer || a.meta.media != b.meta.media
-			|| a.meta.status != b.meta.status || a.meta.pending_media != b.meta.pending_media)
+		if (a.content != b.content || a.answer != b.answer
+			|| a.image != b.image || a.audio != b.audio
+			|| a.audio_start != b.audio_start || a.audio_end != b.audio_end
+			|| effective_problem_status(a.status) != effective_problem_status(b.status)
+			|| a.meta.pending_media != b.meta.pending_media)
 			return false;
 		if constexpr (std::is_same_v<T, problem_choice>)
-			return a.options == b.options;
+			return a.options == b.options && a.option_images == b.option_images;
 		else if constexpr (std::is_same_v<T, problem_info>)
 			return a.info == b.info;
 		else
@@ -152,6 +236,9 @@ namespace bank_ops
 
 	// 统计题库总题数
 	int total_problem_count(const problem_list& bank);
+
+	// 判断题库中是否存在任一含图片或音频的多媒体题目
+	bool has_media_questions(const problem_list& bank);
 
 	// 按题型与 ID 查找题目内容（供首次抽取或刷新/重新显示）
 	bool lookup_problem(const problem_list& bank, int type, int id, DrawnProblem& out);
@@ -232,6 +319,15 @@ public:
 	// 内部加锁并执行备份 + 原子写盘，用于桌面端单题新增/编辑
 	int save_question(const ProblemRecord& draft, const ProblemRecord& original,
 		problem_list& live, problem_list& unused, std::ostream& log = std::cout) const;
+
+	// 孤立媒体文件预览/清理（扫描 live_bank、live/backup/历史快照目录内的题目 JSON 与比赛快照；拒绝在 !integrity_ok 下执行；跳过 grace_seconds 内文件）
+	void run_media_gc_unlocked(
+		bool dry_run,
+		int64_t grace_seconds,
+		size_t active_uploads,
+		const problem_list& live_bank,
+		MediaGcReport& out,
+		std::ostream& log = std::cout) const;
 
 private:
 	ProblemBankPaths paths_;

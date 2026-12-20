@@ -394,17 +394,24 @@ namespace gui
 							return s;
 						};
 						int type = form->type;
-						ProblemRecord q;
+						ProblemRecord q = form->original;
 						q.type = type;
 						q.level = form->level;
-						q.tags = form->original.tags;
-						q.meta = form->original.meta;
+						q.lines.clear();
+						if (form->original.id > 0)
+							q.updated_by = "desktop";
 						if (q.level < 0) throw std::runtime_error("请选择难度。");
-						q.stem = required(QE_STEM, "请输入题干。");
+						const bool stemHasMedia = (!q.image.empty() || !q.audio.empty());
+						q.stem = stemHasMedia ? text(QE_STEM) : required(QE_STEM, "请输入题干。");
 						if (type != 1)
 						{
 							for (int i = 0; i < 4; ++i)
-								q.lines.push_back(required(QE_LINE1 + i, type == 0 ? "请填写全部四个选项。" : "请填写全部四条线索。"));
+							{
+								const bool optHasImage = (type == 0 && !q.option_images[static_cast<size_t>(i)].empty());
+								q.lines.push_back(optHasImage
+									? text(QE_LINE1 + i)
+									: required(QE_LINE1 + i, type == 0 ? "请填写全部四个选项。" : "请填写全部四条线索。"));
+							}
 						}
 						q.answer = required(QE_ANSWER, "请输入答案。");
 						const size_t ansFirst = q.answer.find_first_not_of(" \t\r\n");

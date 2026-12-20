@@ -100,16 +100,16 @@ namespace gui
 				ShowWindow(ctl, visible ? SW_SHOWNA : SW_HIDE);
 			};
 
-			place(IDC_REV_SUMMARY, pad, 14, inner, 36, true);
-			int listTop = 56;
+			place(IDC_REV_SUMMARY, pad, 12, inner, 46, true);
+			int listTop = 64;
 			if (hasWarn)
 			{
-				place(IDC_REV_WARNING, pad, 54, inner, 34, true);
-				listTop = 94;
+				place(IDC_REV_WARNING, pad, 62, inner, 34, true);
+				listTop = 102;
 			}
 			else
 			{
-				place(IDC_REV_WARNING, pad, 54, inner, 0, false);
+				place(IDC_REV_WARNING, pad, 62, inner, 0, false);
 			}
 
 			const int detailH = 126;
@@ -173,9 +173,21 @@ namespace gui
 				text += L"【判定理由】" + ToWide(grp.reason) + L"\r\n";
 			text += L"【题目信息】" + ToWide(item.type_name) + L" #" + std::to_wstring(item.id)
 				+ L" · 难度 " + std::to_wstring(item.complexity)
-				+ L" · 状态：" + ToWide(item.status) + L"\r\n";
-			if (!item.media.empty()) text += L"【含媒体】请在网页报告中预览或试听。\r\n";
+				+ L" · 状态：" + ToWide(item.status)
+				+ (item.stale ? L"  [题目已变更或已删除，不可勾选]" : L"") + L"\r\n";
 			text += L"【题干】" + ToWide(item.content) + L"\r\n";
+			if (item.has_media())
+			{
+				std::wstring mtags;
+				if (!item.image.empty()) mtags += L"[图:" + ToWide(item.image.substr(0, (std::min)(static_cast<size_t>(10), item.image.size()))) + L"…] ";
+				if (!item.audio.empty()) mtags += L"[音:" + ToWide(item.audio.substr(0, (std::min)(static_cast<size_t>(10), item.audio.size()))) + L"…] ";
+				for (size_t oi = 0; oi < 4; ++oi)
+				{
+					if (!item.option_images[oi].empty())
+						mtags += L"[选项" + std::wstring(1, static_cast<wchar_t>(L'A' + oi)) + L"图] ";
+				}
+				text += L"【媒体】" + mtags + L"（请在浏览器报告中预览）\r\n";
+			}
 			if (!item.extras.empty())
 			{
 				text += (item.type == 0 ? L"【选项】" : L"【线索】");
@@ -331,7 +343,6 @@ namespace gui
 							std::wstring idStr = L"#" + std::to_wstring(item.id);
 							std::wstring statusStr = ToWide(item.status);
 							std::wstring stemStr = ToWide(item.content);
-							if (!item.media.empty()) stemStr = L"[含媒体] " + stemStr;
 
 							LVITEMW lvi{};
 							lvi.mask = LVIF_TEXT;
@@ -480,7 +491,6 @@ namespace gui
 								const auto& ref = st->rows[static_cast<size_t>(lv->iItem)];
 								if (st->report->groups[ref.group_idx].items[ref.item_idx].stale)
 								{
-									SetWindowLongPtrW(dlg, DWLP_MSGRESULT, TRUE);
 									return TRUE;
 								}
 							}
@@ -665,6 +675,8 @@ namespace gui
 			wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 			wc.hbrBackground = CreateSolidBrush(theme::BG);
 			wc.lpszClassName = kClassName;
+			wc.hIcon = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_RESPONDER), IMAGE_ICON,
+				GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
 			wc.hIconSm = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_RESPONDER), IMAGE_ICON,
 				GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
 			if (!RegisterClassExW(&wc))
@@ -706,7 +718,8 @@ namespace gui
 		UpdateWindow(dlg);
 
 		MSG msg{};
-		while (!state.closed && GetMessageW(&msg, nullptr, 0, 0) > 0)
+		BOOL gm = 0;
+		while (!state.closed && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0)
 		{
 			if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE)
 			{
@@ -722,6 +735,8 @@ namespace gui
 			TranslateMessage(&msg);
 			DispatchMessageW(&msg);
 		}
+		if (gm == 0)
+			PostQuitMessage(static_cast<int>(msg.wParam));
 
 		if (state.deleteThread.joinable())
 			state.deleteThread.join();

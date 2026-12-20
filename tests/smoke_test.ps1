@@ -305,10 +305,14 @@ try {
     $logPath = Join-Path $staging "server.log"
     $stdoutPath = Join-Path $staging "stdout.log"
     $stderrPath = Join-Path $staging "stderr.log"
+    $stdinPath = Join-Path $staging "stdin.empty"
+    [System.IO.File]::WriteAllBytes($stdinPath, [byte[]]@())
 
     $proc = Start-Process -FilePath $stagedExe `
         -ArgumentList @("--console", "--port", "$Port") `
         -WorkingDirectory $staging `
+        -WindowStyle Hidden `
+        -RedirectStandardInput $stdinPath `
         -RedirectStandardOutput $stdoutPath `
         -RedirectStandardError $stderrPath `
         -PassThru
@@ -360,9 +364,13 @@ try {
     $conflictStaging = Join-Path $staging "conflict_check"
     New-Item -ItemType Directory -Path $conflictStaging | Out-Null
     Copy-Item $resolvedAssets (Join-Path $conflictStaging "assets") -Recurse -Force
+    $conflictStdinPath = Join-Path $conflictStaging "stdin.empty"
+    [System.IO.File]::WriteAllBytes($conflictStdinPath, [byte[]]@())
     $conflictProc = Start-Process -FilePath $stagedExe `
         -ArgumentList @("--console", "--port", "$Port") `
         -WorkingDirectory $conflictStaging `
+        -WindowStyle Hidden `
+        -RedirectStandardInput $conflictStdinPath `
         -RedirectStandardOutput (Join-Path $conflictStaging "out.log") `
         -RedirectStandardError (Join-Path $conflictStaging "err.log") `
         -PassThru
@@ -850,9 +858,11 @@ try {
         # 100 concurrent GET /main/competition/detail requests alternating between compGuid and compGuid2
         $getTasks = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task[System.Net.Http.HttpResponseMessage]]
         $getExpect = New-Object System.Collections.Generic.List[string]
+        $getGuids = New-Object System.Collections.Generic.List[string]
         for ($i = 0; $i -lt 100; $i++) {
             $isFirst = ($i % 2 -eq 0)
             $g = if ($isFirst) { $compGuid } else { $compGuid2 }
+            $getGuids.Add($g)
             $getExpect.Add($(if ($isFirst) { "CISessionMatch" } else { "CIConcurrentMatch2" }))
             $getTasks.Add($stressClient.GetAsync("$baseUrl/main/competition/detail?guid=$g"))
         }
@@ -867,7 +877,7 @@ try {
             $otherName = if ($expectedName -eq "CISessionMatch") { "CIConcurrentMatch2" } else { "CISessionMatch" }
             if ($html -notmatch [regex]::Escape($expectedName) -or $html -match [regex]::Escape($otherName)) {
                 $preview = $html.Substring(0, [Math]::Min(400, $html.Length))
-                throw "Concurrent GET detail #$i (guid=$g) returned wrong competition content (expected $expectedName, len=$($html.Length)): $preview"
+                throw "Concurrent GET detail #$i (guid=$($getGuids[$i])) returned wrong competition content (expected $expectedName, len=$($html.Length)): $preview"
             }
         }
 
@@ -933,13 +943,40 @@ try {
         throw "Expected web problem operation audit log in server.log"
     }
 
-    # Verify POST /logout revokes the session token immediately
+    # Verify multimedia/package/GC JSON API routes + POST /logout revokes the session token immediately
     $logoutHandler = New-Object System.Net.Http.HttpClientHandler
     $logoutHandler.AllowAutoRedirect = $false
     $logoutHandler.UseCookies = $false
     $logoutClient = New-Object System.Net.Http.HttpClient($logoutHandler)
     try {
         $logoutClient.DefaultRequestHeaders.Add("Cookie", "token=$token")
+
+        $apiListResp = $logoutClient.GetAsync("$baseUrl/main/problems/api/list?page=1&page_size=20").GetAwaiter().GetResult()
+        if ([int]$apiListResp.StatusCode -ne 200) {
+            throw "Expected HTTP 200 from GET /main/problems/api/list, got $([int]$apiListResp.StatusCode)"
+        }
+        $apiListJson = $apiListResp.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        if (-not $apiListJson.ok) {
+            throw "Expected ok=true from GET /main/problems/api/list"
+        }
+
+        $gcResp = $logoutClient.GetAsync("$baseUrl/main/problems/media/gc").GetAwaiter().GetResult()
+        if ([int]$gcResp.StatusCode -ne 200) {
+            throw "Expected HTTP 200 from GET /main/problems/media/gc, got $([int]$gcResp.StatusCode)"
+        }
+
+        $expResp = $logoutClient.GetAsync("$baseUrl/main/problems/package/export?level=1&has_media=0&q=a").GetAwaiter().GetResult()
+        if ([int]$expResp.StatusCode -ne 200 -or $expResp.Content.Headers.ContentType.MediaType -ne "application/zip") {
+            throw "Expected HTTP 200 application/zip from GET /main/problems/package/export, got $([int]$expResp.StatusCode)"
+        }
+
+        # Verify POST to GET-only route returns 405/404 cleanly (not registered in POST allowlist)
+        $badPostContent = New-Object System.Net.Http.StringContent("", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
+        $badPostResp = $logoutClient.PostAsync("$baseUrl/main/problems/api/list", $badPostContent).GetAwaiter().GetResult()
+        if ([int]$badPostResp.StatusCode -notin @(404, 405)) {
+            throw "Expected HTTP 404/405 for POST /main/problems/api/list, got $([int]$badPostResp.StatusCode)"
+        }
+
         $logoutContent = New-Object System.Net.Http.StringContent("", [System.Text.Encoding]::UTF8, "application/x-www-form-urlencoded")
         $logoutResp = $logoutClient.PostAsync("$baseUrl/logout", $logoutContent).GetAwaiter().GetResult()
         if ([int]$logoutResp.StatusCode -ne 302) {

@@ -8,6 +8,16 @@ function createHarness(initialGlobals = {}, options = {}) {
     const templateDomIds = new Set([...displayHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
     const dynamicIdPatterns = [
         /^problemMeta$/,
+        /^optionsWrap$/,
+        /^stemMedia$/,
+        /^stemImage$/,
+        /^stemAudioBar$/,
+        /^stemAudio$/,
+        /^stemAudioToggle$/,
+        /^stemAudioReplay$/,
+        /^stemAudioSeek$/,
+        /^stemAudioTime$/,
+        /^stemAudioAlert$/,
         /^team-score$/,
         /^eliminated-toggle$/,
         /^swal-.+$/,
@@ -107,8 +117,12 @@ function createHarness(initialGlobals = {}, options = {}) {
         documentElement: { clientWidth: 1470 },
         body: { style: {} },
         getElementById(id) {
-            if (id === 'problemMeta') {
-                return elements.get('problemMeta') || null;
+            if (id === 'problemMeta' || id === 'stemAudio' || id === 'stemAudioBar'
+                || id === 'stemAudioToggle' || id === 'stemAudioReplay'
+                || id === 'stemAudioSeek' || id === 'stemAudioTime'
+                || id === 'stemAudioAlert' || id === 'stemMedia'
+                || id === 'stemImage' || id === 'optionsWrap') {
+                return elements.get(id) || null;
             }
             return getEl(id);
         },
@@ -263,6 +277,10 @@ function createHarness(initialGlobals = {}, options = {}) {
                 const meta = makeElement('problemMeta');
                 meta.setAttribute('data-type', m[1]);
                 meta.setAttribute('data-id', m[2]);
+                const ms = /data-audio-start="([^"]*)"/.exec(val);
+                const me = /data-audio-end="([^"]*)"/.exec(val);
+                if (ms) meta.setAttribute('data-audio-start', ms[1]);
+                if (me) meta.setAttribute('data-audio-end', me[1]);
                 elements.set('problemMeta', meta);
             } else {
                 elements.delete('problemMeta');
@@ -296,6 +314,7 @@ function createHarness(initialGlobals = {}, options = {}) {
 
     return {
         context,
+        elements,
         getEl,
         requests,
         notyfErrors,
@@ -2399,6 +2418,182 @@ async function testTimerDeadlineResyncInterleavingWithFixedClock() {
     }
 }
 
+async function testIssue58StemAudioLifecycleAndLightbox() {
+    function makeMockAudio(rejectPlay) {
+        const listeners = {};
+        const a = {
+            id: 'stemAudio',
+            src: '/main/problems/media/abc.wav',
+            paused: true,
+            currentTime: 0,
+            duration: 30,
+            readyState: 1,
+            playCount: 0,
+            pauseCount: 0,
+            loadCount: 0,
+            removedSrc: false,
+            addEventListener(type, fn) {
+                if (!listeners[type]) listeners[type] = [];
+                listeners[type].push(fn);
+            },
+            emit(type) {
+                for (const fn of listeners[type] || []) fn({});
+            },
+            play() {
+                a.playCount++;
+                if (rejectPlay) {
+                    return Promise.reject(new Error('Autoplay blocked'));
+                }
+                a.paused = false;
+                return Promise.resolve();
+            },
+            pause() {
+                a.pauseCount++;
+                a.paused = true;
+            },
+            removeAttribute(name) {
+                if (name === 'src') { a.src = ''; a.removedSrc = true; }
+            },
+            load() {
+                a.loadCount++;
+            }
+        };
+        return a;
+    }
+
+    function seedMediaElements(h, audioEl) {
+        const map = h.elements;
+        map.set('stemAudio', audioEl);
+        ['stemAudioToggle', 'stemAudioReplay', 'stemAudioSeek', 'stemAudioTime', 'stemAudioAlert'].forEach((id) => {
+            if (!map.has(id)) {
+                map.set(id, {
+                    id, innerHTML: '', textContent: '', value: '0', style: { display: 'none' },
+                    addEventListener() {}, getAttribute() { return null; }, setAttribute() {}
+                });
+            }
+        });
+    }
+
+    // 1. New draw auto-plays once, handles clip end reset, buzz-in pauses without reset, ShowAnswer stops & resets
+    const h = createHarness({
+        Teams: ['A', 'B'],
+        scores: [0, 0],
+        team_keys: [0, 1],
+        has_initial_session: false
+    });
+    const audio1 = makeMockAudio(false);
+    seedMediaElements(h, audio1);
+    const html1 = '<div id="problemMeta" data-type="0" data-id="1" data-audio-start="2" data-audio-end="10" hidden></div>';
+    h.context.ResponderDisplay.flow.completeDrawnProblemPresentation(html1, 0);
+    await Promise.resolve();
+    assert.strictEqual(audio1.playCount, 1);
+    assert.strictEqual(audio1.currentTime, 2);
+
+    // Simulate playback reaching clip end -> auto-stop & reset to start (2)
+    audio1.currentTime = 10.5;
+    audio1.paused = false;
+    audio1.emit('timeupdate');
+    assert.strictEqual(audio1.paused, true);
+    assert.strictEqual(audio1.currentTime, 2);
+
+    // Buzz-in calls playRing -> pauses audio preserving currentTime (5.5)
+    audio1.paused = false;
+    audio1.currentTime = 5.5;
+    h.context.ResponderDisplay.ui.playRing();
+    assert.strictEqual(audio1.paused, true);
+    assert.strictEqual(audio1.currentTime, 5.5);
+
+    // ShowAnswer stops & resets currentTime to clip start (2)
+    audio1.paused = false;
+    h.context.ShowAnswer();
+    assert.strictEqual(audio1.paused, true);
+    assert.strictEqual(audio1.currentTime, 2);
+
+    // setReadOnlyPaused(true) stops audio
+    audio1.paused = false;
+    audio1.currentTime = 4;
+    h.context.ResponderDisplay.ui.setReadOnlyPaused(true);
+    assert.strictEqual(audio1.paused, true);
+    assert.strictEqual(audio1.currentTime, 2);
+
+    // 2. Autoplay rejected shows visible alert banner
+    const h2 = createHarness({ Teams: ['A', 'B'], scores: [0, 0], team_keys: [0, 1], has_initial_session: false });
+    const audioBlocked = makeMockAudio(true);
+    seedMediaElements(h2, audioBlocked);
+    h2.context.ResponderDisplay.flow.completeDrawnProblemPresentation(
+        '<div id="problemMeta" data-type="0" data-id="2" data-audio-start="0" data-audio-end="0" hidden></div>', 0);
+    await new Promise((r) => setTimeout(r, 0));
+    const alertEl = h2.elements.get('stemAudioAlert');
+    assert.strictEqual(alertEl.style.display, 'block');
+    assert.ok(alertEl.textContent.length > 0);
+
+    // 3. Session restore does NOT auto-play
+    const h3 = createHarness({
+        Teams: ['A', 'B'],
+        scores: [0, 0],
+        team_keys: [0, 1],
+        has_initial_session: true,
+        initial_problem_html: '<div id="problemMeta" data-type="0" data-id="1" data-audio-start="0" data-audio-end="0" hidden></div>',
+        initial_session: { current_type: 0, current_id: 1, problem_number: 1, info_id: 0, show_answer: false }
+    });
+    const audioRestored = makeMockAudio(false);
+    seedMediaElements(h3, audioRestored);
+    h3.context.ResponderDisplay.sync.restoreSessionOnLoad();
+    await Promise.resolve();
+    assert.strictEqual(audioRestored.playCount, 0);
+
+    // 4. applyRenderedProblem with autoPlay:false (reshow) clears previous src and does NOT auto-play
+    const prevAudio = makeMockAudio(false);
+    seedMediaElements(h3, prevAudio);
+    h3.context.ResponderDisplay.ui.initStemAudioForProblem({ autoPlay: false });
+    h3.context.ResponderDisplay.flow.applyRenderedProblem(
+        '<div id="problemMeta" data-type="0" data-id="1" data-audio-start="0" data-audio-end="0" hidden></div>', 0, { autoPlay: false });
+    assert.strictEqual(prevAudio.removedSrc, true);
+    assert.strictEqual(prevAudio.playCount, 0);
+
+    // 5. Lightbox blocks team buzz-in keys and closes on Escape; audio bar focus blocks buzz-in
+    h.context.ResponderDisplay.ui.setReadOnlyPaused(false);
+    h.context.DisplayState.Responding = 1;
+    h.context.DisplayState.SelectedTeam = 0;
+    h.context.ResponderDisplay.ui.openMediaLightbox('/main/problems/media/x.png', 'zoom');
+    assert.strictEqual(h.context.ResponderDisplay.ui.isMediaLightboxOpen(), true);
+    await h.context.ResponderDisplay.flow.handleKeyDown({ keyCode: 65, target: { tagName: 'DIV' } });
+    assert.strictEqual(h.context.DisplayState.SelectedTeam, 0);
+    await h.context.ResponderDisplay.flow.handleKeyDown({ keyCode: 27, key: 'Escape', target: { tagName: 'DIV' } });
+    assert.strictEqual(h.context.ResponderDisplay.ui.isMediaLightboxOpen(), false);
+    // Space/Enter inside audio bar are ignored, while team buzzer keys still fire (e.g. after clicking Play/Replay/Seek)
+    await h.context.ResponderDisplay.flow.handleKeyDown({
+        keyCode: 32,
+        key: ' ',
+        target: { tagName: 'BUTTON', closest: (sel) => (sel === '.quiz-audio-bar' ? {} : null) }
+    });
+    assert.strictEqual(h.context.DisplayState.SelectedTeam, 0);
+    await h.context.ResponderDisplay.flow.handleKeyDown({
+        keyCode: 65,
+        key: 'a',
+        target: { tagName: 'BUTTON', closest: (sel) => (sel === '.quiz-audio-bar' ? {} : null) }
+    });
+    assert.strictEqual(h.context.DisplayState.SelectedTeam, 1);
+
+    // Seeking audio bar with autoPlay=true and audio_start>0 waits for loadedmetadata before playing when readyState === 0
+    h.context.DisplayState.SelectedTeam = 0;
+    const delayedAudio = makeMockAudio(false);
+    delayedAudio.readyState = 0;
+    seedMediaElements(h, delayedAudio);
+    h.elements.set('problemMeta', {
+        getAttribute(name) {
+            if (name === 'data-audio-start') return '5';
+            if (name === 'data-audio-end') return '10';
+            return null;
+        }
+    });
+    h.context.ResponderDisplay.ui.initStemAudioForProblem({ autoPlay: true });
+    assert.strictEqual(delayedAudio.playCount, 0);
+    delayedAudio.emit('loadedmetadata');
+    assert.strictEqual(delayedAudio.playCount, 1);
+    assert.strictEqual(delayedAudio.currentTime, 5);
+}
+
 (async () => {
     await testAutoRoundFailureRecoveryAndNextTeam();
     await testAutoRoundF5RefreshBeforeRetry();
@@ -2418,6 +2613,7 @@ async function testTimerDeadlineResyncInterleavingWithFixedClock() {
     await testCodeReviewFixesPart5();
     await testAuditFixesH4M1ToM8L9();
     await testTimerDeadlineResyncInterleavingWithFixedClock();
+    await testIssue58StemAudioLifecycleAndLightbox();
     console.log('All JS display flow tests passed.');
 })().catch((err) => {
     console.error(err);

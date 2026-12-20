@@ -37,6 +37,190 @@
         });
     }
 
+    // ===== 挂载多媒体题库工作台（共享 editor_app.js + ServerApiStore） =====
+    var editorHost = document.getElementById('problemEditorHost');
+    var editorInstance = null;
+    if (editorHost && window.ResponderEditor && typeof window.ResponderEditor.mount === 'function') {
+        var apiStore = window.ResponderEditor.stores.createServerApiStore(window.ResponderEditor.core, '');
+        editorInstance = window.ResponderEditor.mount({
+            container: editorHost,
+            store: apiStore,
+            core: window.ResponderEditor.core,
+            mode: 'server'
+        });
+    }
+
+    // ===== 旧版 txt convert 覆盖多媒体题库强警告 =====
+    var problemForm = document.getElementById('problemForm');
+    if (problemForm) {
+        problemForm.addEventListener('submit', function (e) {
+            var action = document.querySelector('input[name="action"]:checked');
+            var hasMedia = problemForm.getAttribute('data-has-media') === '1';
+            if (action && action.value === 'convert' && hasMedia) {
+                var warnMsg = '当前题库包含图片或音频题目！使用旧版 .txt 执行「转换题库」会完整替换整库并丢失所有多媒体引用。若要保留多媒体，请优先使用上方「导入 .zip」。确定继续覆盖？';
+                if (typeof Swal !== 'undefined' && typeof Swal.fire === 'function') {
+                    e.preventDefault();
+                    Swal.fire({
+                        title: '警告：将覆盖含多媒体题库',
+                        text: warnMsg,
+                        icon: 'warning',
+                        showCancelButton: true,
+                        confirmButtonText: '仍要覆盖转换',
+                        cancelButtonText: '取消',
+                        confirmButtonColor: '#dc3545'
+                    }).then(function (res) {
+                        if (res && res.isConfirmed) problemForm.submit();
+                    });
+                } else if (!window.confirm(warnMsg)) {
+                    e.preventDefault();
+                }
+            }
+        });
+    }
+
+    // ===== 孤立媒体文件 GC（预览 -> 确认执行） =====
+    var btnPreviewGc = document.getElementById('btnPreviewMediaGc');
+    var btnRunGc = document.getElementById('btnRunMediaGc');
+    var gcStatus = document.getElementById('mediaGcStatus');
+    function fmtGcBytes(n) {
+        var b = Number(n || 0);
+        if (b < 1024) return b + ' B';
+        if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+        return (b / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+    function parseRespSafe(res) {
+        if (res.status === 401) {
+            window.location.href = '/start';
+            return Promise.resolve({ ok: false, status: 401, error: 'unauthorized', redirected: true });
+        }
+        return res.text().then(function (txt) {
+            var parsed = null;
+            try { parsed = txt ? JSON.parse(txt) : null; } catch (e) { parsed = null; }
+            if (!parsed || typeof parsed !== 'object') {
+                return { ok: false, status: res.status, error: 'HTTP ' + res.status };
+            }
+            if (res.status === 403 && parsed.error === 'csrf_forbidden') {
+                parsed.error = '跨站请求被拒绝（403），请刷新页面后重试';
+            }
+            return parsed;
+        });
+    }
+
+    function truncateUtf8Bytes(str, maxBytes) {
+        var s = String(str || '');
+        if (typeof TextEncoder !== 'undefined') {
+            var enc = new TextEncoder();
+            if (enc.encode(s).length <= maxBytes) return s;
+            var out = '';
+            for (var i = 0; i < s.length; i++) {
+                var cp = s.codePointAt(i);
+                var ch = String.fromCodePoint(cp);
+                if (cp > 0xFFFF) i++;
+                if (enc.encode(out + ch).length > maxBytes) break;
+                out += ch;
+            }
+            return out;
+        }
+        var bytes = 0;
+        var acc = '';
+        for (var j = 0; j < s.length; j++) {
+            var code = s.codePointAt(j);
+            var charLen = code <= 0x7F ? 1 : (code <= 0x7FF ? 2 : (code <= 0xFFFF ? 3 : 4));
+            if (bytes + charLen > maxBytes) break;
+            acc += String.fromCodePoint(code);
+            bytes += charLen;
+            if (code > 0xFFFF) j++;
+        }
+        return acc;
+    }
+
+    if (btnPreviewGc && gcStatus) {
+        btnPreviewGc.addEventListener('click', function () {
+            btnPreviewGc.disabled = true;
+            if (btnRunGc) btnRunGc.classList.add('d-none');
+            gcStatus.classList.remove('d-none', 'text-danger', 'text-success');
+            gcStatus.classList.add('text-secondary');
+            gcStatus.textContent = '正在扫描题库、全部历史备份与比赛快照…';
+            fetch('/main/problems/media/gc', { cache: 'no-store' })
+                .then(parseRespSafe)
+                .then(function (payload) {
+                    if (payload && payload.redirected) return;
+                    btnPreviewGc.disabled = false;
+                    if (!payload || !payload.ok) {
+                        gcStatus.classList.remove('text-success');
+                        gcStatus.classList.add('text-danger');
+                        gcStatus.textContent = '扫描失败：' + ((payload && payload.error) || '未知错误');
+                        return;
+                    }
+                    var d = payload.data || {};
+                    var candCount = (d.candidates || []).length;
+                    var warnText = (d.warnings && d.warnings.length) ? ('；告警：' + d.warnings.join(' / ')) : '';
+                    gcStatus.textContent = '扫描 ' + (d.scanned_files || 0) + ' 个媒体文件：引用中 ' + (d.referenced_count || 0)
+                        + ' 个，1 小时保护跳过 ' + (d.skipped_recent_count || 0)
+                        + ' 个，可清理孤立文件 ' + candCount + ' 个（' + fmtGcBytes(d.reclaimable_bytes || 0) + '）' + warnText + '。';
+                    if (btnRunGc && candCount > 0 && !(d.warnings && d.warnings.length)) {
+                        btnRunGc.classList.remove('d-none');
+                        btnRunGc.setAttribute('data-count', String(candCount));
+                        btnRunGc.setAttribute('data-bytes', fmtGcBytes(d.reclaimable_bytes || 0));
+                    }
+                })
+                .catch(function () {
+                    btnPreviewGc.disabled = false;
+                    gcStatus.classList.add('text-danger');
+                    gcStatus.textContent = '扫描请求失败，请检查服务是否在线。';
+                });
+        });
+    }
+    if (btnRunGc && gcStatus) {
+        btnRunGc.addEventListener('click', function () {
+            var cnt = btnRunGc.getAttribute('data-count') || '0';
+            var bstr = btnRunGc.getAttribute('data-bytes') || '0 B';
+            var msg = '确定删除 ' + cnt + ' 个孤立媒体文件（共 ' + bstr + '）吗？已确认这些文件未被当前题库、全部历史备份和任何比赛引用，且超过 1 小时未修改。';
+            var execGc = function () {
+                btnRunGc.disabled = true;
+                fetch('/main/problems/media/gc', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ confirmed: true })
+                })
+                    .then(parseRespSafe)
+                    .then(function (payload) {
+                        if (payload && payload.redirected) return;
+                        btnRunGc.disabled = false;
+                        if (!payload || !payload.ok) {
+                            gcStatus.classList.remove('text-success');
+                            gcStatus.classList.add('text-danger');
+                            gcStatus.textContent = '清理失败：' + ((payload && payload.error) || '未知错误');
+                            return;
+                        }
+                        var d = payload.data || {};
+                        btnRunGc.classList.add('d-none');
+                        gcStatus.classList.remove('text-secondary', 'text-danger');
+                        gcStatus.classList.add('text-success');
+                        gcStatus.textContent = '清理完成：已删除 ' + (d.deleted_count || 0) + ' 个孤立媒体文件，释放 ' + fmtGcBytes(d.reclaimed_bytes || 0) + '。';
+                    })
+                    .catch(function () {
+                        btnRunGc.disabled = false;
+                        gcStatus.classList.add('text-danger');
+                        gcStatus.textContent = '清理请求异常。';
+                    });
+            };
+            if (typeof Swal !== 'undefined' && typeof Swal.fire === 'function') {
+                Swal.fire({
+                    title: '确认清理孤立媒体文件？',
+                    text: msg,
+                    icon: 'warning',
+                    showCancelButton: true,
+                    confirmButtonText: '确认删除',
+                    cancelButtonText: '取消',
+                    confirmButtonColor: '#dc3545'
+                }).then(function (r) { if (r && r.isConfirmed) execGc(); });
+            } else if (window.confirm(msg)) {
+                execGc();
+            }
+        });
+    }
+
     // ===== AI 重复考点审查（仅当后端启用 AI 配置并渲染 #aiReviewSection 时激活） =====
     var aiSection = document.getElementById('aiReviewSection');
     if (!aiSection) return;
@@ -65,14 +249,6 @@
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;')
             .replace(/'/g, '&#39;');
-    }
-
-    function preview(name) {
-        if (typeof name !== 'string' || !/^[a-f0-9]{64}\.(png|jpe?g|webp|gif|mp3|wav|ogg|m4a)$/.test(name)) return '';
-        var path = '/main/problems/media/' + encodeURIComponent(name);
-        if (/\.(mp3|wav|ogg|m4a)$/.test(name))
-            return '<audio controls preload="none" src="' + path + '"></audio>';
-        return '<a target="_blank" rel="noopener" href="' + path + '"><img loading="lazy" alt="查看原图" style="max-width:140px;max-height:90px" src="' + path + '"></a>';
     }
 
     function formatApiError(codeOrMsg, payload) {
@@ -276,16 +452,40 @@
                 var statusBadge = it.stale
                     ? '<span class="badge text-bg-secondary">已变更，跳过</span>'
                     : (it.used ? '<span class="badge text-bg-warning">已用</span>' : '<span class="badge text-bg-success">未用</span>');
-                var media = it.media || {};
                 var extrasHtml = '';
                 if (it.extras && it.extras.length > 0) {
                     extrasHtml = '<div class="small text-muted mt-1">'
                         + it.extras.map(function (ex, idx) {
                             var prefix = (it.type === 0) ? (String.fromCharCode(65 + idx) + '. ') : ((idx + 1) + '. ');
-                            return esc(prefix + ex) + preview(media.images && media.images[idx]);
+                            return esc(prefix + ex);
                         }).join(' ｜ ')
                         + '</div>';
                 }
+                var mediaHtml = '';
+                if (it.image) {
+                    mediaHtml += '<img src="/main/problems/media/' + encodeURIComponent(it.image) + '" alt="题干图" style="max-height:64px;max-width:120px;object-fit:contain;border:1px solid #e2e8f0;border-radius:4px;margin-right:6px;">';
+                }
+                if (Array.isArray(it.option_images)) {
+                    it.option_images.forEach(function (oi, oidx) {
+                        if (oi) {
+                            mediaHtml += '<span class="badge text-bg-light border me-1">' + String.fromCharCode(65 + oidx) + '图</span>'
+                                + '<img src="/main/problems/media/' + encodeURIComponent(oi) + '" alt="选项图" style="max-height:42px;max-width:80px;object-fit:contain;border:1px solid #e2e8f0;border-radius:4px;margin-right:6px;">';
+                        }
+                    });
+                }
+                if (it.audio) {
+                    var aFrag = '';
+                    var aStart = Number(it.audio_start || 0);
+                    var aEnd = Number(it.audio_end || 0);
+                    if (isFinite(aStart) && isFinite(aEnd) && (aStart > 0 || aEnd > aStart)) {
+                        aFrag = '#t=' + Math.max(0, aStart) + (aEnd > aStart ? (',' + aEnd) : '');
+                    }
+                    mediaHtml += '<div class="mt-1"><audio controls preload="metadata" style="height:30px;max-width:260px;" src="/main/problems/media/' + encodeURIComponent(it.audio) + aFrag + '"></audio></div>';
+                }
+                if (mediaHtml) {
+                    mediaHtml = '<div class="mt-1 d-flex flex-wrap align-items-center gap-1">' + mediaHtml + '</div>';
+                }
+                var stemLabel = String(it.content || '').trim() || (it.audio ? '（纯音频题干）' : (it.image ? '（纯图片题干）' : ''));
                 html += '<tr class="' + (it.stale ? 'table-secondary' : '') + '">';
                 html += '<td><input class="form-check-input js-dup-check" type="checkbox"'
                     + ' data-type="' + esc(it.type) + '"'
@@ -295,9 +495,10 @@
                 html += '<td>' + esc(it.type_name) + '</td>';
                 html += '<td class="tabular-nums">#' + esc(it.id) + '</td>';
                 html += '<td>' + statusBadge + '</td>';
-                html += '<td><div class="fw-semibold">' + esc(it.content) + '</div>'
+                html += '<td><div class="fw-semibold">' + esc(stemLabel) + '</div>'
+                    + mediaHtml
                     + '<div class="small text-primary mt-1">答案：' + esc(it.answer) + '</div>'
-                    + preview(media.image) + preview(media.audio) + extrasHtml + '</td>';
+                    + extrasHtml + '</td>';
                 html += '<td class="tabular-nums">' + itemPct + '%</td>';
                 html += '</tr>';
             }
@@ -332,6 +533,7 @@
         return fetch(url, { cache: 'no-store' })
             .then(function (res) {
                 if (res.status === 401) {
+                    stopPolling();
                     window.location.href = '/start';
                     return null;
                 }
@@ -406,6 +608,7 @@
         })
             .then(function (res) {
                 if (res.status === 401) {
+                    stopPolling();
                     window.location.href = '/start';
                     return null;
                 }
@@ -528,18 +731,22 @@
                             return;
                         }
                         var summary = (payload.data && payload.data.summary) || '已删除勾选题目。';
+                        var doReload = function () {
+                            if (editorInstance && typeof editorInstance.hasUnsavedDraft === 'function' && editorInstance.hasUnsavedDraft()) {
+                                if (!window.confirm('题库工作台存在未保存草稿，刷新页面将丢失当前编辑内容。确认刷新？')) return;
+                            }
+                            window.location.reload();
+                        };
                         if (typeof Swal !== 'undefined') {
                             Swal.fire({
                                 title: '删除成功',
                                 text: summary,
                                 icon: 'success',
                                 confirmButtonText: '刷新题库视图'
-                            }).then(function () {
-                                window.location.reload();
-                            });
+                            }).then(doReload);
                         } else {
                             alert(summary);
-                            window.location.reload();
+                            doReload();
                         }
                     })
                     .catch(function () {

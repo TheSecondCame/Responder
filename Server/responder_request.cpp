@@ -680,13 +680,14 @@ namespace
 namespace responder_http
 {
 
-void register_json_api_route(const std::string& path)
+void register_json_api_route(const std::string& path, bool allow_post)
 {
 	if (path.empty())
 		return;
 	std::lock_guard<std::mutex> lock(g_json_api_routes_mutex);
 	g_json_api_routes.insert(path);
-	g_registered_post_routes.insert(path);
+	if (allow_post)
+		g_registered_post_routes.insert(path);
 }
 
 bool is_json_api_route(const std::string& path)
@@ -732,7 +733,7 @@ void configure_server_defaults(httplib::Server& svr)
 		{
 			res.set_header("Content-Security-Policy",
 				"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-				"img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'");
+				"img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'");
 		}
 	});
 

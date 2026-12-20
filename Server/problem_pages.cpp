@@ -8,13 +8,19 @@
 #include "responder_pages.h"
 #include "responder_problem.h"
 #include "problem_bank_service.h"
+#include "media_service.h"
+#include "bank_package.h"
 #include "problem_review.h"
 #include "ai_client.h"
 #include "functions.h"
 #include "encoding.h"
 #include "template_engine.h"
 #include "build.h"
+#include <bcrypt.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <sstream>
 #include <fstream>
@@ -46,12 +52,16 @@ namespace
 		std::string html;
 		for (const auto& r : bank_ops::collect_bank_stats(pl))
 		{
-			int used = r.total - r.unused - r.excluded;
+			int used = r.total - r.unused - r.draft;
+			if (used < 0) used = 0;
 			int percent = (r.total > 0) ? static_cast<int>(100.0 * r.unused / r.total) : 0;
 
 			html += "<tr><td>" + std::string(r.name) + "</td>";
-			html += "<td>" + std::to_string(r.unused) + " / " + std::to_string(r.total) + "</td>";
-			html += "<td>" + std::to_string(used) + "</td><td>" + std::to_string(r.excluded) + "</td>";
+			html += "<td>" + std::to_string(r.unused) + " / " + std::to_string(r.total);
+			if (r.draft > 0)
+				html += " <span class=\"badge bg-secondary-subtle text-secondary ms-1\">草稿 " + std::to_string(r.draft) + "</span>";
+			html += "</td>";
+			html += "<td>" + std::to_string(used) + "</td>";
 			html += R"(<td><div class="progress" role="progressbar" style="height:8px;"><div class="progress-bar" style="width:)";
 			html += std::to_string(percent);
 			html += R"(%"></div></div></td></tr>)";
@@ -67,11 +77,11 @@ namespace
               <tr>
                 <th>题型</th>
                 <th>剩余 / 总数</th>
-                <th>已使用</th><th>暂不可抽</th>
+                <th>已使用</th>
                 <th>比例</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody id="problemStatsTableBody">
               )" + problem_stats_rows() + R"(
             </tbody>
           </table>)";
@@ -187,6 +197,7 @@ void problem_manage_page::generate_page(const request_context&, page_context& pa
 {
 	std::string stats_html;
 	std::string integrity_alert;
+	bool has_media = false;
 	{
 		std::lock_guard bank_lock(problem_bank_mutex);
 		if (!pl.integrity_ok)
@@ -194,11 +205,13 @@ void problem_manage_page::generate_page(const request_context&, page_context& pa
 			integrity_alert = R"(<div class="alert alert-danger mb-4" role="alert"><strong><i class="bi bi-exclamation-octagon-fill"></i> 题库完整性异常（维护模式）</strong>：启动或最近一次加载 <code>data/problems/problem_list.json</code> 时检测到损坏或缺失题目。为防止题库丢失，当前已禁止抽题与单题写入；请点击右侧「从备份恢复」或重新「转换题库」。</div>)";
 		}
 		stats_html = problem_stats_table();
+		has_media = bank_ops::has_media_questions(pl);
 	}
 	const ai::AiConfig ai_cfg = ai::load_ai_config("data/ai.json");
 	page.content = render_template("problems.html", {
 		{ "STATS_TABLE", stats_html },
 		{ "BANK_INTEGRITY_ALERT", integrity_alert },
+		{ "BANK_HAS_MEDIA", has_media ? "1" : "0" },
 		{ "AI_REVIEW_SECTION", build_ai_review_section_html(ai_cfg) },
 		{ "BUILD_VERSION", PROGRAM_BUILD_S }
 	});
@@ -385,27 +398,6 @@ void problem_review_handler::init()
 void problem_review_handler::set_handler(httplib::Server& svr)
 {
 	responder_post_request::set_handler(svr);
-
-	svr.Get(R"(/main/problems/media/([a-f0-9]{64}\.[a-z0-9]{3,4}))", [](const httplib::Request& req, httplib::Response& res) {
-		if (!auth::validate_session(get_token(req))) { res.status = 401; return; }
-		const auto name = req.matches[1].str();
-		const auto mime = ProblemMedia::mime(name);
-		const auto dir = g_bank_service.paths().problem_dir + "media/";
-		const auto path = dir + name;
-		auto safe = [](const std::string& file) {
-			const DWORD attrs = GetFileAttributesW(utf8_to_fs_path(file).c_str());
-			return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
-		};
-		if (mime.empty() || !safe(dir.substr(0, dir.size() - 1)) || !safe(path))
-		{
-			res.status = 404;
-			return;
-		}
-		res.set_header("Cache-Control", "private, no-cache");
-		res.set_header("Accept-Ranges", "bytes");
-		res.set_header("X-Content-Type-Options", "nosniff");
-		res.set_file_content(path, mime);
-	});
 
 	svr.Get(address, [](const httplib::Request& req, httplib::Response& res) {
 		res.set_header("Cache-Control", "no-store");
@@ -739,7 +731,8 @@ http_response_data problem_review_delete_handler::generate_http_response(const r
 			stats_json.push_back({
 				{ "name", s.name },
 				{ "total", s.total },
-				{ "unused", s.unused }
+				{ "unused", s.unused },
+				{ "draft", s.draft }
 			});
 		}
 	}
@@ -755,8 +748,11 @@ http_response_data problem_review_delete_handler::generate_http_response(const r
 
 	{
 		std::lock_guard<std::mutex> st_lock(g_review_state_mutex);
-		g_review_state.status = "idle";
-		g_review_state.report.reset();
+		if (g_review_state.status != "running")
+		{
+			g_review_state.status = "idle";
+			g_review_state.report.reset();
+		}
 	}
 
 	return make_json_ok({
@@ -767,4 +763,1708 @@ http_response_data problem_review_delete_handler::generate_http_response(const r
 		{ "log", log.str() },
 		{ "stats", stats_json }
 	}, 200);
+}
+
+namespace
+{
+	media::MediaUploadManager g_media_upload_manager;
+
+	void send_http_response_data(httplib::Response& res, const http_response_data& resp)
+	{
+		for (const auto& h : resp.headers)
+			res.set_header(h.first, h.second);
+		res.status = resp.status;
+		res.set_content(resp.body, resp.content_type);
+	}
+
+	bool require_json_api_auth_post(const httplib::Request& req, httplib::Response& res, const char* route_label)
+	{
+		if (!auth::is_same_origin_post_request(req))
+		{
+			std::cout << "[Auth] Blocked cross-origin POST to " << route_label << " from " << req.remote_addr << std::endl;
+			send_http_response_data(res, make_json_error("csrf_forbidden", 403));
+			return false;
+		}
+		if (!auth::validate_session(get_token(req)))
+		{
+			send_http_response_data(res, make_json_error("unauthorized", 401));
+			return false;
+		}
+		return true;
+	}
+
+	std::string generate_uuid_v4_lower()
+	{
+		std::array<unsigned char, 16> bytes{};
+		if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+			return "";
+		bytes[6] = static_cast<unsigned char>((bytes[6] & 0x0Fu) | 0x40u);
+		bytes[8] = static_cast<unsigned char>((bytes[8] & 0x3Fu) | 0x80u);
+		static constexpr char kHex[] = "0123456789abcdef";
+		std::string out;
+		out.reserve(36);
+		for (size_t i = 0; i < bytes.size(); ++i)
+		{
+			if (i == 4 || i == 6 || i == 8 || i == 10)
+				out.push_back('-');
+			out.push_back(kHex[(bytes[i] >> 4) & 0x0Fu]);
+			out.push_back(kHex[bytes[i] & 0x0Fu]);
+		}
+		return out;
+	}
+
+	std::string trim_copy_utf8(const std::string& s)
+	{
+		size_t start = 0;
+		while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n'))
+			++start;
+		size_t end = s.size();
+		while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n'))
+			--end;
+		return s.substr(start, end - start);
+	}
+
+	std::string ascii_lower_copy(std::string s)
+	{
+		for (char& ch : s)
+		{
+			if (ch >= 'A' && ch <= 'Z')
+				ch = static_cast<char>(ch - 'A' + 'a');
+		}
+		return s;
+	}
+
+	bool has_non_ws_text(const std::string& s)
+	{
+		for (unsigned char ch : s)
+		{
+			if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+				return true;
+		}
+		return false;
+	}
+
+	bool parse_strict_int_param(const std::string& raw, int& out)
+	{
+		if (raw.empty())
+			return false;
+		size_t idx = 0;
+		if (raw[0] == '-')
+			return false;
+		long long v = 0;
+		for (; idx < raw.size(); ++idx)
+		{
+			if (raw[idx] < '0' || raw[idx] > '9')
+				return false;
+			v = v * 10 + (raw[idx] - '0');
+			if (v > (std::numeric_limits<int>::max)())
+				return false;
+		}
+		out = static_cast<int>(v);
+		return true;
+	}
+
+	std::string json_string_or_empty(const json& obj, const char* key, const std::string& def = std::string())
+	{
+		if (!obj.is_object()) return def;
+		auto it = obj.find(key);
+		if (it == obj.end() || !it->is_string()) return def;
+		return it->get<std::string>();
+	}
+
+	bool json_bool_or(const json& obj, const char* key, bool def)
+	{
+		if (!obj.is_object()) return def;
+		auto it = obj.find(key);
+		if (it == obj.end() || !it->is_boolean()) return def;
+		return it->get<bool>();
+	}
+
+	bool json_try_int(const json& obj, const char* key, int def, int& out_val)
+	{
+		out_val = def;
+		if (!obj.is_object()) return false;
+		auto it = obj.find(key);
+		if (it == obj.end() || it->is_null()) return true;
+		if (!it->is_number_integer() || it->is_boolean()) return false;
+		const int64_t v = it->get<int64_t>();
+		if (v < (std::numeric_limits<int>::min)() || v > (std::numeric_limits<int>::max)()) return false;
+		out_val = static_cast<int>(v);
+		return true;
+	}
+
+	std::string truncate_utf8_safe(std::string s, size_t max_bytes)
+	{
+		if (s.size() <= max_bytes)
+			return s;
+		size_t cut = max_bytes;
+		while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u)
+			--cut;
+		s.resize(cut);
+		return s;
+	}
+
+	bool record_has_media(const ProblemRecord& rec)
+	{
+		return !rec.image.empty() || !rec.audio.empty() || has_any_option_image(rec.option_images);
+	}
+
+	json make_media_store_json(const media::MediaStoreResult& r)
+	{
+		return {
+			{ "filename", r.filename },
+			{ "sha256", r.sha256 },
+			{ "ext", r.ext },
+			{ "mime_type", r.mime_type },
+			{ "size", r.size },
+			{ "deduplicated", r.deduplicated },
+			{ "url", "/main/problems/media/" + r.filename }
+		};
+	}
+
+	json problem_record_to_json(const ProblemRecord& rec, int used)
+	{
+		json obj;
+		obj["type"] = rec.type;
+		obj["id"] = rec.id;
+		obj["uid"] = rec.uid;
+		obj["status"] = effective_problem_status(rec.status);
+		if (!rec.meta.source.empty())
+			obj["source"] = rec.meta.source;
+		if (!rec.meta.pending_media.empty())
+			obj["pending_media"] = rec.meta.pending_media;
+		obj["level"] = rec.level;
+		obj["content"] = rec.stem;
+		obj["answer"] = rec.answer;
+		obj["lines"] = rec.lines;
+		if (rec.type == 0)
+		{
+			obj["options"] = rec.lines;
+			obj["option_images"] = rec.option_images;
+		}
+		else if (rec.type == 2)
+		{
+			obj["info"] = rec.lines;
+		}
+		obj["tags"] = rec.tags;
+		obj["author"] = rec.author;
+		obj["updated_by"] = rec.updated_by;
+		obj["notes"] = rec.notes;
+		obj["image"] = rec.image;
+		obj["audio"] = rec.audio;
+		obj["audio_start"] = rec.audio_start;
+		obj["audio_end"] = rec.audio_end;
+		obj["used"] = (used != 0);
+		obj["has_media"] = record_has_media(rec);
+		obj["content_hash"] = bank_ops::compute_problem_content_hash(rec);
+		obj["revision_hash"] = bank_ops::compute_problem_revision_hash(rec);
+		return obj;
+	}
+
+	bool find_problem_record_unlocked(const problem_list& bank, int type, int id, ProblemRecord& out_rec, int& out_used)
+	{
+		if (id <= 0)
+			return false;
+		if (type == 0)
+		{
+			const size_t idx = bank_ops::find_problem_entry_index(bank.choice_problems, id);
+			if (idx == std::string::npos) return false;
+			out_rec = bank_ops::to_record(0, bank.choice_problems[idx].first);
+			out_used = bank.choice_problems[idx].second;
+			return true;
+		}
+		if (type == 1)
+		{
+			const size_t idx = bank_ops::find_problem_entry_index(bank.completion_problems, id);
+			if (idx == std::string::npos) return false;
+			out_rec = bank_ops::to_record(1, bank.completion_problems[idx].first);
+			out_used = bank.completion_problems[idx].second;
+			return true;
+		}
+		if (type == 2)
+		{
+			const size_t idx = bank_ops::find_problem_entry_index(bank.info_problems, id);
+			if (idx == std::string::npos) return false;
+			out_rec = bank_ops::to_record(2, bank.info_problems[idx].first);
+			out_used = bank.info_problems[idx].second;
+			return true;
+		}
+		return false;
+	}
+
+	bool parse_string_field_checked(const json& body, const char* key, size_t max_bytes, bool allow_newlines, std::string& out, std::string& out_error)
+	{
+		out.clear();
+		if (!body.contains(key) || body[key].is_null())
+			return true;
+		if (!body[key].is_string())
+		{
+			out_error = std::string("invalid_") + key;
+			return false;
+		}
+		std::string val = body[key].get<std::string>();
+		if (!is_valid_utf8(val))
+		{
+			out_error = std::string("invalid_utf8_") + key;
+			return false;
+		}
+		if (!allow_newlines)
+		{
+			std::string cleaned;
+			cleaned.reserve(val.size());
+			for (unsigned char ch : val)
+			{
+				if (ch < 0x20 || ch == 0x7F)
+					continue;
+				cleaned.push_back(static_cast<char>(ch));
+			}
+			val = trim_copy_utf8(cleaned);
+		}
+		if (val.size() > max_bytes)
+		{
+			out_error = std::string("field_too_long_") + key;
+			return false;
+		}
+		out = std::move(val);
+		return true;
+	}
+
+	bool parse_problem_draft_json(
+		const json& body,
+		bool require_id,
+		const std::string& problem_dir,
+		ProblemRecord& out,
+		std::string& out_error)
+	{
+		out = ProblemRecord{};
+		if (!body.is_object())
+		{
+			out_error = "invalid_json";
+			return false;
+		}
+		if (!body.contains("type") || !body["type"].is_number_integer() || body["type"].is_boolean())
+		{
+			out_error = "invalid_type";
+			return false;
+		}
+		out.type = body["type"].get<int>();
+		if (out.type < 0 || out.type > 2)
+		{
+			out_error = "invalid_type";
+			return false;
+		}
+		if (require_id)
+		{
+			if (!body.contains("id") || !body["id"].is_number_integer() || body["id"].is_boolean())
+			{
+				out_error = "invalid_id";
+				return false;
+			}
+			out.id = body["id"].get<int>();
+			if (out.id <= 0)
+			{
+				out_error = "invalid_id";
+				return false;
+			}
+		}
+
+		out.level = 1;
+		if (body.contains("level") && !body["level"].is_null())
+		{
+			if (!body["level"].is_number_integer() || body["level"].is_boolean())
+			{
+				out_error = "invalid_level";
+				return false;
+			}
+			out.level = body["level"].get<int>();
+		}
+		else if (body.contains("complexity") && !body["complexity"].is_null())
+		{
+			if (!body["complexity"].is_number_integer() || body["complexity"].is_boolean())
+			{
+				out_error = "invalid_level";
+				return false;
+			}
+			out.level = body["complexity"].get<int>();
+		}
+		if (out.level < 0 || out.level > 3)
+		{
+			out_error = "invalid_level";
+			return false;
+		}
+
+		if (!parse_string_field_checked(body, "content", 16384, true, out.stem, out_error))
+			return false;
+		if (!parse_string_field_checked(body, "answer", 4096, true, out.answer, out_error))
+			return false;
+		if (!has_non_ws_text(out.answer))
+		{
+			out_error = "empty_answer";
+			return false;
+		}
+
+		std::string raw_status;
+		if (!parse_string_field_checked(body, "status", 16, false, raw_status, out_error))
+			return false;
+		if (!is_problem_status_valid(raw_status))
+		{
+			out_error = "invalid_status";
+			return false;
+		}
+		out.status = effective_problem_status(raw_status);
+
+		if (!parse_string_field_checked(body, "uid", 64, false, out.uid, out_error))
+			return false;
+		if (!parse_string_field_checked(body, "author", 64, false, out.author, out_error))
+			return false;
+		if (!parse_string_field_checked(body, "updated_by", 64, false, out.updated_by, out_error))
+			return false;
+		if (!parse_string_field_checked(body, "notes", 8192, true, out.notes, out_error))
+			return false;
+
+		if (!parse_string_field_checked(body, "image", 128, false, out.image, out_error))
+			return false;
+		if (!out.image.empty())
+		{
+			if (!media::is_valid_media_filename(out.image) || !media::is_image_extension(out.image))
+			{
+				out_error = "invalid_image_filename";
+				return false;
+			}
+			out.image = media::normalize_media_filename(out.image);
+			if (!media::media_file_exists(problem_dir, out.image))
+			{
+				out_error = "media_file_not_found";
+				return false;
+			}
+		}
+
+		if (!parse_string_field_checked(body, "audio", 128, false, out.audio, out_error))
+			return false;
+		if (!out.audio.empty())
+		{
+			if (!media::is_valid_media_filename(out.audio) || !media::is_audio_extension(out.audio))
+			{
+				out_error = "invalid_audio_filename";
+				return false;
+			}
+			if (!media::media_file_exists(problem_dir, out.audio))
+			{
+				out_error = "media_file_not_found";
+				return false;
+			}
+		}
+
+		auto parse_time_field = [&](const char* key, double& dst) -> bool {
+			dst = 0.0;
+			if (!body.contains(key) || body[key].is_null())
+				return true;
+			if (!body[key].is_number() || body[key].is_boolean())
+			{
+				out_error = std::string("invalid_") + key;
+				return false;
+			}
+			const double v = body[key].get<double>();
+			if (!std::isfinite(v) || v < 0.0 || v > 86400.0)
+			{
+				out_error = std::string("invalid_") + key;
+				return false;
+			}
+			dst = v;
+			return true;
+		};
+		if (!parse_time_field("audio_start", out.audio_start) || !parse_time_field("audio_end", out.audio_end))
+			return false;
+		if (out.audio_end > 0.0 && out.audio_end <= out.audio_start)
+		{
+			out_error = "invalid_audio_clip_range";
+			return false;
+		}
+
+		if (body.contains("tags") && !body["tags"].is_null())
+		{
+			if (!body["tags"].is_array() || body["tags"].size() > 16)
+			{
+				out_error = "invalid_tags";
+				return false;
+			}
+			for (const auto& t : body["tags"])
+			{
+				if (!t.is_string())
+				{
+					out_error = "invalid_tags";
+					return false;
+				}
+				std::string cleaned = trim_copy_utf8(t.get<std::string>());
+				if (!is_valid_utf8(cleaned) || cleaned.empty() || cleaned.size() > 64)
+				{
+					out_error = "invalid_tags";
+					return false;
+				}
+				if (std::find(out.tags.begin(), out.tags.end(), cleaned) == out.tags.end())
+					out.tags.push_back(std::move(cleaned));
+			}
+		}
+
+		if (!has_non_ws_text(out.stem) && out.image.empty() && out.audio.empty())
+		{
+			out_error = "empty_content";
+			return false;
+		}
+
+		if (out.type == 0)
+		{
+			if (body.contains("option_images") && !body["option_images"].is_null())
+			{
+				const json& imgs = body["option_images"];
+				if (!imgs.is_array() || imgs.size() != 4)
+				{
+					out_error = "invalid_option_images";
+					return false;
+				}
+				for (size_t i = 0; i < 4; ++i)
+				{
+					if (imgs[i].is_null())
+						continue;
+					if (!imgs[i].is_string())
+					{
+						out_error = "invalid_option_images";
+						return false;
+					}
+					const std::string val = imgs[i].get<std::string>();
+					if (val.empty())
+						continue;
+					if (!media::is_valid_media_filename(val) || !media::is_image_extension(val))
+					{
+						out_error = "invalid_option_image_filename";
+						return false;
+					}
+					const std::string canon_opt = media::normalize_media_filename(val);
+					if (!media::media_file_exists(problem_dir, canon_opt))
+					{
+						out_error = "media_file_not_found";
+						return false;
+					}
+					out.option_images[i] = canon_opt;
+				}
+			}
+			const char* opts_key = body.contains("options") ? "options" : (body.contains("lines") ? "lines" : nullptr);
+			if (!opts_key || !body[opts_key].is_array() || body[opts_key].size() != 4)
+			{
+				out_error = "invalid_options";
+				return false;
+			}
+			out.lines.reserve(4);
+			for (size_t i = 0; i < 4; ++i)
+			{
+				if (!body[opts_key][i].is_string())
+				{
+					out_error = "invalid_options";
+					return false;
+				}
+				const std::string val = body[opts_key][i].get<std::string>();
+				if (!is_valid_utf8(val) || val.size() > 4096)
+				{
+					out_error = "invalid_options";
+					return false;
+				}
+				if (!has_non_ws_text(val) && out.option_images[i].empty())
+				{
+					out_error = "empty_option";
+					return false;
+				}
+				out.lines.push_back(val);
+			}
+		}
+		else if (out.type == 2)
+		{
+			const char* info_key = body.contains("info") ? "info" : (body.contains("lines") ? "lines" : nullptr);
+			if (!info_key || !body[info_key].is_array() || body[info_key].size() != 4)
+			{
+				out_error = "invalid_info";
+				return false;
+			}
+			out.lines.reserve(4);
+			for (size_t i = 0; i < 4; ++i)
+			{
+				if (!body[info_key][i].is_string())
+				{
+					out_error = "invalid_info";
+					return false;
+				}
+				const std::string val = body[info_key][i].get<std::string>();
+				if (!is_valid_utf8(val) || val.size() > 4096 || !has_non_ws_text(val))
+				{
+					out_error = "invalid_info";
+					return false;
+				}
+				out.lines.push_back(val);
+			}
+		}
+
+		return true;
+	}
+
+	bool matches_search_query(const ProblemRecord& rec, const std::string& q_lower)
+	{
+		if (q_lower.empty())
+			return true;
+		auto contains_ci = [&](const std::string& s) {
+			return ascii_lower_copy(s).find(q_lower) != std::string::npos;
+		};
+		if (std::to_string(rec.id).find(q_lower) != std::string::npos) return true;
+		if (!rec.uid.empty() && contains_ci(rec.uid)) return true;
+		if (contains_ci(rec.stem) || contains_ci(rec.answer)) return true;
+		if (contains_ci(rec.author) || contains_ci(rec.updated_by) || contains_ci(rec.notes)) return true;
+		for (const auto& line : rec.lines)
+		{
+			if (contains_ci(line)) return true;
+		}
+		for (const auto& tag : rec.tags)
+		{
+			if (contains_ci(tag)) return true;
+		}
+		return false;
+	}
+}
+
+void problem_media_get_handler::set_handler(httplib::Server& svr)
+{
+	svr.Get(R"(/main/problems/media/([^/]+))", [](const httplib::Request& req, httplib::Response& res) {
+		if (!auth::validate_session(get_token(req)))
+		{
+			res.set_header("Cache-Control", "no-store");
+			send_http_response_data(res, make_json_error("unauthorized", 401));
+			return;
+		}
+		if (req.matches.size() < 2)
+		{
+			send_http_response_data(res, make_json_error("invalid_media_filename", 400));
+			return;
+		}
+		const std::string filename = req.matches[1].str();
+		if (!media::is_valid_media_filename(filename))
+		{
+			send_http_response_data(res, make_json_error("invalid_media_filename", 400));
+			return;
+		}
+		const std::filesystem::path full_path = media::resolve_media_path(g_bank_service.paths().problem_dir, filename);
+		std::error_code ec;
+		if (full_path.empty() || !std::filesystem::is_regular_file(full_path, ec) || ec)
+		{
+			send_http_response_data(res, make_json_error("media_not_found", 404));
+			return;
+		}
+		const uint64_t fsize = std::filesystem::file_size(full_path, ec);
+		if (ec)
+		{
+			send_http_response_data(res, make_json_error("media_stat_failed", 500));
+			return;
+		}
+
+		const std::string mime = media::mime_type_for_extension(filename);
+		res.set_header("Accept-Ranges", "bytes");
+		res.set_header("X-Content-Type-Options", "nosniff");
+		res.set_header("Cache-Control", "private, max-age=31536000, immutable");
+		res.set_content_provider(
+			static_cast<size_t>(fsize),
+			mime,
+			[full_path](size_t offset, size_t length, httplib::DataSink& sink) -> bool {
+				std::ifstream in(full_path, std::ios::binary);
+				if (!in.is_open())
+					return false;
+				in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+				if (!in.good())
+					return false;
+				std::vector<char> buf(64u * 1024u);
+				size_t remaining = length;
+				while (remaining > 0)
+				{
+					const size_t to_read = (std::min)(remaining, buf.size());
+					in.read(buf.data(), static_cast<std::streamsize>(to_read));
+					const std::streamsize got = in.gcount();
+					if (got <= 0)
+						return false;
+					if (!sink.write(buf.data(), static_cast<size_t>(got)))
+						return false;
+					remaining -= static_cast<size_t>(got);
+				}
+				return true;
+			});
+	});
+}
+
+void problem_media_upload_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/media/upload";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		if (!req.is_multipart_form_data() || !req.form.has_file("file"))
+		{
+			send_http_response_data(res, make_json_error("missing_file", 400));
+			return;
+		}
+		const auto file = req.form.get_file("file");
+		std::string expected_sha256;
+		if (req.form.has_field("sha256"))
+			expected_sha256 = trim_copy_utf8(req.form.get_field("sha256"));
+
+		const media::MediaStoreResult stored = media::store_media_bytes(
+			g_bank_service.paths().problem_dir,
+			reinterpret_cast<const uint8_t*>(file.content.data()),
+			file.content.size(),
+			file.filename,
+			file.content_type,
+			expected_sha256);
+		if (!stored.ok)
+		{
+			send_http_response_data(res, make_json_error(stored.error, stored.http_status));
+			return;
+		}
+		send_http_response_data(res, make_json_ok(make_media_store_json(stored), 200));
+	});
+}
+
+void problem_media_upload_init_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/media/upload/init";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const std::string filename = json_string_or_empty(body, "filename");
+		const std::string mime = json_string_or_empty(body, "mime_type");
+		const std::string expected_sha256 = json_string_or_empty(body, "sha256");
+		if (!body.contains("size") || !body["size"].is_number_unsigned() || body["size"].is_boolean())
+		{
+			send_http_response_data(res, make_json_error("invalid_size", 400));
+			return;
+		}
+		const uint64_t total_size = body["size"].get<uint64_t>();
+
+		std::string upload_id;
+		size_t chunk_size = 0;
+		size_t total_chunks = 0;
+		std::string err;
+		int status = 400;
+		if (!g_media_upload_manager.init_session(
+			filename, mime, total_size, expected_sha256,
+			upload_id, chunk_size, total_chunks, err, status))
+		{
+			send_http_response_data(res, make_json_error(err, status));
+			return;
+		}
+		send_http_response_data(res, make_json_ok({
+			{ "upload_id", upload_id },
+			{ "chunk_size", chunk_size },
+			{ "total_chunks", total_chunks }
+		}, 200));
+	});
+}
+
+void problem_media_upload_chunk_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/media/upload/chunk";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		const std::string upload_id = req.get_param_value("upload_id");
+		int chunk_index_int = -1;
+		if (!parse_strict_int_param(req.get_param_value("index"), chunk_index_int) || chunk_index_int < 0)
+		{
+			send_http_response_data(res, make_json_error("invalid_chunk_index", 400));
+			return;
+		}
+
+		uint64_t rx_bytes = 0;
+		size_t rx_chunks = 0;
+		size_t total_chunks = 0;
+		std::string err;
+		int status = 400;
+		if (!g_media_upload_manager.write_chunk(
+			upload_id,
+			static_cast<size_t>(chunk_index_int),
+			reinterpret_cast<const uint8_t*>(req.body.data()),
+			req.body.size(),
+			rx_bytes, rx_chunks, total_chunks, err, status))
+		{
+			send_http_response_data(res, make_json_error(err, status));
+			return;
+		}
+		send_http_response_data(res, make_json_ok({
+			{ "upload_id", upload_id },
+			{ "index", chunk_index_int },
+			{ "received_bytes", rx_bytes },
+			{ "received_chunks", rx_chunks },
+			{ "total_chunks", total_chunks }
+		}, 200));
+	});
+}
+
+void problem_media_upload_commit_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/media/upload/commit";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const std::string upload_id = json_string_or_empty(body, "upload_id");
+		const media::MediaStoreResult stored = g_media_upload_manager.commit_session(
+			upload_id, g_bank_service.paths().problem_dir);
+		if (!stored.ok)
+		{
+			send_http_response_data(res, make_json_error(stored.error, stored.http_status));
+			return;
+		}
+		send_http_response_data(res, make_json_ok(make_media_store_json(stored), 200));
+	});
+}
+
+void problem_media_upload_abort_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/media/upload/abort";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const bool aborted = g_media_upload_manager.abort_session(json_string_or_empty(body, "upload_id"));
+		send_http_response_data(res, make_json_ok({ { "aborted", aborted } }, 200));
+	});
+}
+
+void problem_api_list_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/api/list";
+	responder_http::register_json_api_route(address, false);
+	svr.Get(address, [](const httplib::Request& req, httplib::Response& res) {
+		if (!auth::validate_session(get_token(req)))
+		{
+			res.set_header("Cache-Control", "no-store");
+			send_http_response_data(res, make_json_error("unauthorized", 401));
+			return;
+		}
+		res.set_header("Cache-Control", "no-store");
+
+		int filter_type = -1;
+		if (req.has_param("type") && !req.get_param_value("type").empty())
+		{
+			if (!parse_strict_int_param(req.get_param_value("type"), filter_type) || filter_type < 0 || filter_type > 2)
+			{
+				send_http_response_data(res, make_json_error("invalid_type", 400));
+				return;
+			}
+		}
+		int filter_level = -1;
+		if (req.has_param("level") && !req.get_param_value("level").empty())
+		{
+			if (!parse_strict_int_param(req.get_param_value("level"), filter_level) || filter_level < 0 || filter_level > 3)
+			{
+				send_http_response_data(res, make_json_error("invalid_level", 400));
+				return;
+			}
+		}
+		const std::string filter_status = req.get_param_value("status");
+		if (!filter_status.empty() && filter_status != "ready" && filter_status != "draft")
+		{
+			send_http_response_data(res, make_json_error("invalid_status", 400));
+			return;
+		}
+		const std::string filter_has_media = req.get_param_value("has_media");
+		const std::string filter_used = req.get_param_value("used");
+		const std::string filter_author = ascii_lower_copy(trim_copy_utf8(req.get_param_value("author")));
+		const std::string filter_tag = trim_copy_utf8(req.get_param_value("tag"));
+		const std::string q_lower = ascii_lower_copy(trim_copy_utf8(req.get_param_value("q")));
+
+		int page = 1;
+		int page_size = 20;
+		if (req.has_param("page") && !req.get_param_value("page").empty())
+			parse_strict_int_param(req.get_param_value("page"), page);
+		if (req.has_param("page_size") && !req.get_param_value("page_size").empty())
+			parse_strict_int_param(req.get_param_value("page_size"), page_size);
+		if (page < 1) page = 1;
+		if (page_size < 1) page_size = 1;
+		if (page_size > 200) page_size = 200;
+
+		std::vector<std::pair<ProblemRecord, int>> matched;
+		json stats_json = json::array();
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			auto consider = [&](int type, const auto& p, int used) {
+				if (filter_type >= 0 && type != filter_type) return;
+				if (filter_level >= 0 && p.complexity != filter_level) return;
+				const std::string eff_status = effective_problem_status(p.status);
+				if (!filter_status.empty() && eff_status != filter_status) return;
+				if (filter_used == "1" && used == 0) return;
+				if (filter_used == "0" && used != 0) return;
+				const ProblemRecord rec = bank_ops::to_record(type, p);
+				const bool has_m = record_has_media(rec);
+				if (filter_has_media == "1" && !has_m) return;
+				if (filter_has_media == "0" && has_m) return;
+				if (!filter_author.empty())
+				{
+					const bool a_match = ascii_lower_copy(rec.author).find(filter_author) != std::string::npos
+						|| ascii_lower_copy(rec.updated_by).find(filter_author) != std::string::npos;
+					if (!a_match) return;
+				}
+				if (!filter_tag.empty() && std::find(rec.tags.begin(), rec.tags.end(), filter_tag) == rec.tags.end())
+					return;
+				if (!matches_search_query(rec, q_lower)) return;
+				matched.emplace_back(rec, used);
+			};
+
+			for (const auto& [p, u] : pl.choice_problems) consider(0, p, u);
+			for (const auto& [p, u] : pl.completion_problems) consider(1, p, u);
+			for (const auto& [p, u] : pl.info_problems) consider(2, p, u);
+
+			for (const auto& s : bank_ops::collect_bank_stats(pl))
+			{
+				stats_json.push_back({
+					{ "name", s.name },
+					{ "total", s.total },
+					{ "unused", s.unused },
+					{ "draft", s.draft }
+				});
+			}
+		}
+
+		const size_t total = matched.size();
+		const size_t start = (static_cast<size_t>(page - 1) >= total) ? total : static_cast<size_t>(page - 1) * static_cast<size_t>(page_size);
+		const size_t end = (std::min)(total, start + static_cast<size_t>(page_size));
+		json items_json = json::array();
+		for (size_t i = start; i < end; ++i)
+			items_json.push_back(problem_record_to_json(matched[i].first, matched[i].second));
+
+		send_http_response_data(res, make_json_ok({
+			{ "items", items_json },
+			{ "total", total },
+			{ "page", page },
+			{ "page_size", page_size },
+			{ "stats", stats_json }
+		}, 200));
+	});
+}
+
+void problem_api_item_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/api/item";
+	responder_http::register_json_api_route(address, false);
+	svr.Get(address, [](const httplib::Request& req, httplib::Response& res) {
+		if (!auth::validate_session(get_token(req)))
+		{
+			res.set_header("Cache-Control", "no-store");
+			send_http_response_data(res, make_json_error("unauthorized", 401));
+			return;
+		}
+		res.set_header("Cache-Control", "no-store");
+		int type = -1;
+		int id = 0;
+		if (!parse_strict_int_param(req.get_param_value("type"), type) || type < 0 || type > 2
+			|| !parse_strict_int_param(req.get_param_value("id"), id) || id <= 0)
+		{
+			send_http_response_data(res, make_json_error("invalid_target", 400));
+			return;
+		}
+		ProblemRecord rec;
+		int used = 0;
+		bool found = false;
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			found = find_problem_record_unlocked(pl, type, id, rec, used);
+		}
+		if (!found)
+		{
+			send_http_response_data(res, make_json_error("problem_not_found", 404));
+			return;
+		}
+		send_http_response_data(res, make_json_ok(problem_record_to_json(rec, used), 200));
+	});
+}
+
+void problem_api_create_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/api/create";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		if (ProblemBankService::is_review_active())
+		{
+			send_http_response_data(res, make_json_error("review_active", 409));
+			return;
+		}
+		json body = json::parse(req.body, nullptr, false);
+		ProblemRecord draft;
+		std::string err;
+		if (!parse_problem_draft_json(body, false, g_bank_service.paths().problem_dir, draft, err))
+		{
+			send_http_response_data(res, make_json_error(err, 400));
+			return;
+		}
+		if (draft.uid.empty())
+			draft.uid = generate_uuid_v4_lower();
+		if (draft.updated_by.empty())
+			draft.updated_by = draft.author;
+
+		ProblemRecord orig;
+		orig.type = draft.type;
+		orig.id = 0;
+		std::ostringstream log;
+		int new_id = 0;
+		try
+		{
+			new_id = g_bank_service.save_question(draft, orig, pl, pl_unused, log);
+		}
+		catch (const std::exception& e)
+		{
+			const std::string msg = e.what();
+			const int status = (msg.find("维护模式") != std::string::npos) ? 500 : 409;
+			send_http_response_data(res, make_json_error(msg, status, { { "log", log.str() } }));
+			return;
+		}
+		draft.id = new_id;
+		send_http_response_data(res, make_json_ok(problem_record_to_json(draft, 0), 200));
+	});
+}
+
+void problem_api_update_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/api/update";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		if (ProblemBankService::is_review_active())
+		{
+			send_http_response_data(res, make_json_error("review_active", 409));
+			return;
+		}
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const std::string expected_hash = trim_copy_utf8(json_string_or_empty(body, "expected_hash"));
+		if (expected_hash.empty())
+		{
+			send_http_response_data(res, make_json_error("missing_expected_hash", 400));
+			return;
+		}
+
+		ProblemRecord draft;
+		std::string err;
+		if (!parse_problem_draft_json(body, true, g_bank_service.paths().problem_dir, draft, err))
+		{
+			send_http_response_data(res, make_json_error(err, 400));
+			return;
+		}
+
+		ProblemRecord orig_rec;
+		int used = 0;
+		bool found = false;
+		bool bank_ok = true;
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			bank_ok = pl.integrity_ok;
+			found = find_problem_record_unlocked(pl, draft.type, draft.id, orig_rec, used);
+		}
+		if (!bank_ok)
+		{
+			send_http_response_data(res, make_json_error("bank_corrupted", 500));
+			return;
+		}
+		if (!found)
+		{
+			send_http_response_data(res, make_json_error("problem_not_found", 404));
+			return;
+		}
+		if (used != 0)
+		{
+			send_http_response_data(res, make_json_error("problem_in_use", 409));
+			return;
+		}
+		const std::string current_rev_hash = bank_ops::compute_problem_revision_hash(orig_rec);
+		if (current_rev_hash != expected_hash)
+		{
+			send_http_response_data(res, make_json_error("conflict", 409, {
+				{ "current_revision_hash", current_rev_hash }
+			}));
+			return;
+		}
+		if (!orig_rec.uid.empty())
+		{
+			if (!draft.uid.empty() && draft.uid != orig_rec.uid)
+			{
+				send_http_response_data(res, make_json_error("uid_immutable", 400));
+				return;
+			}
+			draft.uid = orig_rec.uid;
+		}
+		else if (draft.uid.empty())
+		{
+			draft.uid = generate_uuid_v4_lower();
+		}
+		if (draft.author.empty() && !orig_rec.author.empty())
+			draft.author = orig_rec.author;
+		draft.meta = orig_rec.meta;
+		draft.meta.status = effective_problem_status(draft.status);
+		draft.meta.media.image = draft.image;
+		draft.meta.media.audio = draft.audio;
+		draft.meta.media.images = (draft.type == 0) ? draft.option_images : std::array<std::string, 4>{};
+		if (draft.meta.pending_media == "image" && (!draft.image.empty() || has_any_option_image(draft.option_images)))
+			draft.meta.pending_media.clear();
+		else if (draft.meta.pending_media == "audio" && !draft.audio.empty())
+			draft.meta.pending_media.clear();
+		if (draft.meta.status == "ready" && !draft.meta.pending_media.empty())
+		{
+			send_http_response_data(res, make_json_error("pending_media_not_ready", 409));
+			return;
+		}
+
+		std::ostringstream log;
+		try
+		{
+			g_bank_service.save_question(draft, orig_rec, pl, pl_unused, log);
+		}
+		catch (const std::exception& e)
+		{
+			send_http_response_data(res, make_json_error(e.what(), 409, { { "log", log.str() } }));
+			return;
+		}
+		send_http_response_data(res, make_json_ok(problem_record_to_json(draft, 0), 200));
+	});
+}
+
+void problem_api_delete_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/api/delete";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		if (ProblemBankService::is_review_active())
+		{
+			send_http_response_data(res, make_json_error("review_active", 409));
+			return;
+		}
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+
+		struct RevTarget
+		{
+			int type = -1;
+			int id = 0;
+			std::string expected_rev_hash;
+		};
+		std::vector<RevTarget> req_targets;
+		auto push_item = [&](const json& it) -> bool {
+			if (!it.is_object()) return false;
+			if (!it.contains("type") || !it["type"].is_number_integer() || it["type"].is_boolean()) return false;
+			if (!it.contains("id") || !it["id"].is_number_integer() || it["id"].is_boolean()) return false;
+			const int type = it["type"].get<int>();
+			const int id = it["id"].get<int>();
+			const std::string hash = trim_copy_utf8(json_string_or_empty(it, "expected_hash"));
+			if (type < 0 || type > 2 || id <= 0 || hash.empty()) return false;
+			req_targets.push_back({ type, id, hash });
+			return true;
+		};
+
+		if (body.contains("items") && body["items"].is_array())
+		{
+			for (const auto& it : body["items"])
+			{
+				if (!push_item(it))
+				{
+					send_http_response_data(res, make_json_error("invalid_delete_target", 400));
+					return;
+				}
+			}
+		}
+		else
+		{
+			if (!push_item(body))
+			{
+				send_http_response_data(res, make_json_error("invalid_delete_target", 400));
+				return;
+			}
+		}
+		if (req_targets.empty())
+		{
+			send_http_response_data(res, make_json_error("no_targets", 400));
+			return;
+		}
+
+		std::string actor_nick;
+		std::string actor_err;
+		if (!parse_string_field_checked(body, "actor", 64, false, actor_nick, actor_err))
+		{
+			send_http_response_data(res, make_json_error(actor_err, 400));
+			return;
+		}
+		const std::string actor = actor_nick.empty()
+			? (std::string("web-api (ip=") + (req.remote_addr.empty() ? "unknown" : req.remote_addr) + ")")
+			: (actor_nick + " (ip=" + (req.remote_addr.empty() ? "unknown" : req.remote_addr) + ")");
+
+		std::ostringstream log;
+		ProblemBankService::OperationResult op_res;
+		json stats_json = json::array();
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			std::vector<ProblemDeleteTarget> resolved_targets;
+			resolved_targets.reserve(req_targets.size());
+			for (const auto& rt : req_targets)
+			{
+				ProblemRecord rec;
+				int used = 0;
+				if (!find_problem_record_unlocked(pl, rt.type, rt.id, rec, used))
+				{
+					send_http_response_data(res, make_json_error("problem_not_found", 404));
+					return;
+				}
+				if (bank_ops::compute_problem_revision_hash(rec) != rt.expected_rev_hash)
+				{
+					send_http_response_data(res, make_json_error("conflict", 409));
+					return;
+				}
+				resolved_targets.push_back({ rt.type, rt.id, bank_ops::compute_problem_content_hash(rec) });
+			}
+			op_res = g_bank_service.delete_problems_unlocked(resolved_targets, actor, pl, pl_unused, log, true);
+			for (const auto& s : bank_ops::collect_bank_stats(pl))
+			{
+				stats_json.push_back({
+					{ "name", s.name },
+					{ "total", s.total },
+					{ "unused", s.unused },
+					{ "draft", s.draft }
+				});
+			}
+		}
+
+		if (!op_res.ok)
+		{
+			const int status = (op_res.title == "禁止执行" || op_res.title == "执行取消") ? 409 : 500;
+			send_http_response_data(res, make_json_error(op_res.summary, status, {
+				{ "title", op_res.title },
+				{ "log", log.str() }
+			}));
+			return;
+		}
+		send_http_response_data(res, make_json_ok({
+			{ "summary", op_res.summary },
+			{ "deleted_count", op_res.before_count - op_res.after_count },
+			{ "before_count", op_res.before_count },
+			{ "after_count", op_res.after_count },
+			{ "stats", stats_json }
+		}, 200));
+	});
+}
+
+namespace
+{
+	bank_pkg::PackageUploadManager g_package_upload_manager;
+}
+
+void problem_package_upload_init_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/package/upload/init";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const std::string filename = json_string_or_empty(body, "filename");
+		const std::string expected_sha256 = json_string_or_empty(body, "sha256");
+		if (!body.contains("size") || !body["size"].is_number_unsigned() || body["size"].is_boolean())
+		{
+			send_http_response_data(res, make_json_error("invalid_size", 400));
+			return;
+		}
+		const uint64_t total_size = body["size"].get<uint64_t>();
+
+		std::string upload_id;
+		size_t chunk_size = 0;
+		size_t total_chunks = 0;
+		std::string err;
+		int status = 400;
+		if (!g_package_upload_manager.init_upload(
+			filename, total_size, expected_sha256,
+			upload_id, chunk_size, total_chunks, err, status))
+		{
+			send_http_response_data(res, make_json_error(err, status));
+			return;
+		}
+		send_http_response_data(res, make_json_ok({
+			{ "upload_id", upload_id },
+			{ "chunk_size", chunk_size },
+			{ "total_chunks", total_chunks }
+		}, 200));
+	});
+}
+
+void problem_package_upload_chunk_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/package/upload/chunk";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		const std::string upload_id = req.get_param_value("upload_id");
+		int chunk_index_int = -1;
+		if (!parse_strict_int_param(req.get_param_value("index"), chunk_index_int) || chunk_index_int < 0)
+		{
+			send_http_response_data(res, make_json_error("invalid_chunk_index", 400));
+			return;
+		}
+		uint64_t rx_bytes = 0;
+		size_t rx_chunks = 0;
+		size_t total_chunks = 0;
+		std::string err;
+		int status = 400;
+		if (!g_package_upload_manager.write_chunk(
+			upload_id,
+			static_cast<size_t>(chunk_index_int),
+			reinterpret_cast<const uint8_t*>(req.body.data()),
+			req.body.size(),
+			rx_bytes, rx_chunks, total_chunks, err, status))
+		{
+			send_http_response_data(res, make_json_error(err, status));
+			return;
+		}
+		send_http_response_data(res, make_json_ok({
+			{ "upload_id", upload_id },
+			{ "index", chunk_index_int },
+			{ "received_bytes", rx_bytes },
+			{ "received_chunks", rx_chunks },
+			{ "total_chunks", total_chunks }
+		}, 200));
+	});
+}
+
+void problem_package_upload_finalize_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/package/upload/finalize";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const std::string upload_id = json_string_or_empty(body, "upload_id");
+		std::string pkg_id;
+		std::filesystem::path zip_path;
+		uint64_t zip_size = 0;
+		std::string sha256;
+		std::string err;
+		int status = 400;
+		if (!g_package_upload_manager.finalize_upload(upload_id, pkg_id, zip_path, zip_size, sha256, err, status))
+		{
+			send_http_response_data(res, make_json_error(err, status));
+			return;
+		}
+
+		problem_list bank_snapshot;
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			bank_snapshot = pl;
+		}
+		bank_pkg::PackageInspectReport report;
+		bank_pkg::inspect_package_zip(zip_path, bank_snapshot, g_bank_service.paths().problem_dir, report);
+		if (!report.ok)
+		{
+			g_package_upload_manager.remove_staged_package(pkg_id);
+			send_http_response_data(res, make_json_error(report.error, report.http_status, {
+				{ "report", bank_pkg::inspect_report_to_json(report) }
+			}));
+			return;
+		}
+		send_http_response_data(res, make_json_ok({
+			{ "package_id", pkg_id },
+			{ "size", zip_size },
+			{ "sha256", sha256 },
+			{ "report", bank_pkg::inspect_report_to_json(report) }
+		}, 200));
+	});
+}
+
+void problem_package_inspect_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/package/inspect";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const std::string pkg_id = json_string_or_empty(body, "package_id");
+		std::filesystem::path zip_path;
+		if (!g_package_upload_manager.get_staged_package(pkg_id, zip_path))
+		{
+			send_http_response_data(res, make_json_error("package_not_found", 404));
+			return;
+		}
+		problem_list bank_snapshot;
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			bank_snapshot = pl;
+		}
+		bank_pkg::PackageInspectReport report;
+		bank_pkg::inspect_package_zip(zip_path, bank_snapshot, g_bank_service.paths().problem_dir, report);
+		if (!report.ok)
+		{
+			send_http_response_data(res, make_json_error(report.error, report.http_status, {
+				{ "report", bank_pkg::inspect_report_to_json(report) }
+			}));
+			return;
+		}
+		send_http_response_data(res, make_json_ok({
+			{ "package_id", pkg_id },
+			{ "report", bank_pkg::inspect_report_to_json(report) }
+		}, 200));
+	});
+}
+
+void problem_package_merge_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/package/merge";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		const std::string pkg_id = json_string_or_empty(body, "package_id");
+		std::filesystem::path zip_path;
+		if (!g_package_upload_manager.get_staged_package(pkg_id, zip_path))
+		{
+			send_http_response_data(res, make_json_error("package_not_found", 404));
+			return;
+		}
+
+		std::map<std::string, std::string> resolutions;
+		if (body.contains("resolutions") && !body["resolutions"].is_null())
+		{
+			if (!body["resolutions"].is_object())
+			{
+				send_http_response_data(res, make_json_error("invalid_resolutions", 400));
+				return;
+			}
+			for (auto it = body["resolutions"].begin(); it != body["resolutions"].end(); ++it)
+			{
+				if (!it.value().is_string())
+				{
+					send_http_response_data(res, make_json_error("invalid_resolutions", 400));
+					return;
+				}
+				resolutions[it.key()] = it.value().get<std::string>();
+			}
+		}
+
+		std::string actor_nick;
+		std::string actor_err;
+		if (!parse_string_field_checked(body, "actor", 64, false, actor_nick, actor_err))
+		{
+			send_http_response_data(res, make_json_error(actor_err, 400));
+			return;
+		}
+		const std::string actor = actor_nick.empty()
+			? (std::string("web-pkg (ip=") + (req.remote_addr.empty() ? "unknown" : req.remote_addr) + ")")
+			: actor_nick;
+
+		std::ostringstream log;
+		bank_pkg::PackageMergeResult mres;
+		json stats_json = json::array();
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			mres = bank_pkg::merge_package_zip(zip_path, resolutions, actor, g_bank_service, pl, pl_unused, log);
+			for (const auto& s : bank_ops::collect_bank_stats(pl))
+			{
+				stats_json.push_back({
+					{ "name", s.name },
+					{ "total", s.total },
+					{ "unused", s.unused },
+					{ "draft", s.draft }
+				});
+			}
+		}
+
+		if (!mres.ok)
+		{
+			send_http_response_data(res, make_json_error(mres.error, mres.http_status, { { "log", log.str() } }));
+			return;
+		}
+		g_package_upload_manager.remove_staged_package(pkg_id);
+		send_http_response_data(res, make_json_ok({
+			{ "summary", mres.summary },
+			{ "added_count", mres.added_count },
+			{ "overwritten_count", mres.overwritten_count },
+			{ "saved_as_new_count", mres.saved_as_new_count },
+			{ "skipped_count", mres.skipped_count },
+			{ "media_imported_count", mres.media_imported_count },
+			{ "media_deduplicated_count", mres.media_deduplicated_count },
+			{ "stats", stats_json },
+			{ "log", log.str() }
+		}, 200));
+	});
+}
+
+void problem_package_abort_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/package/abort";
+	responder_http::register_json_api_route(address);
+	svr.Post(address, [address](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object())
+		{
+			send_http_response_data(res, make_json_error("invalid_json", 400));
+			return;
+		}
+		bool aborted_upload = false;
+		bool removed_pkg = false;
+		if (body.contains("upload_id") && body["upload_id"].is_string())
+			aborted_upload = g_package_upload_manager.abort_upload(body["upload_id"].get<std::string>());
+		if (body.contains("package_id") && body["package_id"].is_string())
+			removed_pkg = g_package_upload_manager.remove_staged_package(body["package_id"].get<std::string>());
+		send_http_response_data(res, make_json_ok({
+			{ "aborted_upload", aborted_upload },
+			{ "removed_package", removed_pkg }
+		}, 200));
+	});
+}
+
+void problem_package_export_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/package/export";
+	responder_http::register_json_api_route(address, false);
+	svr.Get(address, [](const httplib::Request& req, httplib::Response& res) {
+		if (!auth::validate_session(get_token(req)))
+		{
+			res.set_header("Cache-Control", "no-store");
+			send_http_response_data(res, make_json_error("unauthorized", 401));
+			return;
+		}
+		res.set_header("Cache-Control", "no-store");
+
+		bank_pkg::PackageFilter filter;
+		if (req.has_param("type") && !req.get_param_value("type").empty())
+		{
+			int t = -1;
+			if (!parse_strict_int_param(req.get_param_value("type"), t) || t < 0 || t > 2)
+			{
+				send_http_response_data(res, make_json_error("invalid_type", 400));
+				return;
+			}
+			filter.type = t;
+		}
+		if (req.has_param("level") && !req.get_param_value("level").empty())
+		{
+			int lvl = -1;
+			if (!parse_strict_int_param(req.get_param_value("level"), lvl) || lvl < 0 || lvl > 3)
+			{
+				send_http_response_data(res, make_json_error("invalid_level", 400));
+				return;
+			}
+			filter.level = lvl;
+		}
+		filter.status = req.get_param_value("status");
+		if (!filter.status.empty() && filter.status != "ready" && filter.status != "draft")
+		{
+			send_http_response_data(res, make_json_error("invalid_status", 400));
+			return;
+		}
+		filter.has_media = req.get_param_value("has_media");
+		if (!filter.has_media.empty() && filter.has_media != "0" && filter.has_media != "1")
+		{
+			send_http_response_data(res, make_json_error("invalid_has_media", 400));
+			return;
+		}
+		filter.tag = trim_copy_utf8(req.get_param_value("tag"));
+		filter.author = trim_copy_utf8(req.get_param_value("author"));
+		filter.q = trim_copy_utf8(req.get_param_value("q"));
+		filter.exporter = trim_copy_utf8(req.get_param_value("exporter"));
+		filter.notes = trim_copy_utf8(req.get_param_value("notes"));
+		if (!is_valid_utf8(filter.tag) || filter.tag.size() > 64
+			|| !is_valid_utf8(filter.author) || filter.author.size() > 64
+			|| !is_valid_utf8(filter.q) || filter.q.size() > 512
+			|| !is_valid_utf8(filter.exporter) || filter.exporter.size() > 64
+			|| !is_valid_utf8(filter.notes) || filter.notes.size() > 8192)
+		{
+			send_http_response_data(res, make_json_error("invalid_export_param", 400));
+			return;
+		}
+
+		problem_list bank_snapshot;
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			bank_snapshot = pl;
+		}
+
+		const std::string tmp_name = g_bank_service.make_unique_upload_path("export") + ".zip";
+		const std::filesystem::path tmp_zip = utf8_to_fs_path(tmp_name);
+		std::ostringstream log;
+		const bank_pkg::ExportResult eres = bank_pkg::export_bank_package(
+			bank_snapshot, g_bank_service.paths().problem_dir, filter, tmp_zip, log);
+		if (!eres.ok)
+		{
+			DeleteFileW(tmp_zip.c_str());
+			send_http_response_data(res, make_json_error(eres.error, eres.http_status));
+			return;
+		}
+
+		res.set_header("Content-Disposition", "attachment; filename=\"responder-bank.zip\"");
+		res.set_header("X-Content-Type-Options", "nosniff");
+		res.set_header("X-Package-Sha256", eres.sha256);
+		res.set_header("X-Package-Questions", std::to_string(eres.question_count));
+		res.set_header("X-Package-Media", std::to_string(eres.media_count));
+		res.set_content_provider(
+			static_cast<size_t>(eres.zip_size),
+			"application/zip",
+			[tmp_zip](size_t offset, size_t length, httplib::DataSink& sink) -> bool {
+				std::ifstream in(tmp_zip, std::ios::binary);
+				if (!in.is_open())
+					return false;
+				in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+				if (!in.good())
+					return false;
+				std::vector<char> buf(64u * 1024u);
+				size_t remaining = length;
+				while (remaining > 0)
+				{
+					const size_t to_read = (std::min)(remaining, buf.size());
+					in.read(buf.data(), static_cast<std::streamsize>(to_read));
+					const std::streamsize got = in.gcount();
+					if (got <= 0)
+						return false;
+					if (!sink.write(buf.data(), static_cast<size_t>(got)))
+						return false;
+					remaining -= static_cast<size_t>(got);
+				}
+				return true;
+			},
+			[tmp_zip](bool) {
+				DeleteFileW(tmp_zip.c_str());
+			});
+	});
+}
+
+void problem_media_gc_handler::set_handler(httplib::Server& svr)
+{
+	const std::string address = "/main/problems/media/gc";
+	responder_http::register_json_api_route(address);
+
+	auto report_to_json = [](const MediaGcReport& r) {
+		json cands = json::array();
+		for (const auto& c : r.candidates)
+			cands.push_back({ { "filename", c.filename }, { "size", c.size } });
+		return json{
+			{ "scanned_files", r.scanned_files },
+			{ "referenced_count", r.referenced_count },
+			{ "skipped_recent_count", r.skipped_recent_count },
+			{ "deleted_count", r.deleted_count },
+			{ "reclaimable_bytes", r.reclaimable_bytes },
+			{ "reclaimed_bytes", r.reclaimed_bytes },
+			{ "candidates", std::move(cands) },
+			{ "warnings", r.warnings }
+		};
+	};
+
+	svr.Get(address, [report_to_json](const httplib::Request& req, httplib::Response& res) {
+		if (!auth::validate_session(get_token(req)))
+		{
+			res.set_header("Cache-Control", "no-store");
+			send_http_response_data(res, make_json_error("unauthorized", 401));
+			return;
+		}
+		res.set_header("Cache-Control", "no-store");
+		g_media_upload_manager.cleanup_expired_sessions();
+		g_package_upload_manager.cleanup_expired();
+		const size_t active_uploads = g_media_upload_manager.active_session_count()
+			+ g_package_upload_manager.active_upload_count()
+			+ g_package_upload_manager.staged_package_count();
+		MediaGcReport rep;
+		std::ostringstream log;
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			g_bank_service.run_media_gc_unlocked(true, 3600, active_uploads, pl, rep, log);
+		}
+		if (!rep.ok)
+		{
+			send_http_response_data(res, make_json_error(rep.error, rep.http_status, report_to_json(rep)));
+			return;
+		}
+		send_http_response_data(res, make_json_ok(report_to_json(rep), 200));
+	});
+
+	svr.Post(address, [address, report_to_json](const httplib::Request& req, httplib::Response& res) {
+		if (!require_json_api_auth_post(req, res, address.c_str()))
+			return;
+		json body = json::parse(req.body, nullptr, false);
+		if (!body.is_object() || !json_bool_or(body, "confirmed", false))
+		{
+			send_http_response_data(res, make_json_error("confirmation_required", 400));
+			return;
+		}
+		g_media_upload_manager.cleanup_expired_sessions();
+		g_package_upload_manager.cleanup_expired();
+		const size_t active_uploads = g_media_upload_manager.active_session_count()
+			+ g_package_upload_manager.active_upload_count()
+			+ g_package_upload_manager.staged_package_count();
+		MediaGcReport rep;
+		std::ostringstream log;
+		{
+			std::lock_guard<std::mutex> lock(problem_bank_mutex);
+			g_bank_service.run_media_gc_unlocked(false, 3600, active_uploads, pl, rep, log);
+		}
+		if (!log.str().empty())
+			std::cout << log.str();
+		if (!rep.ok)
+		{
+			send_http_response_data(res, make_json_error(rep.error, rep.http_status, report_to_json(rep)));
+			return;
+		}
+		send_http_response_data(res, make_json_ok(report_to_json(rep), 200));
+	});
 }

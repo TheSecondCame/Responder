@@ -235,11 +235,23 @@
     function shouldIgnoreKeyEvent(evt) {
         if (!evt) return false;
         if (evt.ctrlKey || evt.altKey || evt.metaKey) return true;
+        if (RD.ui && typeof RD.ui.isMediaLightboxOpen === 'function' && RD.ui.isMediaLightboxOpen()) {
+            return true;
+        }
         var doc = global.document;
         var target = evt.target || (doc && doc.activeElement) || null;
+        var keynumForIgnore = evt ? (evt.keyCode || evt.which || 0) : 0;
+        var isTeamBuzzerKey = (keynumForIgnore > 0 && findTeamByKeyCode(keynumForIgnore) > 0);
         if (target && target.tagName) {
             var tag = String(target.tagName).toUpperCase();
-            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+            var inAudioBar = (typeof target.closest === 'function' && !!target.closest('.quiz-audio-bar'));
+            var isAudioSeekRange = (tag === 'INPUT' && inAudioBar && String(target.type || '').toLowerCase() === 'range');
+            if ((tag === 'INPUT' && !(isAudioSeekRange && isTeamBuzzerKey)) || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'AUDIO' || target.isContentEditable) {
+                return true;
+            }
+        }
+        if (target && typeof target.closest === 'function' && target.closest('.quiz-audio-bar')) {
+            if (!isTeamBuzzerKey) {
                 return true;
             }
         }
@@ -262,8 +274,14 @@
         var teams = global.Teams || [];
         var scores = global.scores || [];
         var evt = e || global.event;
-        if (shouldIgnoreKeyEvent(evt)) return;
         var keynum = evt ? (evt.keyCode || evt.which || 0) : 0;
+        if (RD.ui && typeof RD.ui.isMediaLightboxOpen === 'function' && RD.ui.isMediaLightboxOpen()) {
+            if (keynum === 27 || (evt && evt.key === 'Escape')) {
+                RD.ui.closeMediaLightbox();
+            }
+            return;
+        }
+        if (shouldIgnoreKeyEvent(evt)) return;
 
         if (state.IsEarlyResponderWarning == 1 && state.IsAutoScoring == 1
             && state.IsResponderFlowRunning == 1 && state.EarlyResponding == 1) {
@@ -708,8 +726,25 @@
         opts = opts || {};
 
         var area = doc.getElementById('dymproblemarea');
+        if (RD.ui && typeof RD.ui.closeMediaLightbox === 'function') {
+            RD.ui.closeMediaLightbox();
+        }
+        if (RD.ui && typeof RD.ui.stopStemAudio === 'function') {
+            RD.ui.stopStemAudio({ clearSrc: true });
+        }
         area.style.display = "none";
         area.innerHTML = html;
+        if (!area.__rdMediaZoomBound && typeof area.addEventListener === 'function') {
+            area.__rdMediaZoomBound = true;
+            area.addEventListener('click', function (ev) {
+                var target = ev && ev.target;
+                if (!target) return;
+                var cls = String(target.className || '');
+                if (cls.indexOf('js-media-zoom') >= 0 && target.src && RD.ui && typeof RD.ui.openMediaLightbox === 'function') {
+                    RD.ui.openMediaLightbox(target.src, target.alt || '放大图片');
+                }
+            });
+        }
 
         var meta = doc.getElementById('problemMeta');
         if (meta) {
@@ -777,6 +812,10 @@
         area.style.display = "block";
         doc.getElementById('waitingarea').style.display = "none";
         doc.getElementById('problemarea').style.display = "block";
+
+        if (RD.ui && typeof RD.ui.initStemAudioForProblem === 'function') {
+            RD.ui.initStemAudioForProblem({ autoPlay: !!opts.autoPlay && !showAnswer });
+        }
     }
 
     function completeDrawnProblemPresentation(res, type, flowOptions) {
@@ -807,7 +846,8 @@
             problemNumber: state.ProblemID + 1,
             infoId: 0,
             showAnswer: false,
-            discarded: false
+            discarded: false,
+            autoPlay: true
         });
 
         if (state.IsAutoScoring == 1) {
@@ -908,7 +948,8 @@
                         problemNumber: Math.max(1, state.ProblemID),
                         infoId: 0,
                         showAnswer: false,
-                        discarded: false
+                        discarded: false,
+                        autoPlay: false
                     });
                     state.isConfirmPending = false;
                     startAutoNextInfoForCurrentProblem({ skipSync: true });
@@ -918,7 +959,8 @@
                         problemNumber: Math.max(1, state.ProblemID),
                         infoId: state.InfoID,
                         showAnswer: state.IsShowAnswer == 1,
-                        discarded: state.IsDiscarded == 1
+                        discarded: state.IsDiscarded == 1,
+                        autoPlay: false
                     });
                 }
                 RD.ui.notifySuccess("已重新显示上一题（未消耗新题）");
@@ -1197,6 +1239,9 @@
         }
 
         stopAutoNextInfoTimer();
+        if (RD.ui && typeof RD.ui.stopStemAudio === 'function') {
+            RD.ui.stopStemAudio();
+        }
         if ((state.CurrentProblemType >= 0 ? state.CurrentProblemType : state.DefaultType) == 2) {
             while (state.InfoID < 4) {
                 ShowNextInfo({ skipSync: true });

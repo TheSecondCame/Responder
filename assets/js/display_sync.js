@@ -202,7 +202,8 @@
                 problemNumber: state.ProblemID,
                 infoId: state.InfoID,
                 showAnswer: state.IsShowAnswer == 1,
-                discarded: state.IsDiscarded == 1
+                discarded: state.IsDiscarded == 1,
+                autoPlay: false
             });
 
             if (s.confirm_pending && state.IsAutoScoring == 1 && state.SelectedTeam > 0 && state.SelectedTeam <= teams.length && state.IsDiscarded == 0) {
@@ -395,6 +396,9 @@
             RD.flow.abortInFlightDrawRequests();
         }
 
+        if (RD.ui && typeof RD.ui.stopStemAudio === 'function') {
+            RD.ui.stopStemAudio();
+        }
         function sendEndRequest() {
             global.$.ajax({
                 type: 'post',
@@ -481,6 +485,7 @@
     function sendUnloadBeacon() {
         var state = RD.state.DisplayState;
         if (!state.hasRestoredSession || state.isRestoringSession || state.isEndingCompetition
+            || state.isReadOnlyPaused || state.hasAuthRedirected
             || !global.navigator || !global.navigator.sendBeacon) {
             return;
         }

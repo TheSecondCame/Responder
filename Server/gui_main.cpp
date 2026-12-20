@@ -27,6 +27,7 @@
 
 #include "responder_problem.h"
 #include "problem_bank_service.h"
+#include "bank_package.h"
 #include "problem_upload.h"
 #include "responder_pages.h"
 #include "functions.h"
@@ -71,6 +72,9 @@ namespace
 	HWND g_btn_backup = nullptr;
 	HWND g_btn_restore = nullptr;
 	HWND g_btn_ai_review = nullptr;
+	HWND g_btn_import_zip = nullptr;
+	HWND g_btn_export_zip = nullptr;
+	HWND g_btn_open_web_editor = nullptr;
 	HWND g_btn_browser = nullptr;
 
 	std::thread g_op_thread;
@@ -81,6 +85,14 @@ namespace
 	bool g_ai_enabled = false;
 	std::mutex g_gui_review_mutex;
 	std::optional<review::ProblemReviewReport> g_gui_review_report;
+	struct ZipInspectResult
+	{
+		std::string file;
+		bank_pkg::PackageInspectReport report;
+	};
+	constexpr int kOpInspectZip = 9001;
+	std::mutex g_zip_inspect_mutex;
+	std::optional<ZipInspectResult> g_zip_inspect_result;
 	std::atomic<bool> g_stopping{ false };
 	std::atomic<bool> g_starting{ false };
 	std::string g_last_shown_pin;
@@ -181,12 +193,12 @@ namespace
 		RECT lrc{};
 		GetClientRect(list, &lrc);
 		if (lrc.right <= 0) return;
-		int avail = (std::max)(S(280), static_cast<int>(lrc.right));
-		int c0 = S(50), c1 = S(72), c3 = S(50), c4 = S(66);
-		int c2 = (std::max)(S(100), avail - c0 - c1 - c3 - c4);
-		c4 = (std::max)(c4, avail - c0 - c1 - c2 - c3);
-		const int widths[] = { c0, c1, c2, c3, c4 };
-		for (int i = 0; i < 5; ++i) ListView_SetColumnWidth(list, i, widths[i]);
+		int avail = (std::max)(S(320), static_cast<int>(lrc.right));
+		int c0 = S(46), c1 = S(62), c3 = S(44), c4 = S(58), c5 = S(72);
+		int c2 = (std::max)(S(100), avail - c0 - c1 - c3 - c4 - c5);
+		c5 = (std::max)(c5, avail - c0 - c1 - c2 - c3 - c4);
+		const int widths[] = { c0, c1, c2, c3, c4, c5 };
+		for (int i = 0; i < 6; ++i) ListView_SetColumnWidth(list, i, widths[i]);
 	}
 
 	void FitMatchColumns(HWND list)
@@ -219,7 +231,9 @@ namespace
 			selectType = visibleQuestions[static_cast<size_t>(selected)].type;
 			selectId = visibleQuestions[static_cast<size_t>(selected)].id;
 		}
-		int used = 0, excluded = 0;
+		int used = 0;
+		int draftCount = 0;
+		int mediaCount = 0;
 		bool bankHealthy = true;
 		bool redraw = IsWindowVisible(list) != FALSE;
 		if (redraw) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
@@ -231,10 +245,23 @@ namespace
 			for (const auto& [p, flag] : items)
 			{
 				auto id = std::to_wstring(p.id);
-				auto stem = ToWide(p.content);
-				if (!p.meta.media.empty()) stem = L"[媒体] " + stem;
 				auto question = bank_ops::to_record(type, p);
-				if (!query.empty() && id != query && !contains(stem) && !contains(ToWide(p.answer))
+				bool hasImg = !question.image.empty();
+				if (!hasImg && type == 0)
+				{
+					for (const auto& oi : question.option_images)
+						if (!oi.empty()) { hasImg = true; break; }
+				}
+				bool hasAud = !question.audio.empty();
+				std::wstring mediaPrefix;
+				if (hasImg) mediaPrefix += L"[图]";
+				if (hasAud) mediaPrefix += L"[音]";
+				if (!mediaPrefix.empty()) mediaPrefix += L" ";
+				std::wstring rawStem = ToWide(p.content);
+				std::wstring stem = mediaPrefix + (rawStem.empty() && (hasImg || hasAud) ? L"（纯媒体题干）" : rawStem);
+				std::wstring author = ToWide(p.author);
+				if (!query.empty() && id != query && !contains(rawStem) && !contains(ToWide(p.answer))
+					&& !contains(author) && !contains(ToWide(p.uid))
 					&& std::none_of(question.lines.begin(), question.lines.end(),
 						[&](const auto& line) { return contains(ToWide(line)); }))
 					continue;
@@ -244,13 +271,18 @@ namespace
 				item.iItem = static_cast<int>(visibleQuestions.size());
 				int row = ListView_InsertItem(list, &item);
 				auto level = std::to_wstring(p.complexity);
+				const bool isDraft = (effective_problem_status(p.status) == "draft");
+				const bool pendingMedia = !p.meta.pending_media.empty();
+				const wchar_t* statusText = flag ? L"已用" : (pendingMedia ? L"待配媒体" : (isDraft ? L"草稿" : L"未用"));
 				ListView_SetItemText(list, row, 1, const_cast<wchar_t*>(typeNames[type]));
 				ListView_SetItemText(list, row, 2, stem.data());
 				ListView_SetItemText(list, row, 3, level.data());
-				ListView_SetItemText(list, row, 4, const_cast<wchar_t*>(flag ? L"已用" : p.meta.drawable() ? L"未用" : L"不可抽"));
+				ListView_SetItemText(list, row, 4, const_cast<wchar_t*>(statusText));
+				ListView_SetItemText(list, row, 5, author.data());
 				visibleQuestions.push_back(std::move(question));
 				if (flag) ++used;
-				else if (!p.meta.drawable()) ++excluded;
+				if (isDraft) ++draftCount;
+				if (hasImg || hasAud) ++mediaCount;
 				if (type == selectType && p.id == selectId)
 				{
 					ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -281,8 +313,12 @@ namespace
 			SetText(g_stats, L"没有匹配的题目，请更换关键词或题型。");
 			return;
 		}
+		const size_t readyUnused = (visibleQuestions.size() >= static_cast<size_t>(used + draftCount))
+			? (visibleQuestions.size() - static_cast<size_t>(used + draftCount)) : 0;
 		SetText(g_stats, (query.empty() ? L"共 " : L"找到 ") + std::to_wstring(visibleQuestions.size()) + L" 题    ·    未用 "
-			+ std::to_wstring(visibleQuestions.size() - static_cast<size_t>(used + excluded)) + L"    ·    不可抽 " + std::to_wstring(excluded) + L"    ·    已用 " + std::to_wstring(used));
+			+ std::to_wstring(readyUnused) + L"    ·    已用 " + std::to_wstring(used)
+			+ L"    ·    草稿 " + std::to_wstring(draftCount)
+			+ L"    ·    含媒体 " + std::to_wstring(mediaCount));
 	}
 
 	void OpenQuestion(HWND hwnd, bool adding)
@@ -370,6 +406,12 @@ namespace
 		EnableWindow(g_btn_restore, enabled);
 		if (g_btn_ai_review)
 			EnableWindow(g_btn_ai_review, enabled && g_ai_enabled);
+		if (g_btn_import_zip)
+			EnableWindow(g_btn_import_zip, enabled);
+		if (g_btn_export_zip)
+			EnableWindow(g_btn_export_zip, enabled);
+		if (g_btn_open_web_editor)
+			EnableWindow(g_btn_open_web_editor, enabled);
 		HWND hwnd = GetParent(g_btn_backup);
 		EnableWindow(GetDlgItem(hwnd, BankAdd), enabled);
 		EnableWindow(GetDlgItem(hwnd, BankFilter), enabled);
@@ -392,6 +434,39 @@ namespace
 		ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
 
 		if (!GetOpenFileNameW(&ofn))
+			return "";
+		return ToUtf8(buf);
+	}
+
+	std::string PickZipFileOpen(HWND owner)
+	{
+		wchar_t buf[MAX_PATH] = { 0 };
+		OPENFILENAMEW ofn = { 0 };
+		ofn.lStructSize = sizeof(ofn);
+		ofn.hwndOwner = owner;
+		ofn.lpstrFile = buf;
+		ofn.nMaxFile = MAX_PATH;
+		ofn.lpstrFilter = L"Responder 题库包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0";
+		ofn.nFilterIndex = 1;
+		ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+		if (!GetOpenFileNameW(&ofn))
+			return "";
+		return ToUtf8(buf);
+	}
+
+	std::string PickZipFileSave(HWND owner)
+	{
+		wchar_t buf[MAX_PATH] = L"responder-bank.zip";
+		OPENFILENAMEW ofn = { 0 };
+		ofn.lStructSize = sizeof(ofn);
+		ofn.hwndOwner = owner;
+		ofn.lpstrFile = buf;
+		ofn.nMaxFile = MAX_PATH;
+		ofn.lpstrDefExt = L"zip";
+		ofn.lpstrFilter = L"Responder 题库包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0";
+		ofn.nFilterIndex = 1;
+		ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+		if (!GetSaveFileNameW(&ofn))
 			return "";
 		return ToUtf8(buf);
 	}
@@ -425,9 +500,10 @@ namespace
 		struct StagedCleanup
 		{
 			std::string* path = nullptr;
+			bool should_delete = false;
 			~StagedCleanup()
 			{
-				if (path && !path->empty())
+				if (should_delete && path && !path->empty())
 				{
 					std::error_code ec;
 					const std::filesystem::path p(ToWide(*path));
@@ -435,7 +511,42 @@ namespace
 						std::cout << "警告：无法删除题库暂存文件 " << *path << std::endl;
 				}
 			}
-		} cleanup{ &staged_upload_file };
+		} cleanup{ &staged_upload_file, op == IDC_BTN_CONVERT || op == IDC_BTN_MERGE };
+
+		if (op == kOpInspectZip)
+		{
+			bank_pkg::PackageInspectReport rep;
+			try
+			{
+				problem_list bank_snapshot;
+				{
+					std::lock_guard<std::mutex> bank_lock(problem_bank_mutex);
+					bank_snapshot = pl;
+				}
+				bank_pkg::inspect_package_zip(
+					std::filesystem::path(ToWide(staged_upload_file)),
+					bank_snapshot,
+					g_bank_service.paths().problem_dir,
+					rep);
+			}
+			catch (const std::exception& e)
+			{
+				rep.ok = false;
+				rep.can_merge = false;
+				rep.error = e.what();
+			}
+			catch (...)
+			{
+				rep.ok = false;
+				rep.can_merge = false;
+				rep.error = "预校验发生未知异常";
+			}
+			{
+				std::lock_guard<std::mutex> lk(g_zip_inspect_mutex);
+				g_zip_inspect_result = ZipInspectResult{ staged_upload_file, std::move(rep) };
+			}
+			return;
+		}
 
 		if (op == IDC_BTN_AI_REVIEW)
 		{
@@ -481,6 +592,26 @@ namespace
 				res = g_bank_service.run_merge_unlocked(staged_upload_file, pl, pl_unused, std::cout);
 			else if (op == IDC_BTN_RESTORE)
 				res = g_bank_service.run_restore_unlocked(pl, pl_unused, std::cout);
+			else if (op == IDC_BTN_IMPORT_ZIP)
+			{
+				const std::map<std::string, std::string> keep_all;
+				bank_pkg::PackageMergeResult mres = bank_pkg::merge_package_zip(
+					std::filesystem::path(ToWide(staged_upload_file)), keep_all, "desktop", g_bank_service, pl, pl_unused, std::cout);
+				res.ok = mres.ok;
+				res.summary = mres.ok ? mres.summary : ("导入 .zip 失败：" + mres.error);
+			}
+			else if (op == IDC_BTN_EXPORT_ZIP)
+			{
+				bank_pkg::PackageFilter filter;
+				filter.exporter = "desktop";
+				bank_pkg::ExportResult eres = bank_pkg::export_bank_package(
+					pl, g_bank_service.paths().problem_dir, filter, std::filesystem::path(ToWide(staged_upload_file)), std::cout);
+				res.ok = eres.ok;
+				if (eres.ok)
+					res.summary = "已导出题库包：" + std::to_string(eres.question_count) + " 题、" + std::to_string(eres.media_count) + " 个媒体。";
+				else
+					res.summary = "导出 .zip 失败：" + eres.error;
+			}
 
 			if (!res.ok)
 				std::cout << res.summary << std::endl;
@@ -814,14 +945,18 @@ namespace
 		place(IDC_BTN_AI_REVIEW, rightEdge - 320, 90, 104, 34, problems && g_ai_enabled);
 		place(BankEdit, rightEdge - 208, 90, 96, 34, problems);
 		place(BankAdd, rightEdge - 104, 90, 104, 34, problems);
-		g_box_bank_list = { S(x), S(180), S(x + inner), S(180 + (std::max)(46, h - 338)) };
-		place(BankList, x + 3, 183, (std::max)(60, inner - 6), (std::max)(40, h - 344), problems);
+		g_box_bank_list = { S(x), S(180), S(x + inner), S(180 + (std::max)(46, h - 380)) };
+		place(BankList, x + 3, 183, (std::max)(60, inner - 6), (std::max)(40, h - 386), problems);
 		if (problems) FitBankColumns(GetDlgItem(hwnd, BankList));
-		place(IDC_STATS, x, h - 150, inner, 24, problems);
+		place(IDC_STATS, x, h - 192, inner, 24, problems);
 		const int gap = 8;
 		const int btnW = (std::max)(60, (inner - gap * 4) / 5);
 		for (int i = 0; i < 5; ++i)
-			place(IDC_BTN_CONVERT + i, x + i * (btnW + gap), h - 114, (i == 4) ? (inner - 4 * (btnW + gap)) : btnW, 34, problems);
+			place(IDC_BTN_CONVERT + i, x + i * (btnW + gap), h - 156, (i == 4) ? (inner - 4 * (btnW + gap)) : btnW, 34, problems);
+		const int zbtnW = (std::max)(80, (inner - gap * 2) / 3);
+		place(IDC_BTN_IMPORT_ZIP, x, h - 114, zbtnW, 34, problems);
+		place(IDC_BTN_EXPORT_ZIP, x + zbtnW + gap, h - 114, zbtnW, 34, problems);
+		place(IDC_BTN_OPEN_WEB_EDITOR, x + 2 * (zbtnW + gap), h - 114, inner - 2 * (zbtnW + gap), 34, problems);
 		place(IDC_STATIC_PB2, x, h - 71, inner, 38, problems);
 
 		// 日志卡片
@@ -863,7 +998,8 @@ namespace
 		static const int uiIds[]    = { NavService, NavProblems, NavMatches, NavSettings, MatchOpen, MatchRefresh,
 			MatchList, AutoScroll, IDC_STATIC_URL1, IDC_STATIC_URL2, IDC_STATIC_PIN, IDC_BTN_START, IDC_BTN_STOP,
 			IDC_BTN_BROWSER, BankSearchLabel, BankSearch, BankFilter, IDC_BTN_AI_REVIEW, BankEdit, BankAdd, BankList,
-			IDC_BTN_CONVERT, IDC_BTN_MERGE, IDC_BTN_DEDUP, IDC_BTN_BACKUP, IDC_BTN_RESTORE };
+			IDC_BTN_CONVERT, IDC_BTN_MERGE, IDC_BTN_DEDUP, IDC_BTN_BACKUP, IDC_BTN_RESTORE,
+			IDC_BTN_IMPORT_ZIP, IDC_BTN_EXPORT_ZIP, IDC_BTN_OPEN_WEB_EDITOR };
 		static const int monoIds[]  = { IDC_URL_LOCAL, IDC_URL_LAN, IDC_LOG };
 		static const int statIds[]  = { IDC_STATS };
 		static const int pinIds[]   = { IDC_LOGIN_PIN };
@@ -1038,8 +1174,8 @@ namespace
 			ListView_SetTextBkColor(bank, theme::CARD);
 			ListView_SetTextColor(bank, theme::TEXT);
 			SetWindowSubclass(bank, ListHeaderSubclass, 1, 0);
-			const wchar_t* bankColumns[] = { L"题号", L"题型", L"题干", L"难度", L"状态" };
-			for (int i = 0; i < 5; ++i)
+			const wchar_t* bankColumns[] = { L"题号", L"题型", L"题干", L"难度", L"状态", L"署名" };
+			for (int i = 0; i < 6; ++i)
 			{
 				LVCOLUMNW col{};
 				col.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -1057,6 +1193,9 @@ namespace
 			g_btn_dedup = Mk(hwnd, L"BUTTON", L"去除重复题", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_DEDUP, fonts.ui);
 			g_btn_backup = Mk(hwnd, L"BUTTON", L"立即备份", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_BACKUP, fonts.ui);
 			g_btn_restore = Mk(hwnd, L"BUTTON", L"从备份恢复", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_RESTORE, fonts.ui);
+			g_btn_import_zip = Mk(hwnd, L"BUTTON", L"导入 .zip…", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_IMPORT_ZIP, fonts.ui);
+			g_btn_export_zip = Mk(hwnd, L"BUTTON", L"导出 .zip…", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_EXPORT_ZIP, fonts.ui);
+			g_btn_open_web_editor = Mk(hwnd, L"BUTTON", L"在浏览器编辑器中打开", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_OPEN_WEB_EDITOR, fonts.ui);
 			g_btn_ai_review = Mk(hwnd, L"BUTTON", L"AI 审查", BS_OWNERDRAW, 0, 0, 0, 0, IDC_BTN_AI_REVIEW, fonts.ui);
 			g_ai_enabled = ai::load_ai_config("data/ai.json").enabled;
 
@@ -1326,11 +1465,72 @@ namespace
 				return 0;
 			case MatchOpen:
 			case IDC_BTN_BROWSER:
+			case IDC_BTN_OPEN_WEB_EDITOR:
 			{
 				if (HIWORD(wp) != BN_CLICKED) return 0;
+				if (id == IDC_BTN_OPEN_WEB_EDITOR && !server_core::is_running())
+				{
+					MessageBoxW(hwnd, L"请先在「服务管理」中点击「上线」启动本地服务，再打开浏览器题库编辑器。", L"提示", MB_ICONINFORMATION);
+					return 0;
+				}
 				std::wstring url = L"http://127.0.0.1:" + std::to_wstring(server_core::port());
 				if (id == MatchOpen) url += L"/main";
+				else if (id == IDC_BTN_OPEN_WEB_EDITOR) url += L"/main/problems";
 				ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+				return 0;
+			}
+			case IDC_BTN_IMPORT_ZIP:
+			{
+				if (HIWORD(wp) != BN_CLICKED || g_op_running || g_close_pending) return 0;
+				if (review::is_process_review_running())
+				{
+					MessageBoxW(hwnd, L"AI 审查正在运行，请等待完成后再导入 .zip。", L"提示", MB_ICONWARNING);
+					return 0;
+				}
+				std::string file = PickZipFileOpen(hwnd);
+				if (file.empty()) return 0;
+				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
+				if (review::is_process_review_running())
+				{
+					MessageBoxW(hwnd, L"AI 审查正在运行，请等待完成后再导入 .zip。", L"提示", MB_ICONWARNING);
+					return 0;
+				}
+				if (g_op_thread.joinable()) g_op_thread.join();
+				g_op_running = true;
+				SetOperationButtonsEnabled(FALSE);
+				AppendLog(L"正在预校验题库包：" + ToWide(file));
+				try
+				{
+					g_op_thread = std::thread(RunProblemOperation, kOpInspectZip, hwnd, std::move(file));
+				}
+				catch (const std::exception& e)
+				{
+					g_op_running = false;
+					SetOperationButtonsEnabled(TRUE);
+					AppendLog(L"启动预校验线程失败：" + ToWide(e.what()));
+				}
+				return 0;
+			}
+			case IDC_BTN_EXPORT_ZIP:
+			{
+				if (HIWORD(wp) != BN_CLICKED || g_op_running || g_close_pending) return 0;
+				std::string outPath = PickZipFileSave(hwnd);
+				if (outPath.empty()) return 0;
+				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
+				if (g_op_thread.joinable()) g_op_thread.join();
+				g_op_running = true;
+				SetOperationButtonsEnabled(FALSE);
+				AppendLog(L"正在导出题库包：" + ToWide(outPath));
+				try
+				{
+					g_op_thread = std::thread(RunProblemOperation, IDC_BTN_EXPORT_ZIP, hwnd, std::move(outPath));
+				}
+				catch (const std::exception& e)
+				{
+					g_op_running = false;
+					SetOperationButtonsEnabled(TRUE);
+					AppendLog(L"启动导出线程失败：" + ToWide(e.what()));
+				}
 				return 0;
 			}
 			case IDC_BTN_CONVERT:
@@ -1351,7 +1551,12 @@ namespace
 					MessageBoxW(hwnd, L"无法复制题库文件。请选择可读取的源文件，并确保磁盘可写。", L"错误", MB_ICONERROR);
 					return 0;
 				}
-				if (g_op_running || g_close_pending || !IsWindow(hwnd)) return 0;
+				if (g_op_running || g_close_pending || !IsWindow(hwnd))
+				{
+					std::error_code rmEc;
+					std::filesystem::remove(std::filesystem::path(ToWide(staged_file)), rmEc);
+					return 0;
+				}
 				if (g_op_thread.joinable()) g_op_thread.join();
 				g_op_running = true;
 				SetOperationButtonsEnabled(FALSE);
@@ -1362,6 +1567,8 @@ namespace
 				}
 				catch (const std::exception& e)
 				{
+					std::error_code rmEc;
+					std::filesystem::remove(std::filesystem::path(ToWide(staged_file)), rmEc);
 					g_op_running = false;
 					SetOperationButtonsEnabled(TRUE);
 					AppendLog(L"启动题库操作线程失败：" + ToWide(e.what()));
@@ -1533,7 +1740,60 @@ namespace
 					SetOperationButtonsEnabled(TRUE);
 					if (currentPage == NavProblems) RefreshBank(hwnd);
 				}
-				if (static_cast<int>(wp) == IDC_BTN_AI_REVIEW)
+				if (static_cast<int>(wp) == kOpInspectZip)
+				{
+					std::optional<ZipInspectResult> inspectRes;
+					{
+						std::lock_guard<std::mutex> lk(g_zip_inspect_mutex);
+						inspectRes = std::move(g_zip_inspect_result);
+						g_zip_inspect_result.reset();
+					}
+					if (inspectRes.has_value())
+					{
+						const auto& rep = inspectRes->report;
+						if (!rep.ok || !rep.can_merge)
+						{
+							std::wstring errMsg = L"题库包校验未通过：" + ToWide(rep.error.empty() ? "存在缺失/损坏媒体、无效题目或重复 UID" : rep.error);
+							MessageBoxW(hwnd, errMsg.c_str(), L"导入 .zip", MB_ICONERROR);
+						}
+						else
+						{
+							std::wstring prompt = L"预检通过：\n\n"
+								L"· 包内题数：" + std::to_wstring(rep.question_count)
+								+ L"\n· 新增：" + std::to_wstring(rep.new_count)
+								+ L"\n· 未变：" + std::to_wstring(rep.unchanged_count)
+								+ L"\n· UID 冲突：" + std::to_wstring(rep.conflict_count)
+								+ L"\n· 引用媒体：" + std::to_wstring(rep.referenced_media_count)
+								+ L"\n\n桌面端默认对冲突题保留本地版本。若需逐题图文对比或覆盖冲突，请点击「在浏览器编辑器中打开」。确定立即合并？";
+							if (MessageBoxW(hwnd, prompt.c_str(), L"确认合并 .zip 题库包", MB_ICONQUESTION | MB_YESNO) == IDYES)
+							{
+								if (!g_op_running && !g_close_pending && IsWindow(hwnd) && !review::is_process_review_running())
+								{
+									std::string zipFile = std::move(inspectRes->file);
+									if (g_op_thread.joinable()) g_op_thread.join();
+									g_op_running = true;
+									SetOperationButtonsEnabled(FALSE);
+									AppendLog(L"正在合并题库包：" + ToWide(zipFile));
+									try
+									{
+										g_op_thread = std::thread(RunProblemOperation, IDC_BTN_IMPORT_ZIP, hwnd, std::move(zipFile));
+									}
+									catch (const std::exception& e)
+									{
+										g_op_running = false;
+										SetOperationButtonsEnabled(TRUE);
+										AppendLog(L"启动导入线程失败：" + ToWide(e.what()));
+									}
+								}
+								else if (review::is_process_review_running())
+								{
+									MessageBoxW(hwnd, L"AI 审查正在运行，请等待完成后再导入 .zip。", L"提示", MB_ICONWARNING);
+								}
+							}
+						}
+					}
+				}
+				else if (static_cast<int>(wp) == IDC_BTN_AI_REVIEW)
 				{
 					std::optional<review::ProblemReviewReport> rep;
 					{

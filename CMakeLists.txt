@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ResponderTests LANGUAGES CXX)
+project(ResponderTests LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,9 @@ add_executable(regression_tests
     Server/template_engine.cpp
     Server/responder_problem.cpp
     Server/problem_bank_service.cpp
+    Server/media_service.cpp
+    Server/bank_package.cpp
+    Server/miniz.c
     Server/problem_review.cpp
     Server/responder_competition.cpp
     Server/competition_scoring.cpp
@@ -45,6 +48,7 @@ target_compile_definitions(regression_tests PRIVATE
 
 if (MSVC)
     target_compile_options(regression_tests PRIVATE /utf-8 /EHsc /W3)
+    set_source_files_properties(Server/miniz.c PROPERTIES COMPILE_OPTIONS "/utf-8;/W0")
 endif()
 
 target_link_libraries(regression_tests PRIVATE user32 ole32 ws2_32 advapi32 bcrypt iphlpapi winhttp)
@@ -68,6 +72,13 @@ if (NODE_EXECUTABLE)
     add_test(NAME js_authoring_tests
         COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/authoring_test.js")
     set_tests_properties(js_authoring_tests PROPERTIES TIMEOUT 30)
+
+    add_test(
+        NAME js_editor_core_tests
+        COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_core_test.js"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    set_tests_properties(js_editor_core_tests PROPERTIES TIMEOUT 60)
 else()
     if (RESPONDER_REQUIRE_NODE_TESTS)
         message(FATAL_ERROR "Node.js executable not found; cannot register js_display_flow_tests.")

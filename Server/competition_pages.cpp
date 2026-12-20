@@ -120,26 +120,97 @@ namespace
 
 	const ProblemBankService g_bank_service;
 
-	std::string render_problem_html(int type, int id, const std::string& p_content, const std::string p_info[5], const std::string& p_ans)
+	std::string format_audio_time_attr(double v)
 	{
-		return render_template("problem_card.html", {
-			{ "TYPE", std::to_string(type) },
-			{ "ID", std::to_string(id) },
-			{ "CONTENT", html_escape(p_content) },
-			{ "OPT1", html_escape(p_info[1]) },
-			{ "OPT2", html_escape(p_info[2]) },
-			{ "OPT3", html_escape(p_info[3]) },
-			{ "OPT4", html_escape(p_info[4]) },
-			{ "ANSWER", html_escape(p_ans) }
-		});
+		if (v <= 0.0)
+			return "0";
+		std::ostringstream ss;
+		ss << std::setprecision(6) << v;
+		return ss.str();
+	}
+
+	std::string build_stem_media_html(const DrawnProblem& p)
+	{
+		if (p.image.empty() && p.audio.empty())
+			return "";
+		std::string html = "<div id=\"stemMedia\" class=\"quiz-stem-media\">";
+		if (!p.image.empty())
+		{
+			const std::string img_url = html_escape("/main/problems/media/" + p.image);
+			html += "<img id=\"stemImage\" class=\"quiz-stem-img js-media-zoom\" src=\"" + img_url + "\" alt=\"题干图片\" loading=\"eager\">";
+		}
+		if (!p.audio.empty())
+		{
+			const std::string aud_url = html_escape("/main/problems/media/" + p.audio);
+			html += "<div id=\"stemAudioBar\" class=\"quiz-audio-bar\" role=\"group\" aria-label=\"题目音频控制\">";
+			html += "<audio id=\"stemAudio\" preload=\"auto\" src=\"" + aud_url + "\"></audio>";
+			html += "<button type=\"button\" class=\"btn btn-primary btn-sm\" id=\"stemAudioToggle\" aria-label=\"播放或暂停音频\"><i class=\"bi bi-play-fill\"></i><span>播放</span></button>";
+			html += "<button type=\"button\" class=\"btn btn-outline-secondary btn-sm\" id=\"stemAudioReplay\" aria-label=\"重播音频\"><i class=\"bi bi-arrow-counterclockwise\"></i><span>重播</span></button>";
+			html += "<input type=\"range\" class=\"form-range quiz-audio-seek\" id=\"stemAudioSeek\" min=\"0\" max=\"100\" step=\"0.1\" value=\"0\" aria-label=\"音频进度\">";
+			html += "<span class=\"quiz-audio-time tabular-nums\" id=\"stemAudioTime\">00:00</span>";
+			html += "<div class=\"quiz-audio-alert\" id=\"stemAudioAlert\" role=\"alert\" style=\"display:none\"></div>";
+			html += "</div>";
+		}
+		html += "</div>";
+		return html;
+	}
+
+	std::string build_option_slot_html(const std::string& text, const std::string& img_filename, int type, std::string& out_class)
+	{
+		out_class.clear();
+		if (type != 0 || img_filename.empty())
+			return html_escape(text);
+		const std::string img_url = html_escape("/main/problems/media/" + img_filename);
+		const bool has_text = (text.find_first_not_of(" \t\r\n") != std::string::npos);
+		out_class = has_text ? " quiz-option-has-img" : " quiz-option-pure-img";
+		std::string html;
+		if (has_text)
+			html += "<span class=\"quiz-option-caption\">" + html_escape(text) + "</span>";
+		html += "<img class=\"quiz-option-img js-media-zoom\" src=\"" + img_url + "\" alt=\"选项图片\" loading=\"eager\">";
+		return html;
 	}
 
 	std::string render_drawn_problem_html(const DrawnProblem& p)
 	{
-		std::string p_info[5];
+		bool has_opt_img = false;
+		if (p.type == 0)
+		{
+			for (int i = 0; i < 4; ++i)
+			{
+				if (!p.option_images[i].empty())
+				{
+					has_opt_img = true;
+					break;
+				}
+			}
+		}
+
+		std::string opt_cls[4];
+		std::string opt_html[4];
 		for (int i = 0; i < 4; ++i)
-			p_info[i + 1] = p.extras[i];
-		return render_problem_html(p.type, p.id, p.content, p_info, p.answer);
+			opt_html[i] = build_option_slot_html(p.extras[i], p.option_images[i], p.type, opt_cls[i]);
+
+		const std::string aud_url = p.audio.empty() ? "" : ("/main/problems/media/" + p.audio);
+		return render_template("problem_card.html", {
+			{ "TYPE", std::to_string(p.type) },
+			{ "ID", std::to_string(p.id) },
+			{ "AUDIO_URL", html_escape(aud_url) },
+			{ "AUDIO_START", html_escape(format_audio_time_attr(p.audio_start)) },
+			{ "AUDIO_END", html_escape(format_audio_time_attr(p.audio_end)) },
+			{ "HAS_OPTION_IMAGES", has_opt_img ? "1" : "0" },
+			{ "CONTENT", html_escape(p.content) },
+			{ "STEM_MEDIA", build_stem_media_html(p) },
+			{ "OPTIONS_GRID_CLASS", has_opt_img ? " quiz-options-grid-2x2" : "" },
+			{ "OPT1_CLASS", opt_cls[0] },
+			{ "OPT2_CLASS", opt_cls[1] },
+			{ "OPT3_CLASS", opt_cls[2] },
+			{ "OPT4_CLASS", opt_cls[3] },
+			{ "OPT1", opt_html[0] },
+			{ "OPT2", opt_html[1] },
+			{ "OPT3", opt_html[2] },
+			{ "OPT4", opt_html[3] },
+			{ "ANSWER", html_escape(p.answer) }
+		});
 	}
 
 	bool lookup_and_render_problem(int type, int id, std::string& out_html)

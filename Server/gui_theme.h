@@ -39,6 +39,9 @@ namespace Gdiplus {
 #define IDC_BTN_BACKUP     1024
 #define IDC_BTN_RESTORE    1025
 #define IDC_BTN_AI_REVIEW  1026
+#define IDC_BTN_IMPORT_ZIP 1027
+#define IDC_BTN_EXPORT_ZIP 1028
+#define IDC_BTN_OPEN_WEB_EDITOR 1029
 #define IDC_LOG            1030
 #define IDC_HINT           1040
 

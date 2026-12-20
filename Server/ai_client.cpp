@@ -187,14 +187,16 @@ namespace ai
 			LPVOID lpvStatusInformation,
 			DWORD dwStatusInformationLength)
 		{
-			auto* ctx = reinterpret_cast<AsyncRequestContext*>(dwContext);
-			if (!ctx)
+			auto* holder = reinterpret_cast<std::shared_ptr<AsyncRequestContext>*>(dwContext);
+			if (!holder || !(*holder))
 				return;
+			std::shared_ptr<AsyncRequestContext> ctx = *holder;
 
 			if (dwInternetStatus == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING)
 			{
 				if (ctx->closed_event)
 					SetEvent(ctx->closed_event);
+				delete holder;
 				return;
 			}
 
@@ -445,9 +447,13 @@ namespace ai
 				return res;
 			}
 
-			DWORD_PTR ctx_ptr = reinterpret_cast<DWORD_PTR>(ctx.get());
+			// Heap-held shared_ptr keeps AsyncRequestContext alive until HANDLE_CLOSING fires,
+			// eliminating any UAF even if WaitForSingleObject(closed_event, 2000) times out.
+			auto* callback_holder = new std::shared_ptr<AsyncRequestContext>(ctx);
+			DWORD_PTR ctx_ptr = reinterpret_cast<DWORD_PTR>(callback_holder);
 			if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_ptr, sizeof(ctx_ptr)))
 			{
+				delete callback_holder;
 				res.error = "无法绑定 WinHTTP 异步上下文";
 				return res;
 			}
@@ -458,6 +464,7 @@ namespace ai
 				WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
 				0) == WINHTTP_INVALID_STATUS_CALLBACK)
 			{
+				delete callback_holder;
 				res.error = "无法注册 WinHTTP 异步回调";
 				return res;
 			}
@@ -517,7 +524,17 @@ namespace ai
 
 			std::wstring headers = L"Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n";
 			if (!cfg.api_key.empty())
-				headers += L"Authorization: Bearer " + utf8_to_wide_local(cfg.api_key) + L"\r\n";
+			{
+				std::string clean_key;
+				clean_key.reserve(cfg.api_key.size());
+				for (char ch : cfg.api_key)
+				{
+					if (ch != '\r' && ch != '\n')
+						clean_key.push_back(ch);
+				}
+				if (!clean_key.empty())
+					headers += L"Authorization: Bearer " + utf8_to_wide_local(clean_key) + L"\r\n";
+			}
 
 			if (payload_json.size() > static_cast<size_t>((std::numeric_limits<DWORD>::max)()))
 			{

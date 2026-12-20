@@ -6,6 +6,7 @@
 #ifndef RESPONDER_PROBLEM_H
 #define RESPONDER_PROBLEM_H
 
+#include <array>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -28,6 +29,15 @@ public:
 	std::string answer;
 	int complexity = 0; // 1-3, 1 for easiest, 3 for hardest, 0 for undefined
 	std::vector<std::string> tags;
+	std::string uid;
+	std::string status = "ready"; // "ready" | "draft"
+	std::string author;
+	std::string updated_by;
+	std::string notes;
+	std::string image;
+	std::string audio;
+	double audio_start = 0.0;
+	double audio_end = 0.0;
 	ProblemMetadata meta;
 	virtual bool load(std::string filename, std::ostream& log = std::cout);
 	virtual void save(std::string filename);
@@ -37,6 +47,7 @@ class problem_choice : public problem_completion
 {
 public:
 	std::vector<std::string> options;
+	std::array<std::string, 4> option_images{};
 	bool load(std::string filename, std::ostream& log = std::cout) override;
 	void save(std::string filename) override;
 };
@@ -48,6 +59,11 @@ public:
 	bool load(std::string filename, std::ostream& log = std::cout) override;
 	void save(std::string filename) override;
 };
+
+bool is_problem_status_valid(const std::string& status);
+std::string effective_problem_status(const std::string& status);
+bool has_any_option_image(const std::array<std::string, 4>& option_images);
+bool has_problem_stem_content(const problem_completion& p);
 
 class problem_list
 {
@@ -62,11 +78,17 @@ public:
 	void delete_duplicates(); // 删除重复题目（根据题目内容和选项/信息判断）
 
 	template <typename T>
+	static bool is_drawable(const std::pair<T, int>& entry)
+	{
+		return entry.second == 0 && entry.first.status != "draft" && entry.first.meta.status != "draft" && entry.first.meta.pending_media.empty();
+	}
+
+	template <typename T>
 	static int count_unused(const std::vector<std::pair<T, int>>& problems)
 	{
 		int ans = 0;
 		for (const auto& problem : problems)
-			ans += (problem.first.meta.drawable() && problem.second == 0);
+			ans += is_drawable(problem) ? 1 : 0;
 		return ans;
 	}
 	template <typename T>
@@ -74,7 +96,15 @@ public:
 	{
 		int ans = 0;
 		for (const auto& problem : problems)
-			ans += (problem.first.meta.drawable() && problem.second == 0 && problem.first.complexity == complexity);
+			ans += (is_drawable(problem) && problem.first.complexity == complexity) ? 1 : 0;
+		return ans;
+	}
+	template <typename T>
+	static int count_draft(const std::vector<std::pair<T, int>>& problems)
+	{
+		int ans = 0;
+		for (const auto& problem : problems)
+			ans += (problem.first.status == "draft" || problem.first.meta.status == "draft" || !problem.first.meta.pending_media.empty()) ? 1 : 0;
 		return ans;
 	}
 
@@ -87,7 +117,7 @@ private:
 	static void _remove_used(std::vector<std::pair<T, int>>& problems)
 	{
 		std::erase_if(problems, [](const auto& entry) {
-			return entry.second != 0 || !entry.first.meta.drawable();
+			return !is_drawable(entry);
 		});
 	}
 
@@ -108,7 +138,7 @@ public:
 
 // Atomically stage, verify, and swap a full problem bank into dst_dir via a same-volume
 // temporary directory. Preserves any existing dst_dir on failure with rollback protection.
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {}, bool preserve_review_artifacts = false, const std::string& restore_from = {});
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log = std::cout, const std::function<bool()>& before_publish = {}, bool preserve_review_artifacts = false, bool preserve_media = true);
 
 // Atomically back up src_dir to dst_dir via a same-volume temporary directory.
 // Keeps any existing dst_dir intact if copying or verification fails.

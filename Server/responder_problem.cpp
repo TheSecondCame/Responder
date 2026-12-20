@@ -5,9 +5,11 @@
 
 #include "responder_problem.h"
 #include "problem_bank_service.h"
+#include "media_service.h"
 #include "functions.h"
 #include "encoding.h"
 #include <Windows.h>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -112,7 +114,7 @@ namespace
 		return false;
 	}
 
-	bool read_string_array(const json& j, const char* key, std::vector<std::string>& out, const std::string& filename, std::ostream& log, const ProblemMedia* media = nullptr)
+	bool read_string_array(const json& j, const char* key, std::vector<std::string>& out, const std::string& filename, std::ostream& log)
 	{
 		out.clear();
 		if (!j.contains(key) || !j[key].is_array())
@@ -126,7 +128,7 @@ namespace
 			if (item.is_string())
 			{
 				const std::string val = item.get<std::string>();
-				if (!is_valid_utf8(val) || (!has_non_whitespace(val) && (!media || out.size() >= 4 || media->images[out.size()].empty())))
+				if (!is_valid_utf8(val) || !has_non_whitespace(val))
 				{
 					all_ok = false;
 					log << "[WARN] Empty or invalid UTF-8 string element in \"" << key << "\" in " << filename << std::endl;
@@ -257,14 +259,140 @@ namespace
 		}
 	}
 
-	bool read_common_problem_fields(const json& jsbuf, const std::string& filename,
-		int& id, std::string& content, std::string& answer, int& complexity, std::vector<std::string>& tags, std::ostream& log, ProblemMetadata& meta)
+	void clear_common_problem_fields(problem_completion& p)
 	{
-		bool all_ok = meta.load(jsbuf, jsbuf.contains("options"));
-		if (!all_ok) log << "[WARN] Invalid problem metadata in " << filename << std::endl;
-		if (!jsbuf.contains("id") || !try_get_int(jsbuf["id"], id) || id <= 0)
+		p.id = 0;
+		p.content.clear();
+		p.answer.clear();
+		p.complexity = 0;
+		p.tags.clear();
+		p.uid.clear();
+		p.status = "ready";
+		p.author.clear();
+		p.updated_by.clear();
+		p.notes.clear();
+		p.image.clear();
+		p.audio.clear();
+		p.audio_start = 0.0;
+		p.audio_end = 0.0;
+		p.meta = ProblemMetadata{};
+	}
+
+	std::string sanitize_bounded_single_line(const std::string& raw, size_t max_bytes, bool& truncated)
+	{
+		truncated = false;
+		std::string cleaned;
+		cleaned.reserve(raw.size());
+		for (unsigned char ch : raw)
 		{
-			id = 0;
+			if (ch < 0x20 || ch == 0x7F)
+				continue;
+			cleaned.push_back(static_cast<char>(ch));
+		}
+		size_t start = 0;
+		while (start < cleaned.size() && (cleaned[start] == ' ' || cleaned[start] == '\t' || cleaned[start] == '\r' || cleaned[start] == '\n'))
+			++start;
+		size_t end = cleaned.size();
+		while (end > start && (cleaned[end - 1] == ' ' || cleaned[end - 1] == '\t' || cleaned[end - 1] == '\r' || cleaned[end - 1] == '\n'))
+			--end;
+		cleaned = cleaned.substr(start, end - start);
+		if (cleaned.size() > max_bytes)
+		{
+			truncated = true;
+			size_t cut = max_bytes;
+			while (cut > 0 && (static_cast<unsigned char>(cleaned[cut]) & 0xC0) == 0x80)
+				--cut;
+			cleaned.resize(cut);
+			while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '\t'))
+				cleaned.pop_back();
+		}
+		return cleaned;
+	}
+
+	bool read_optional_metadata_string(const json& jsbuf, const char* key, size_t max_bytes, std::string& out, const std::string& filename, std::ostream& log, bool allow_newlines = false)
+	{
+		out.clear();
+		if (!jsbuf.contains(key) || jsbuf[key].is_null())
+			return true;
+		if (!jsbuf[key].is_string())
+		{
+			log << "[WARN] Optional field \"" << key << "\" is not a string in " << filename << std::endl;
+			return false;
+		}
+		std::string val = jsbuf[key].get<std::string>();
+		if (!is_valid_utf8(val))
+		{
+			log << "[WARN] Invalid UTF-8 in optional field \"" << key << "\" in " << filename << std::endl;
+			return false;
+		}
+		if (allow_newlines)
+		{
+			if (val.size() > max_bytes)
+			{
+				log << "[WARN] Overlong field \"" << key << "\" in " << filename << std::endl;
+				return false;
+			}
+			out = std::move(val);
+			return true;
+		}
+		bool truncated = false;
+		out = sanitize_bounded_single_line(val, max_bytes, truncated);
+		if (truncated)
+			log << "[WARN] Overlong optional field \"" << key << "\" in " << filename << " was truncated." << std::endl;
+		return true;
+	}
+
+	bool read_optional_media_ref(const json& jsbuf, const char* key, bool expect_image, std::string& out, const std::string& filename, std::ostream& log)
+	{
+		out.clear();
+		if (!jsbuf.contains(key) || jsbuf[key].is_null())
+			return true;
+		if (!jsbuf[key].is_string())
+		{
+			log << "[WARN] Optional media field \"" << key << "\" is not a string in " << filename << std::endl;
+			return false;
+		}
+		const std::string val = jsbuf[key].get<std::string>();
+		if (val.empty())
+			return true;
+		if (!media::is_valid_media_filename(val)
+			|| (expect_image ? !media::is_image_extension(val) : !media::is_audio_extension(val)))
+		{
+			log << "[WARN] Invalid media filename in \"" << key << "\" of " << filename << std::endl;
+			return false;
+		}
+		out = expect_image ? media::normalize_media_filename(val) : val;
+		return true;
+	}
+
+	bool read_optional_audio_time(const json& jsbuf, const char* key, double& out, const std::string& filename, std::ostream& log)
+	{
+		out = 0.0;
+		if (!jsbuf.contains(key) || jsbuf[key].is_null())
+			return true;
+		if (!jsbuf[key].is_number() || jsbuf[key].is_boolean())
+		{
+			log << "[WARN] Optional field \"" << key << "\" is not a number in " << filename << std::endl;
+			return false;
+		}
+		const double v = jsbuf[key].get<double>();
+		if (!std::isfinite(v) || v < 0.0 || v > 86400.0)
+		{
+			log << "[WARN] Out-of-range optional field \"" << key << "\" in " << filename << std::endl;
+			return false;
+		}
+		out = v;
+		return true;
+	}
+
+	bool read_common_problem_fields(const json& jsbuf, const std::string& filename,
+		problem_completion& p, std::ostream& log)
+	{
+		clear_common_problem_fields(p);
+		bool all_ok = true;
+		if (!jsbuf.contains("id") || !try_get_int(jsbuf["id"], p.id) || p.id <= 0)
+		{
+			p.id = 0;
 			all_ok = false;
 			log << "[WARN] Invalid or missing \"id\" in problem file: " << filename << std::endl;
 		}
@@ -275,12 +403,12 @@ namespace
 		}
 		else
 		{
-			jsbuf["content"].get_to(content);
-			if (!is_valid_utf8(content) || (!has_non_whitespace(content) && meta.media.image.empty() && meta.media.audio.empty()))
+			jsbuf["content"].get_to(p.content);
+			if (!is_valid_utf8(p.content))
 			{
 				all_ok = false;
-				content.clear();
-				log << "[WARN] Empty or invalid UTF-8 \"content\" in problem file: " << filename << std::endl;
+				p.content.clear();
+				log << "[WARN] Invalid UTF-8 \"content\" in problem file: " << filename << std::endl;
 			}
 		}
 		if (!jsbuf.contains("answer") || !jsbuf["answer"].is_string())
@@ -290,22 +418,220 @@ namespace
 		}
 		else
 		{
-			jsbuf["answer"].get_to(answer);
-			if (!is_valid_utf8(answer) || !has_non_whitespace(answer))
+			jsbuf["answer"].get_to(p.answer);
+			if (!is_valid_utf8(p.answer) || !has_non_whitespace(p.answer))
 			{
 				all_ok = false;
-				answer.clear();
+				p.answer.clear();
 				log << "[WARN] Empty or invalid UTF-8 \"answer\" in problem file: " << filename << std::endl;
 			}
 		}
-		if (!jsbuf.contains("complexity") || !try_get_int(jsbuf["complexity"], complexity) || complexity < 0 || complexity > 3)
+		if (!jsbuf.contains("complexity") || !try_get_int(jsbuf["complexity"], p.complexity) || p.complexity < 0 || p.complexity > 3)
 		{
-			complexity = 0;
+			p.complexity = 0;
 			all_ok = false;
 			log << "[WARN] Invalid or missing \"complexity\" in problem file: " << filename << std::endl;
 		}
-		read_optional_tags(jsbuf, tags, filename, log);
+		read_optional_tags(jsbuf, p.tags, filename, log);
+
+		if (!read_optional_metadata_string(jsbuf, "uid", 64, p.uid, filename, log))
+			all_ok = false;
+		if (!read_optional_metadata_string(jsbuf, "source", 64, p.meta.source, filename, log))
+			all_ok = false;
+		if (!read_optional_metadata_string(jsbuf, "pending_media", 16, p.meta.pending_media, filename, log))
+			all_ok = false;
+		std::string raw_status;
+		if (!read_optional_metadata_string(jsbuf, "status", 16, raw_status, filename, log))
+		{
+			all_ok = false;
+		}
+		else if (!is_problem_status_valid(raw_status))
+		{
+			all_ok = false;
+			log << "[WARN] Invalid \"status\" value in problem file: " << filename << std::endl;
+		}
+		else
+		{
+			if (raw_status.empty() && p.meta.source == "ai")
+				p.status = "draft";
+			else
+				p.status = effective_problem_status(raw_status);
+		}
+		if (!p.meta.pending_media.empty()
+			&& (p.status != "draft" || (p.meta.pending_media != "image" && p.meta.pending_media != "audio")))
+		{
+			all_ok = false;
+			log << "[WARN] Invalid \"pending_media\" state in problem file: " << filename << std::endl;
+		}
+		if (!read_optional_metadata_string(jsbuf, "author", 64, p.author, filename, log))
+			all_ok = false;
+		if (!read_optional_metadata_string(jsbuf, "updated_by", 64, p.updated_by, filename, log))
+			all_ok = false;
+		if (!read_optional_metadata_string(jsbuf, "notes", 8192, p.notes, filename, log, true))
+			all_ok = false;
+		if (!read_optional_media_ref(jsbuf, "image", true, p.image, filename, log))
+			all_ok = false;
+		if (!read_optional_media_ref(jsbuf, "audio", false, p.audio, filename, log))
+			all_ok = false;
+		p.meta.status = p.status;
+		p.meta.media.image = p.image;
+		p.meta.media.audio = p.audio;
+		if (!read_optional_audio_time(jsbuf, "audio_start", p.audio_start, filename, log))
+			all_ok = false;
+		if (!read_optional_audio_time(jsbuf, "audio_end", p.audio_end, filename, log))
+			all_ok = false;
+		if (p.audio_end > 0.0 && p.audio_end <= p.audio_start)
+		{
+			all_ok = false;
+			log << "[WARN] Invalid audio clip range (audio_end <= audio_start) in " << filename << std::endl;
+		}
+
+		// Stem may be empty only when image or audio media is attached.
+		if (!has_problem_stem_content(p))
+		{
+			all_ok = false;
+			log << "[WARN] Empty \"content\" with no attached media in problem file: " << filename << std::endl;
+		}
 		return all_ok;
+	}
+
+	bool read_optional_option_images(const json& j, std::array<std::string, 4>& out, const std::string& filename, std::ostream& log)
+	{
+		out = {};
+		const char* key = nullptr;
+		if (j.contains("option_images") && !j["option_images"].is_null())
+			key = "option_images";
+		else if (j.contains("images") && !j["images"].is_null())
+			key = "images";
+		if (!key)
+			return true;
+		const json& arr = j[key];
+		if (!arr.is_array() || arr.size() != 4)
+		{
+			log << "[WARN] Invalid \"" << key << "\" (expected array of 4) in " << filename << std::endl;
+			return false;
+		}
+		bool all_ok = true;
+		for (size_t i = 0; i < 4; ++i)
+		{
+			if (arr[i].is_null())
+				continue;
+			if (!arr[i].is_string())
+			{
+				all_ok = false;
+				log << "[WARN] Non-string element in \"" << key << "[" << i << "]\" of " << filename << std::endl;
+				continue;
+			}
+			const std::string val = arr[i].get<std::string>();
+			if (val.empty())
+				continue;
+			if (!media::is_valid_media_filename(val) || !media::is_image_extension(val))
+			{
+				all_ok = false;
+				log << "[WARN] Invalid image filename in \"" << key << "[" << i << "]\" of " << filename << std::endl;
+				continue;
+			}
+			out[i] = media::normalize_media_filename(val);
+		}
+		return all_ok;
+	}
+
+	bool read_choice_options(const json& j, std::vector<std::string>& options, const std::array<std::string, 4>& option_images, const std::string& filename, std::ostream& log)
+	{
+		options.clear();
+		if (!j.contains("options") || !j["options"].is_array())
+		{
+			log << "[WARN] Missing or non-array field \"options\" in " << filename << std::endl;
+			return false;
+		}
+		const json& arr = j["options"];
+		bool all_ok = (arr.size() == 4);
+		if (!all_ok)
+		{
+			log << "[WARN] Invalid \"options\" count (expected 4) in choice problem file: " << filename << std::endl;
+		}
+		for (size_t i = 0; i < arr.size(); ++i)
+		{
+			if (!arr[i].is_string())
+			{
+				all_ok = false;
+				log << "[WARN] Skipping non-string element in \"options\" in " << filename << std::endl;
+				continue;
+			}
+			const std::string val = arr[i].get<std::string>();
+			if (!is_valid_utf8(val))
+			{
+				all_ok = false;
+				log << "[WARN] Invalid UTF-8 string element in \"options\" in " << filename << std::endl;
+				continue;
+			}
+			const bool has_img = (i < 4 && !option_images[i].empty());
+			if (!has_non_whitespace(val) && !has_img)
+			{
+				all_ok = false;
+				log << "[WARN] Empty option text with no image at index " << i << " in " << filename << std::endl;
+				continue;
+			}
+			options.push_back(val);
+		}
+		return all_ok;
+	}
+
+	void populate_common_problem_json(json& item, const problem_completion& p)
+	{
+		item["id"] = p.id;
+		item["content"] = p.content;
+		item["answer"] = p.answer;
+		item["complexity"] = p.complexity;
+		if (!p.tags.empty())
+			item["tags"] = p.tags;
+		if (!p.uid.empty())
+			item["uid"] = p.uid;
+		if (p.status == "draft" || p.meta.status == "draft" || !p.meta.source.empty())
+			item["status"] = effective_problem_status(p.status);
+		if (!p.meta.source.empty())
+			item["source"] = p.meta.source;
+		if (!p.meta.pending_media.empty())
+			item["pending_media"] = p.meta.pending_media;
+		if (!p.author.empty())
+			item["author"] = p.author;
+		if (!p.updated_by.empty())
+			item["updated_by"] = p.updated_by;
+		if (!p.notes.empty())
+			item["notes"] = p.notes;
+		if (!p.image.empty())
+			item["image"] = p.image;
+		if (!p.audio.empty())
+			item["audio"] = p.audio;
+		if (p.audio_start > 0.0)
+			item["audio_start"] = p.audio_start;
+		if (p.audio_end > 0.0)
+			item["audio_end"] = p.audio_end;
+	}
+
+	json problem_to_json(const problem_completion& p)
+	{
+		json item;
+		populate_common_problem_json(item, p);
+		return item;
+	}
+
+	json problem_to_json(const problem_choice& p)
+	{
+		json item;
+		populate_common_problem_json(item, p);
+		item["options"] = p.options;
+		if (has_any_option_image(p.option_images))
+			item["option_images"] = p.option_images;
+		return item;
+	}
+
+	json problem_to_json(const problem_info& p)
+	{
+		json item;
+		populate_common_problem_json(item, p);
+		item["info"] = p.info;
+		return item;
 	}
 
 	void write_bank_to_path(const problem_list& bank, const std::filesystem::path& folder)
@@ -315,16 +641,7 @@ namespace
 
 		for (const auto& choice : bank.choice_problems)
 		{
-			json item;
-			item["id"] = choice.first.id;
-			item["content"] = choice.first.content;
-			item["answer"] = choice.first.answer;
-			item["options"] = choice.first.options;
-			item["complexity"] = choice.first.complexity;
-			choice.first.meta.write(item);
-			if (!choice.first.tags.empty())
-				item["tags"] = choice.first.tags;
-			write_json_to_path(folder / ("choice_" + std::to_string(choice.first.id) + ".json"), item);
+			write_json_to_path(folder / ("choice_" + std::to_string(choice.first.id) + ".json"), problem_to_json(choice.first));
 			_list.emplace_back(choice.first.id, choice.second);
 		}
 		jsbuf["choice_problems"] = _list;
@@ -332,15 +649,7 @@ namespace
 
 		for (const auto& completion : bank.completion_problems)
 		{
-			json item;
-			item["id"] = completion.first.id;
-			item["content"] = completion.first.content;
-			item["answer"] = completion.first.answer;
-			item["complexity"] = completion.first.complexity;
-			completion.first.meta.write(item);
-			if (!completion.first.tags.empty())
-				item["tags"] = completion.first.tags;
-			write_json_to_path(folder / ("completion_" + std::to_string(completion.first.id) + ".json"), item);
+			write_json_to_path(folder / ("completion_" + std::to_string(completion.first.id) + ".json"), problem_to_json(completion.first));
 			_list.emplace_back(completion.first.id, completion.second);
 		}
 		jsbuf["completion_problems"] = _list;
@@ -348,22 +657,38 @@ namespace
 
 		for (const auto& info : bank.info_problems)
 		{
-			json item;
-			item["id"] = info.first.id;
-			item["content"] = info.first.content;
-			item["answer"] = info.first.answer;
-			item["info"] = info.first.info;
-			item["complexity"] = info.first.complexity;
-			info.first.meta.write(item);
-			if (!info.first.tags.empty())
-				item["tags"] = info.first.tags;
-			write_json_to_path(folder / ("info_" + std::to_string(info.first.id) + ".json"), item);
+			write_json_to_path(folder / ("info_" + std::to_string(info.first.id) + ".json"), problem_to_json(info.first));
 			_list.emplace_back(info.first.id, info.second);
 		}
 		jsbuf["info_problems"] = _list;
 
 		write_json_to_path(folder / "problem_list.json", jsbuf);
 	}
+}
+
+bool is_problem_status_valid(const std::string& status)
+{
+	return status.empty() || status == "ready" || status == "draft";
+}
+
+std::string effective_problem_status(const std::string& status)
+{
+	return (status == "draft") ? "draft" : "ready";
+}
+
+bool has_any_option_image(const std::array<std::string, 4>& option_images)
+{
+	for (const auto& img : option_images)
+	{
+		if (!img.empty())
+			return true;
+	}
+	return false;
+}
+
+bool has_problem_stem_content(const problem_completion& p)
+{
+	return has_non_whitespace(p.content) || !p.image.empty() || !p.audio.empty();
 }
 
 // Report write failures to callers before they publish a new index or bank.
@@ -374,11 +699,7 @@ static void write_problem_json(const std::string& filename, const json& record)
 
 bool problem_completion::load(std::string filename, std::ostream& log)
 {
-	id = 0;
-	content.clear();
-	answer.clear();
-	complexity = 0;
-	tags.clear();
+	clear_common_problem_fields(*this);
 
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
@@ -395,30 +716,18 @@ bool problem_completion::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	return read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log, meta);
+	return read_common_problem_fields(jsbuf, filename, *this, log);
 }
 void problem_completion::save(std::string filename)
 {
-	json jsbuf;
-	jsbuf["id"] = id;
-	jsbuf["content"] = content;
-	jsbuf["answer"] = answer;
-	jsbuf["complexity"] = complexity;
-	meta.write(jsbuf);
-	if (!tags.empty())
-		jsbuf["tags"] = tags;
-
-	write_problem_json(filename, jsbuf);
+	write_problem_json(filename, problem_to_json(*this));
 }
 
 bool problem_choice::load(std::string filename, std::ostream& log)
 {
-	id = 0;
-	content.clear();
-	answer.clear();
+	clear_common_problem_fields(*this);
 	options.clear();
-	complexity = 0;
-	tags.clear();
+	option_images = {};
 
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
@@ -435,39 +744,25 @@ bool problem_choice::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log, meta);
-	if (!read_string_array(jsbuf, "options", options, filename, log, &meta.media))
+	bool all_ok = read_common_problem_fields(jsbuf, filename, *this, log);
+	if (!read_optional_option_images(jsbuf, option_images, filename, log))
+		all_ok = false;
+	meta.media.images = option_images;
+	if (!read_choice_options(jsbuf, options, option_images, filename, log))
 		all_ok = false;
 	if (options.size() != 4)
-	{
 		all_ok = false;
-		log << "[WARN] Invalid \"options\" count (expected 4) in choice problem file: " << filename << std::endl;
-	}
 	return all_ok;
 }
 void problem_choice::save(std::string filename)
 {
-	json jsbuf;
-	jsbuf["id"] = id;
-	jsbuf["content"] = content;
-	jsbuf["answer"] = answer;
-	jsbuf["options"] = options;
-	jsbuf["complexity"] = complexity;
-	meta.write(jsbuf);
-	if (!tags.empty())
-		jsbuf["tags"] = tags;
-
-	write_problem_json(filename, jsbuf);
+	write_problem_json(filename, problem_to_json(*this));
 }
 
 bool problem_info::load(std::string filename, std::ostream& log)
 {
-	id = 0;
-	content.clear();
-	answer.clear();
+	clear_common_problem_fields(*this);
 	info.clear();
-	complexity = 0;
-	tags.clear();
 
 	std::ifstream fin(utf8_to_fs_path(filename));
 	if (fin.fail())
@@ -484,7 +779,7 @@ bool problem_info::load(std::string filename, std::ostream& log)
 		return false;
 	}
 
-	bool all_ok = read_common_problem_fields(jsbuf, filename, id, content, answer, complexity, tags, log, meta);
+	bool all_ok = read_common_problem_fields(jsbuf, filename, *this, log);
 	if (!read_string_array(jsbuf, "info", info, filename, log))
 		all_ok = false;
 	if (info.size() != 4)
@@ -496,17 +791,7 @@ bool problem_info::load(std::string filename, std::ostream& log)
 }
 void problem_info::save(std::string filename)
 {
-	json jsbuf;
-	jsbuf["id"] = id;
-	jsbuf["content"] = content;
-	jsbuf["answer"] = answer;
-	jsbuf["info"] = info;
-	jsbuf["complexity"] = complexity;
-	meta.write(jsbuf);
-	if (!tags.empty())
-		jsbuf["tags"] = tags;
-
-	write_problem_json(filename, jsbuf);
+	write_problem_json(filename, problem_to_json(*this));
 }
 
 bool problem_list::load(std::string filename, std::ostream& log, std::string problem_dir)
@@ -554,7 +839,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		const bool item_loaded = item.load(make_problem_path("choice_", choice.first), log);
 		if (!item_loaded)
 			all_ok = false;
-		if (!item_loaded || item.id <= 0 || item.options.size() != 4)
+		if (!item_loaded || item.id <= 0 || !has_problem_stem_content(item) || !has_non_whitespace(item.answer) || item.options.size() != 4)
 		{
 			all_ok = false;
 			continue;
@@ -583,7 +868,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		const bool item_loaded = item.load(make_problem_path("completion_", completion.first), log);
 		if (!item_loaded)
 			all_ok = false;
-		if (!item_loaded || item.id <= 0)
+		if (!item_loaded || item.id <= 0 || !has_problem_stem_content(item) || !has_non_whitespace(item.answer))
 		{
 			all_ok = false;
 			continue;
@@ -612,7 +897,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		const bool item_loaded = item.load(make_problem_path("info_", info.first), log);
 		if (!item_loaded)
 			all_ok = false;
-		if (!item_loaded || item.id <= 0 || info.first <= 0 || item.info.size() != 4)
+		if (!item_loaded || item.id <= 0 || !has_problem_stem_content(item) || !has_non_whitespace(item.answer) || info.first <= 0 || item.info.size() != 4)
 		{
 			all_ok = false;
 			continue;
@@ -859,7 +1144,7 @@ void responder_problem_output_handler::output_to_folder(std::string output_folde
 	write_bank_to_path(*this, folder);
 }
 
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish, bool preserve_review_artifacts, const std::string& restore_from)
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish, bool preserve_review_artifacts, bool preserve_media)
 {
 	namespace fs = std::filesystem;
 	std::error_code ec;
@@ -991,7 +1276,15 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 	for (fs::directory_iterator it(tmp, ec), end; !ec && it != end; it.increment(ec))
 	{
 		const fs::file_status st = it->status(ec);
-		if (ec || !fs::is_regular_file(st))
+		if (ec)
+		{
+			log << "Publish verification failed: cannot stat entry in staged directory." << std::endl;
+			cleanup_tmp();
+			return false;
+		}
+		if (fs::is_directory(st) && it->path().filename().wstring() == L"media")
+			continue;
+		if (!fs::is_regular_file(st))
 		{
 			log << "Publish verification failed: unexpected entry in staged directory." << std::endl;
 			cleanup_tmp();
@@ -1027,38 +1320,6 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 			log << "Publish verification failed: staged problem bank failed full loader validation." << std::endl;
 			if (!verify_log.str().empty())
 				log << verify_log.str();
-			cleanup_tmp();
-			return false;
-		}
-	}
-
-	// Stage immutable media before the directory swap, keeping the live bank intact on failure.
-	if (preserve_review_artifacts)
-	{
-		const auto media = (restore_from.empty() ? dst : utf8_to_fs_path(restore_from)) / "media";
-		if (fs::exists(media, ec) && !ec)
-		{
-			fs::create_directories(tmp / "media", ec);
-			if (!ec)
-			{
-				for (fs::directory_iterator it(media, ec), end; !ec && it != end; it.increment(ec))
-				{
-					const auto file = it->path();
-					if (!it->is_regular_file(ec) || ec || it->is_symlink(ec) || ec)
-					{
-						cleanup_tmp();
-						return false;
-					}
-					const auto target = tmp / "media" / file.filename();
-					fs::create_hard_link(file, target, ec);
-					if (ec) fs::copy_file(file, target, ec);
-					if (ec) break;
-				}
-			}
-		}
-		if (ec)
-		{
-			log << "Failed to stage problem media: " << ec.message() << std::endl;
 			cleanup_tmp();
 			return false;
 		}
@@ -1116,6 +1377,38 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 
 	if (moved_old)
 	{
+		if (preserve_media)
+		{
+			const fs::path old_media = old / "media";
+			const fs::path dst_media = dst / "media";
+			std::error_code m_ec;
+			if (fs::is_directory(old_media, m_ec) && !m_ec)
+			{
+				if (!fs::exists(dst_media, m_ec))
+				{
+					if (!MoveFileExW(old_media.c_str(), dst_media.c_str(), 0))
+					{
+						log << "[WARN] Failed to preserve media directory across bank publish (err=" << GetLastError() << ")" << std::endl;
+					}
+				}
+				else
+				{
+					std::error_code scan_ec;
+					for (fs::directory_iterator it(old_media, scan_ec), end; !scan_ec && it != end; it.increment(scan_ec))
+					{
+						const fs::path dst_item = dst_media / it->path().filename();
+						std::error_code ex_ec;
+						if (fs::exists(dst_item, ex_ec))
+							continue;
+						if (!MoveFileExW(it->path().c_str(), dst_item.c_str(), 0))
+						{
+							log << "[WARN] Failed to preserve media file across bank publish: "
+								<< fs_path_to_utf8(it->path().filename()) << " (err=" << GetLastError() << ")" << std::endl;
+						}
+					}
+				}
+			}
+		}
 		if (preserve_review_artifacts)
 		{
 			auto move_if_exists = [&](const fs::path& src_entry, const fs::path& dst_entry) {
@@ -1267,14 +1560,19 @@ bool backup_problem_bank(const std::string& src_dir, const std::string& dst_dir,
 			else if (fs::is_regular_file(st))
 			{
 				++src_file_count;
-				// Only content-addressed media is immutable. Indexes and questions stay independent.
-				bool linked = false;
-				if (rel.parent_path() == L"media" && !ProblemMedia::mime(fs_path_to_utf8(rel.filename())).empty())
+				const auto first_part = rel.begin();
+				const bool is_media_file = (first_part != rel.end() && first_part->wstring() == L"media");
+				if (is_media_file)
 				{
-					fs::create_hard_link(entry_path, target, ec);
-					linked = !ec;
+					std::string link_err;
+					if (!media::hardlink_or_copy_file(entry_path, target, link_err, nullptr))
+					{
+						log << "Backup failed linking/copying media file (" << link_err << ")" << std::endl;
+						cleanup_tmp(&it);
+						return false;
+					}
 				}
-				if (!linked && (!fs::copy_file(entry_path, target, fs::copy_options::overwrite_existing, ec) || ec))
+				else if (!fs::copy_file(entry_path, target, fs::copy_options::overwrite_existing, ec) || ec)
 				{
 					log << "Backup failed copying file (" << ec.message() << ")" << std::endl;
 					cleanup_tmp(&it);

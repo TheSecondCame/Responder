@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Responder 离线题目编辑器</title>
+  <link rel="stylesheet" href="../css/editor.css">
+</head>
+<body class="ed-standalone-body">
+  <div id="responderEditorRoot"></div>
+  <script src="../vendor/fflate/fflate.min.js"></script>
+  <script src="../js/editor_core.js"></script>
+  <script src="../js/editor_stores.js"></script>
+  <script src="../js/editor_app.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var root = document.getElementById("responderEditorRoot");
+      var store = window.ResponderEditor.stores.createZipStore(window.ResponderEditor.core);
+      window.__responderEditorInstance = window.ResponderEditor.mount({
+        container: root,
+        store: store,
+        core: window.ResponderEditor.core,
+        mode: "offline"
+      });
+    })();
+  </script>
+</body>
+</html>

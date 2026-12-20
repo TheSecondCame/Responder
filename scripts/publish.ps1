@@ -1,14 +1,23 @@
 [CmdletBinding()]
 param(
-    [string]$ExePath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'x64/Release/Server.exe'),
-    [string]$DistDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist/Responder-x64'),
-    [string]$OutputPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist/Responder-x64.zip'),
+    [string]$ExePath,
+    [string]$DistDir,
+    [string]$OutputPath,
     [switch]$SkipDistDir
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    $ExePath = Join-Path $repoRoot 'x64/Release/Server.exe'
+}
+if ([string]::IsNullOrWhiteSpace($DistDir)) {
+    $DistDir = Join-Path $repoRoot 'dist/Responder-x64'
+}
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    $OutputPath = Join-Path $repoRoot 'dist/Responder-x64.zip'
+}
 
 function Assert-Asset([string]$Reference, [string]$Source, [string]$BaseDirectory) {
     $path = [Uri]::UnescapeDataString(($Reference -split '[?#]', 2)[0])
@@ -41,6 +50,14 @@ foreach ($file in $sourceFiles) {
     $source = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8
     foreach ($match in [regex]::Matches($source, '["''](/assets/[^"''?#\r\n]+)')) {
         Assert-Asset $match.Groups[1].Value $file.Name $repoRoot
+    }
+}
+if (Test-Path (Join-Path $assets 'editor')) {
+    foreach ($edHtml in Get-ChildItem (Join-Path $assets 'editor') -Filter '*.html') {
+        $edText = Get-Content -LiteralPath $edHtml.FullName -Raw -Encoding UTF8
+        foreach ($match in [regex]::Matches($edText, '(?:src|href)=["'']([^"''?#\r\n]+)["'']', 'IgnoreCase')) {
+            Assert-Asset $match.Groups[1].Value $edHtml.Name $edHtml.DirectoryName
+        }
     }
 }
 foreach ($file in Get-ChildItem $assets -Recurse -Filter '*.css') {
@@ -92,8 +109,24 @@ try {
         throw "Unpacked deployment exceeds 12 MB: $bytes bytes"
     }
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $tmpZip)
+    # Always write POSIX forward-slash entry names so ZIPs extract cleanly on macOS/Linux even under PS 5.1.
+    $stagePrefixLen = $stage.TrimEnd('\', '/').Length + 1
+    $zipStream = [IO.File]::Open($tmpZip, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($zipStream, [IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            foreach ($stageFile in Get-ChildItem -LiteralPath $stage -Recurse -File) {
+                $relPath = $stageFile.FullName.Substring($stagePrefixLen) -replace '\\', '/'
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $stageFile.FullName, $relPath, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+        } finally {
+            $archive.Dispose()
+        }
+    } finally {
+        $zipStream.Dispose()
+    }
     $zipBytes = (Get-Item -LiteralPath $tmpZip).Length
     if ($zipBytes -gt 12000000) {
         throw "Deployment ZIP exceeds 12 MB: $zipBytes bytes"

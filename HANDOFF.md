@@ -240,6 +240,25 @@
 
 ---
 
+## 2.8 Issues #54–#59 落地核查与审查修复（2026-12-20）
+
+对照 GitHub OPEN Issues `#54`–`#59` 完成全量复核与问题修复：
+- **构建与工程**：修复 `Server/gui_main.cpp` `C4457`/`C2220`（`/W4 /WX` 阴影变量）；`Server/Server.vcxproj` 与 `.filters` 补齐 `problem_upload.h`、`question_editor_ids.h`；版本自增已由 `scripts/update_build.ps1` 替代原 `build_updater.cpp/.exe`；`scripts/publish.ps1` 改用 POSIX `/` 路径写入 ZIP 并校验 `assets/editor/*.html`；`.github/workflows/windows-ci.yml` 兼容 `/` 与 `\` 泄漏检测正则。
+- **后端核心与安全**：
+  - `Server/problem_bank_service.cpp`：孤立媒体 GC 新增 `!live_bank.integrity_ok` 保护，改为扫描主库/主备份/历史备份（走 `resolve_backup_history_dir`）内的真实单题 JSON（并归一化 `.jpeg`→`.jpg`）；`save_question_group` 锁内校验 `is_review_active()`、新增时拒绝重复 `uid`、保存前在锁内校验新增/变更媒体存在。
+  - `Server/question_dialog.cpp`：编辑保存时从 `form->original` 保留 `uid`/`status`/`author`/`updated_by`/`notes`/媒体字段，允许纯图/纯音题干与纯图选项。
+  - `Server/media_service.h/.cpp` & `Server/bank_package.h/.cpp`：统一 `.jpeg`→`.jpg` 归一化；`MediaUploadManager` / `PackageUploadManager` 改为每会话 `io_mutex` + `FSCTL_SET_SPARSE`、限制 `staged_` 上限、纯计数过期过滤、`total_limit_exceeded` 精确报 `413 zip_bomb_total_too_large`、导出核对真实 SHA-256、拒绝裸 `"zip"` 文件名；导出支持 `level`/`has_media`/`q` 筛选。
+  - `Server/ai_client.cpp`：WinHTTP 异步回调改用堆托管 `shared_ptr<AsyncRequestContext>` 并在 `HANDLE_CLOSING` 释放（消除 2s 超时 UAF），并过滤请求头中的 CR/LF。
+  - `Server/problem_pages.cpp` & `Server/problem_review.cpp` & `Server/responder_request.h/.cpp` & `Server/Server.cpp`：消除未校验类型的 `json::value()`；UTF-8 安全截断 `notes` 并校验导出参数 UTF-8；GET-only 路由不再写入 `g_registered_post_routes`；保留并适配 PR #61 `problem_authoring_handler` / `cancel_web_ai_authoring_jobs()`（`server_core::stop()` 联动取消）；`problem_list::_remove_used` 改用 `!is_drawable(entry)` 隔离草稿与 `pending_media`；`review_delete_handler` 释锁后保留运行中的审查状态；`review_dialog.cpp` 移除无效 `DWLP_MSGRESULT`、保留 `WM_QUIT`、补全 `hIcon` 与过期行提示。
+- **前端与编辑器**：
+  - `assets/js/editor_core.js`：`empty_media_file` 可达、解压前增加条目数/大小/总体积/重复条目防护、`.jpeg`→`.jpg` 归一化。
+  - `assets/js/editor_stores.js`：`ServerApiStore` 支持分页、安全 JSON 解析与 401/403 恢复、`uploadPackageZip` 分片 `slice()`、`downloadExport`；`ZipStore` 事务 `oncomplete`/`onabort` 完整闭环并暴露内存回退提示。
+  - `assets/js/editor_app.js` & `assets/css/editor.css`：新增分页 UI、难度 `0`、UTF-8 64 字节昵称截断、离线重复 UID/失败拦截与筛选导出不误清 `dirty`、离线合并检查 `saveMedia` 结果、服务端合并弹窗关闭/ESC/遮罩自动 `abortPackage` 与阻断诊断、草稿丢失确认与异步竞态序号、`paste` 作用域隔离、`clipTimer` 清理、全局弹窗灯箱代理与未引用 `blob:` 回收。
+  - `assets/js/problem_manage.js` & `display_flow.js` & `display_ui.js` & `display_sync.js`：补齐 GC/AI 接口 401/403 恢复、审核音频 `#t=start,end` 片段、大屏 `.quiz-audio-bar` 放行队伍抢答键、`loadedmetadata` 后再按 `audio_start` 自动播、只读暂停禁用 `#nextinfo`/`#problemsettings`、`sendUnloadBeacon` 守卫。
+- **当前测试规模**：CMake/CTest 共 **7** 组（`cpp_regression_tests` 含 `TestDraftAndMediaReview` 与 `TestIssue54To59AuditFixes`、`js_display_flow_tests` **19** 组、`js_authoring_tests`、`js_editor_core_tests`、`build_updater_tests`、`publish_tests`、`authoring_schema_tests`）；`kPromptVersion = 3`；`tests/smoke_test.ps1` 修复 `$g` 并补充新 API/GC/导出路由校验。
+
+---
+
 ## 4. 环境、命令速查与关键避坑清单
 
 1. **Git 同步特别提醒（无 `.git` 目录）**

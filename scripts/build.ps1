@@ -4,7 +4,7 @@ param(
     [string]$Configuration = 'Release',
     [ValidateSet('x64', 'Win32', 'ARM64')]
     [string]$Platform = 'x64',
-    [string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
+    [string]$OutputDirectory,
     [switch]$IncrementBuild,
     [switch]$BuildOnly,
     [string]$MSBuildPath
@@ -13,6 +13,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $OutputDirectory = Join-Path $repoRoot 'dist'
+}
 
 function Resolve-MSBuild([string]$ExplicitPath) {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
@@ -44,8 +47,10 @@ function Resolve-MSBuild([string]$ExplicitPath) {
             @('-latest', '-products', '*', '-prerelease', '-requires', 'Microsoft.Component.MSBuild', '-property', 'installationPath')
         )
         foreach ($q in $queries) {
-            $vsPath = & $vswhere @q | Select-Object -First 1
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($vsPath)) {
+            $vsLines = @(& $vswhere @q)
+            $vsExit = $LASTEXITCODE
+            $vsPath = $vsLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+            if ($vsExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($vsPath)) {
                 $vsPath = $vsPath.Trim()
                 foreach ($rel in @('MSBuild\Current\Bin\amd64\MSBuild.exe', 'MSBuild\Current\Bin\MSBuild.exe')) {
                     $candidate = Join-Path $vsPath $rel

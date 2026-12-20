@@ -7,6 +7,11 @@
     var notyfInstance = null;
     var audioRing = null;
     var audioTimer = null;
+    var activeStemAudio = null;
+    var stemAudioStart = 0;
+    var stemAudioEnd = 0;
+    var lightboxOpen = false;
+    var lightboxListenersBound = false;
     var clockIntervalId = null;
     var fullscreenListenersBound = false;
     var toasts = {
@@ -73,18 +78,317 @@
         }
     }
 
-    function playRing() {
-        ensureAudio();
-        if (audioRing && typeof audioRing.play === 'function') {
-            audioRing.play();
+    function safePlayMedia(el, onRejected) {
+        if (!el || typeof el.play !== 'function') {
+            return;
         }
+        try {
+            var p = el.play();
+            if (p && typeof p.catch === 'function') {
+                p.catch(function (err) {
+                    if (typeof onRejected === 'function') {
+                        onRejected(err);
+                    }
+                });
+            }
+        } catch (err) {
+            if (typeof onRejected === 'function') {
+                onRejected(err);
+            }
+        }
+    }
+
+    function formatAudioClock(sec) {
+        var s = Math.max(0, Math.floor(isFinite(sec) ? sec : 0));
+        var m = Math.floor(s / 60);
+        var r = s % 60;
+        return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+    }
+
+    function setStemAudioAlert(msg) {
+        var doc = global.document;
+        if (!doc) return;
+        var alertEl = doc.getElementById('stemAudioAlert');
+        if (!alertEl) return;
+        if (msg) {
+            alertEl.textContent = msg;
+            alertEl.style.display = 'block';
+        } else {
+            alertEl.textContent = '';
+            alertEl.style.display = 'none';
+        }
+    }
+
+    function updateStemAudioControlsUI(playing) {
+        var doc = global.document;
+        if (!doc) return;
+        var toggleBtn = doc.getElementById('stemAudioToggle');
+        if (toggleBtn) {
+            toggleBtn.innerHTML = playing
+                ? '<i class="bi bi-pause-fill"></i><span>暂停</span>'
+                : '<i class="bi bi-play-fill"></i><span>播放</span>';
+        }
+        var timeEl = doc.getElementById('stemAudioTime');
+        var seekEl = doc.getElementById('stemAudioSeek');
+        if (activeStemAudio) {
+            var cur = Math.max(0, (activeStemAudio.currentTime || 0) - stemAudioStart);
+            var rawDur = isFinite(activeStemAudio.duration) ? activeStemAudio.duration : 0;
+            var clipDur = (stemAudioEnd > stemAudioStart)
+                ? (stemAudioEnd - stemAudioStart)
+                : Math.max(0, rawDur - stemAudioStart);
+            if (timeEl) {
+                timeEl.textContent = clipDur > 0
+                    ? (formatAudioClock(cur) + ' / ' + formatAudioClock(clipDur))
+                    : formatAudioClock(cur);
+            }
+            if (seekEl && clipDur > 0) {
+                var pct = Math.max(0, Math.min(100, (cur / clipDur) * 100));
+                seekEl.value = String(pct);
+            }
+        }
+    }
+
+    function seekStemAudioToStart() {
+        if (!activeStemAudio) return;
+        try {
+            if (stemAudioStart >= 0) {
+                activeStemAudio.currentTime = stemAudioStart;
+            }
+        } catch (e) { }
+    }
+
+    function pauseStemAudio() {
+        if (!activeStemAudio) return;
+        try {
+            if (typeof activeStemAudio.pause === 'function') {
+                activeStemAudio.pause();
+            }
+        } catch (e) { }
+        updateStemAudioControlsUI(false);
+    }
+
+    function stopStemAudio(opts) {
+        opts = opts || {};
+        if (!activeStemAudio) return;
+        var el = activeStemAudio;
+        try {
+            if (typeof el.pause === 'function') {
+                el.pause();
+            }
+            if (typeof el.currentTime === 'number') {
+                el.currentTime = stemAudioStart;
+            }
+        } catch (e) { }
+        if (opts.clearSrc) {
+            try {
+                if (typeof el.removeAttribute === 'function') {
+                    el.removeAttribute('src');
+                }
+                if (typeof el.load === 'function') {
+                    el.load();
+                }
+            } catch (e) { }
+            activeStemAudio = null;
+            stemAudioStart = 0;
+            stemAudioEnd = 0;
+            return;
+        }
+        updateStemAudioControlsUI(false);
+    }
+
+    function toggleStemAudio() {
+        if (!activeStemAudio) return;
+        if (activeStemAudio.paused) {
+            setStemAudioAlert('');
+            if (stemAudioEnd > stemAudioStart && (activeStemAudio.currentTime || 0) >= stemAudioEnd) {
+                seekStemAudioToStart();
+            }
+            safePlayMedia(activeStemAudio, function () {
+                setStemAudioAlert('音频播放失败，请手动重试。');
+                updateStemAudioControlsUI(false);
+            });
+        } else {
+            pauseStemAudio();
+        }
+    }
+
+    function replayStemAudio() {
+        if (!activeStemAudio) return;
+        setStemAudioAlert('');
+        seekStemAudioToStart();
+        safePlayMedia(activeStemAudio, function () {
+            setStemAudioAlert('浏览器拦截了播放，请再次点击「播放」。');
+            updateStemAudioControlsUI(false);
+        });
+    }
+
+    function initStemAudioForProblem(opts) {
+        var doc = global.document;
+        opts = opts || {};
+        if (!doc) return;
+        var audioEl = doc.getElementById('stemAudio');
+        if (!audioEl) {
+            activeStemAudio = null;
+            stemAudioStart = 0;
+            stemAudioEnd = 0;
+            return;
+        }
+        var meta = doc.getElementById('problemMeta');
+        var rawStart = meta ? parseFloat(meta.getAttribute('data-audio-start')) : 0;
+        var rawEnd = meta ? parseFloat(meta.getAttribute('data-audio-end')) : 0;
+        stemAudioStart = (isFinite(rawStart) && rawStart > 0) ? rawStart : 0;
+        stemAudioEnd = (isFinite(rawEnd) && rawEnd > stemAudioStart) ? rawEnd : 0;
+        activeStemAudio = audioEl;
+        setStemAudioAlert('');
+        updateStemAudioControlsUI(false);
+
+        if (typeof audioEl.addEventListener === 'function') {
+            audioEl.addEventListener('loadedmetadata', function () {
+                if (activeStemAudio !== audioEl) return;
+                if (stemAudioStart > 0) seekStemAudioToStart();
+                updateStemAudioControlsUI(!audioEl.paused);
+            });
+            audioEl.addEventListener('loadstart', function () {
+                if (activeStemAudio !== audioEl) return;
+                setStemAudioAlert('');
+            });
+            audioEl.addEventListener('playing', function () {
+                if (activeStemAudio !== audioEl) return;
+                setStemAudioAlert('');
+                updateStemAudioControlsUI(true);
+            });
+            audioEl.addEventListener('pause', function () {
+                if (activeStemAudio !== audioEl) return;
+                updateStemAudioControlsUI(false);
+            });
+            audioEl.addEventListener('ended', function () {
+                if (activeStemAudio !== audioEl) return;
+                seekStemAudioToStart();
+                updateStemAudioControlsUI(false);
+            });
+            audioEl.addEventListener('timeupdate', function () {
+                if (activeStemAudio !== audioEl) return;
+                if (stemAudioEnd > stemAudioStart && (audioEl.currentTime || 0) >= stemAudioEnd) {
+                    stopStemAudio();
+                    return;
+                }
+                updateStemAudioControlsUI(!audioEl.paused);
+            });
+            audioEl.addEventListener('error', function () {
+                if (activeStemAudio !== audioEl) return;
+                setStemAudioAlert('音频加载失败，请检查网络或文件。');
+                updateStemAudioControlsUI(false);
+            });
+        }
+
+        var toggleBtn = doc.getElementById('stemAudioToggle');
+        if (toggleBtn && typeof toggleBtn.addEventListener === 'function') {
+            toggleBtn.addEventListener('click', toggleStemAudio);
+        }
+        var replayBtn = doc.getElementById('stemAudioReplay');
+        if (replayBtn && typeof replayBtn.addEventListener === 'function') {
+            replayBtn.addEventListener('click', replayStemAudio);
+        }
+        var seekEl = doc.getElementById('stemAudioSeek');
+        if (seekEl && typeof seekEl.addEventListener === 'function') {
+            seekEl.addEventListener('input', function () {
+                if (!activeStemAudio) return;
+                var rawDur = isFinite(activeStemAudio.duration) ? activeStemAudio.duration : 0;
+                var clipDur = (stemAudioEnd > stemAudioStart)
+                    ? (stemAudioEnd - stemAudioStart)
+                    : Math.max(0, rawDur - stemAudioStart);
+                if (clipDur > 0) {
+                    var pct = Math.max(0, Math.min(100, parseFloat(seekEl.value) || 0));
+                    try {
+                        activeStemAudio.currentTime = stemAudioStart + (clipDur * pct / 100);
+                    } catch (e) { }
+                    updateStemAudioControlsUI(!activeStemAudio.paused);
+                }
+            });
+        }
+
+        if (stemAudioStart > 0 && (audioEl.readyState || 0) >= 1) {
+            seekStemAudioToStart();
+        }
+        if (opts.autoPlay) {
+            var startAutoPlay = function () {
+                if (activeStemAudio !== audioEl) return;
+                if (stemAudioStart > 0) seekStemAudioToStart();
+                safePlayMedia(audioEl, function () {
+                    setStemAudioAlert('浏览器拦截了自动播放，请点击「播放」手动播放。');
+                    updateStemAudioControlsUI(false);
+                });
+            };
+            if (stemAudioStart > 0 && (audioEl.readyState || 0) < 1 && typeof audioEl.addEventListener === 'function') {
+                var autoPlayFired = false;
+                audioEl.addEventListener('loadedmetadata', function () {
+                    if (autoPlayFired) return;
+                    autoPlayFired = true;
+                    startAutoPlay();
+                });
+            } else {
+                startAutoPlay();
+            }
+        }
+    }
+
+    function bindLightboxListeners() {
+        var doc = global.document;
+        if (!doc || lightboxListenersBound) return;
+        lightboxListenersBound = true;
+        var box = doc.getElementById('mediaLightbox');
+        var closeBtn = doc.getElementById('mediaLightboxClose');
+        if (box && typeof box.addEventListener === 'function') {
+            box.addEventListener('click', function (ev) {
+                if (!ev || ev.target === box) {
+                    closeMediaLightbox();
+                }
+            });
+        }
+        if (closeBtn && typeof closeBtn.addEventListener === 'function') {
+            closeBtn.addEventListener('click', closeMediaLightbox);
+        }
+    }
+
+    function openMediaLightbox(src, alt) {
+        var doc = global.document;
+        if (!doc || !src) return;
+        bindLightboxListeners();
+        var box = doc.getElementById('mediaLightbox');
+        var img = doc.getElementById('mediaLightboxImg');
+        if (!box || !img) return;
+        img.src = src;
+        img.alt = alt || '放大图片';
+        box.style.display = 'flex';
+        lightboxOpen = true;
+    }
+
+    function closeMediaLightbox() {
+        var doc = global.document;
+        lightboxOpen = false;
+        if (!doc) return;
+        var box = doc.getElementById('mediaLightbox');
+        var img = doc.getElementById('mediaLightboxImg');
+        if (box) box.style.display = 'none';
+        if (img) {
+            if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+            else img.src = '';
+        }
+    }
+
+    function isMediaLightboxOpen() {
+        return lightboxOpen;
+    }
+
+    function playRing() {
+        pauseStemAudio();
+        ensureAudio();
+        safePlayMedia(audioRing);
     }
 
     function playTimer() {
         ensureAudio();
-        if (audioTimer && typeof audioTimer.play === 'function') {
-            audioTimer.play();
-        }
+        safePlayMedia(audioTimer);
     }
 
     function initToasts() {
@@ -293,9 +597,12 @@
         var doc = global.document;
         var state = RD.state.DisplayState;
         state.isReadOnlyPaused = !!paused;
+        if (paused) {
+            stopStemAudio();
+        }
         if (!doc) return;
         var ids = [
-            'nextproblem', 'reshowproblem', 'showanswer',
+            'nextproblem', 'reshowproblem', 'showanswer', 'nextinfo', 'problemsettings',
             'ResponderSwitcher', 'ResponderResumeTimer', 'ResponderSettings',
             'RoundSwitcher', 'RoundResumeTimer', 'RoundSettings',
             'IntervalStart', 'IntervalSet', 'IntervalStop'
@@ -511,6 +818,14 @@
         notifySuccess: notifySuccess,
         playRing: playRing,
         playTimer: playTimer,
+        initStemAudioForProblem: initStemAudioForProblem,
+        pauseStemAudio: pauseStemAudio,
+        stopStemAudio: stopStemAudio,
+        toggleStemAudio: toggleStemAudio,
+        replayStemAudio: replayStemAudio,
+        openMediaLightbox: openMediaLightbox,
+        closeMediaLightbox: closeMediaLightbox,
+        isMediaLightboxOpen: isMediaLightboxOpen,
         showToast: showToast,
         hideToast: hideToast,
         hideAllScoringToasts: hideAllScoringToasts,
