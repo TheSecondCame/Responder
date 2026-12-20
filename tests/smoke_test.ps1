@@ -279,6 +279,97 @@ if (-not (Test-Path $AssetsDir)) {
 }
 $resolvedAssets = (Resolve-Path $AssetsDir).Path
 
+
+# QA: exercise the actual GUI executable (not --console) from a fresh deployment copy.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ResponderGuiQa {
+    [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr GetDlgItem(IntPtr parent, int id);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int max);
+    [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, UIntPtr wp, IntPtr lp, uint flags, uint timeout, out UIntPtr result);
+    public static void Command(IntPtr parent, int buttonId) {
+        IntPtr control = GetDlgItem(parent, buttonId);
+        if (control == IntPtr.Zero || !IsWindowVisible(control) || !IsWindowEnabled(control))
+            throw new Exception("GUI control unavailable: " + buttonId);
+        UIntPtr result;
+        if (SendMessageTimeoutW(parent, 0x111, (UIntPtr)(uint)buttonId, control, 2, 3000, out result) == IntPtr.Zero)
+            throw new Exception("GUI did not process command: " + buttonId);
+    }
+}
+"@
+$guiScratch = Join-Path $env:TEMP ("Responder GUI 测试 " + [guid]::NewGuid().ToString("N"))
+$guiProc = $null
+function Wait-ResponderQa([scriptblock]$Check, [string]$FailureMessage) {
+    $until = (Get-Date).AddSeconds(20)
+    do {
+        $guiProc.Refresh()
+        if ($guiProc.HasExited) { throw "GUI exited prematurely: $($guiProc.ExitCode)" }
+        if (& $Check) { return }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $until)
+    throw $FailureMessage
+}
+try {
+    New-Item -ItemType Directory -Path $guiScratch | Out-Null
+    $guiExe = Join-Path $guiScratch "Server.exe"
+    Copy-Item -LiteralPath $resolvedExe -Destination $guiExe
+    Copy-Item -LiteralPath $resolvedAssets -Destination (Join-Path $guiScratch "assets") -Recurse
+    $baseUrlGui = "http://127.0.0.1:$Port"
+    $guiProc = Start-Process -FilePath $guiExe -ArgumentList @("--port", "$Port") -WorkingDirectory $env:TEMP -PassThru
+    Wait-ResponderQa {
+        $handle = $guiProc.MainWindowHandle
+        if ($handle -eq [IntPtr]::Zero) { return $false }
+        $class = [Text.StringBuilder]::new(128)
+        [void][ResponderGuiQa]::GetClassNameW($handle, $class, $class.Capacity)
+        return ($class.ToString() -eq "ResponderManagerWnd" -and [ResponderGuiQa]::IsWindowVisible($handle))
+    } "Default GUI main window was not created"
+    $guiHandle = $guiProc.MainWindowHandle
+    Write-Host "GUI main window visible; clean deployment in a Unicode path opened correctly."
+    foreach ($tab in @(@{Id=1101; Child=1114}, @{Id=1102; Child=1107}, @{Id=1103; Child=1112}, @{Id=1100; Child=1010})) {
+        [ResponderGuiQa]::Command($guiHandle, $tab.Id)
+        $child = [ResponderGuiQa]::GetDlgItem($guiHandle, $tab.Child)
+        if ($child -eq [IntPtr]::Zero -or -not [ResponderGuiQa]::IsWindowVisible($child)) {
+            throw "GUI tab failed to display its content: $($tab.Id)"
+        }
+    }
+    Write-Host "GUI service, problems, matches, settings tabs passed."
+    for ($cycle = 1; $cycle -le 2; $cycle++) {
+        [ResponderGuiQa]::Command($guiHandle, 1010)
+        Wait-ResponderQa {
+            try {
+                $page = Invoke-WebRequest -Uri "$baseUrlGui/" -UseBasicParsing -TimeoutSec 2
+                return ($page.StatusCode -eq 200 -and $page.Content -match "Responder" -and [ResponderGuiQa]::IsWindowEnabled([ResponderGuiQa]::GetDlgItem($guiHandle, 1011)))
+            } catch { return $false }
+        } "GUI service failed to become available (cycle $cycle)"
+        [ResponderGuiQa]::Command($guiHandle, 1011)
+        Wait-ResponderQa {
+            if (-not [ResponderGuiQa]::IsWindowEnabled([ResponderGuiQa]::GetDlgItem($guiHandle, 1010))) { return $false }
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+            try { $listener.Start(); return $true } catch { return $false } finally { $listener.Stop() }
+        } "GUI service failed to release port (cycle $cycle)"
+        Write-Host "GUI service start/HTTP/stop cycle $cycle passed."
+    }
+    if (-not $guiProc.CloseMainWindow()) { throw "GUI close request failed" }
+    if (-not $guiProc.WaitForExit(10000)) { throw "GUI did not exit cleanly" }
+    if ($guiProc.ExitCode -ne 0) { throw "GUI exited with code $($guiProc.ExitCode)" }
+    if (-not (Test-Path -LiteralPath (Join-Path $guiScratch "server.log"))) { throw "GUI failed to create its log in the application directory" }
+    Write-Host "GUI clean shutdown and exe-relative logs passed."
+} catch {
+    $guiLog = Join-Path $guiScratch "server.log"
+    if (Test-Path -LiteralPath $guiLog) { Get-Content -LiteralPath $guiLog -Encoding UTF8 | Write-Host }
+    throw
+} finally {
+    if ($guiProc -and -not $guiProc.HasExited) {
+        Stop-Process -Id $guiProc.Id -Force -ErrorAction SilentlyContinue
+        [void]$guiProc.WaitForExit(5000)
+    }
+    Remove-Item -LiteralPath $guiScratch -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # Fail fast if the target TCP port is already bound before starting Server.exe
 try {
     $probeListener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
