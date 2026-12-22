@@ -29,11 +29,19 @@ struct ProblemMedia
 		return {};
 	}
 
+	static std::string normalize_jpeg(const std::string& name)
+	{
+		if (name.size() == 69 && name.compare(64, 5, ".jpeg") == 0 &&
+			name.find_first_not_of("0123456789abcdef") == 64)
+			return name.substr(0, 64) + ".jpg";
+		return name;
+	}
+
 	bool load(const nlohmann::json& j, bool choice)
 	{
 		try
 		{
-			image = j.value("image", std::string{});
+			image = normalize_jpeg(j.value("image", std::string{}));
 			audio = j.value("audio", std::string{});
 			images = {};
 			if (j.contains("images"))
@@ -41,6 +49,12 @@ struct ProblemMedia
 				if (!choice || !j["images"].is_array() || j["images"].size() != 4) return false;
 				j["images"].get_to(images);
 			}
+			else if (j.contains("option_images"))
+			{
+				if (!choice || !j["option_images"].is_array() || j["option_images"].size() != 4) return false;
+				j["option_images"].get_to(images);
+			}
+			for (auto& img : images) img = normalize_jpeg(img);
 			auto valid_image = [](const auto& s) { return s.empty() || mime(s).starts_with("image/"); };
 			return valid_image(image) && (audio.empty() || mime(audio).starts_with("audio/"))
 				&& std::all_of(images.begin(), images.end(), valid_image);
@@ -65,11 +79,29 @@ struct ProblemMetadata
 	ProblemMedia media;
 	bool operator==(const ProblemMetadata&) const = default;
 
-	// Until the competition renderer supports media (#58), a ready record
-	// can be reviewed but must not consume a text-only draw slot.
+	// Competition renderer now supports media (#58); drafts, unattached pending_media
+	// placeholders, and questions with missing referenced media files remain blocked
+	// from entering the draw pool.
+	template <typename MediaExistsFn>
+	bool drawable(const MediaExistsFn& media_exists) const
+	{
+		if (status != "ready" || !pending_media.empty())
+			return false;
+		if (!media.image.empty() && !media_exists(media.image))
+			return false;
+		if (!media.audio.empty() && !media_exists(media.audio))
+			return false;
+		for (const auto& img : media.images)
+		{
+			if (!img.empty() && !media_exists(img))
+				return false;
+		}
+		return true;
+	}
+
 	bool drawable() const
 	{
-		return status == "ready" && pending_media.empty() && media.empty();
+		return status == "ready" && pending_media.empty();
 	}
 
 	bool load(const nlohmann::json& j, bool choice)

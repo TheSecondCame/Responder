@@ -77,10 +77,31 @@ namespace
 	// 题库管理（原 Problems Generator 的功能，现已并入服务端）
 	problem_manage_page pmp;
 	problem_manage_handler pmh;
-	problem_authoring_handler authoring_handler;
 	problem_review_handler prh;
 	problem_review_cancel_handler prch;
 	problem_review_delete_handler prdh;
+
+	problem_media_get_handler pmgh;
+	problem_media_upload_handler pmuh;
+	problem_media_upload_init_handler pmuih;
+	problem_media_upload_chunk_handler pmuch;
+	problem_media_upload_commit_handler pmucmh;
+	problem_media_upload_abort_handler pmuah;
+	problem_api_list_handler palh;
+	problem_api_item_handler paih;
+	problem_api_create_handler pach;
+	problem_api_update_handler pauh;
+	problem_api_delete_handler padh;
+
+	problem_package_upload_init_handler ppuih;
+	problem_package_upload_chunk_handler ppuch;
+	problem_package_upload_finalize_handler ppufh;
+	problem_package_inspect_handler ppih;
+	problem_package_merge_handler ppmh;
+	problem_package_abort_handler ppah;
+	problem_package_export_handler ppeh;
+	problem_media_gc_handler pmgch;
+	problem_authoring_handler authoring_handler;
 
 	// 注册全部路由
 	void register_handlers(httplib::Server& svr)
@@ -115,10 +136,32 @@ namespace
 
 		pmp.set_handler(svr);
 		pmh.set_handler(svr);
-		authoring_handler.set_handler(svr);
 		prh.set_handler(svr);
 		prch.set_handler(svr);
 		prdh.set_handler(svr);
+
+		// Static /main/problems/media/gc MUST be registered before regex /main/problems/media/([^/]+)
+		pmgch.set_handler(svr);
+		pmgh.set_handler(svr);
+		pmuh.set_handler(svr);
+		pmuih.set_handler(svr);
+		pmuch.set_handler(svr);
+		pmucmh.set_handler(svr);
+		pmuah.set_handler(svr);
+		palh.set_handler(svr);
+		paih.set_handler(svr);
+		pach.set_handler(svr);
+		pauh.set_handler(svr);
+		padh.set_handler(svr);
+
+		ppuih.set_handler(svr);
+		ppuch.set_handler(svr);
+		ppufh.set_handler(svr);
+		ppih.set_handler(svr);
+		ppmh.set_handler(svr);
+		ppah.set_handler(svr);
+		ppeh.set_handler(svr);
+		authoring_handler.set_handler(svr);
 	}
 	void cleanup_upload_tmp_dir()
 	{
@@ -257,9 +300,14 @@ void initialize()
 			// alongside existing files must still enter maintenance mode.
 			std::error_code ec;
 			if (std::filesystem::is_empty("data/problems", ec) && !ec)
+			{
+				std::cout << "[INFO] No problem_list.json found yet; initialized empty problem bank." << std::endl;
 				pl.integrity_ok = true;
+			}
 			else
-				std::cout << "[WARN] Problem bank initial load incomplete or missing." << std::endl;
+			{
+				std::cout << "[ERROR] problem_list.json is missing while data/problems is not empty; entering maintenance mode." << std::endl;
+			}
 		}
 	}
 	pl_unused = pl;
@@ -360,6 +408,7 @@ void stop()
 {
 	auth::revoke_all_sessions();
 	cancel_web_problem_review_jobs();
+	cancel_web_ai_authoring_jobs();
 	std::unique_lock<std::mutex> lock(g_stop_mutex);
 	g_stop_requested = true;
 	if (g_stop_dispatched && g_server.is_running())

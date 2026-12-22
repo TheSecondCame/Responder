@@ -4,6 +4,7 @@
 // Copyright (C) 2023-2026 Science & Technology Association of Chengdu No.7 High School (STA). All Rights Reserved.
 
 #include "problem_bank_service.h"
+#include "media_service.h"
 #include "responder_competition.h"
 #include "functions.h"
 #include "encoding.h"
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -225,11 +227,33 @@ namespace
 	}
 
 	template <typename T>
-	int choose_round_complexity_group(const std::vector<std::pair<T, int>>& list, size_t team_count)
+	void fill_drawn_problem(const T& chosen, int type, DrawnProblem& out)
+	{
+		out = DrawnProblem{};
+		out.type = type;
+		out.id = chosen.id;
+		out.content = chosen.content;
+		out.answer = chosen.answer;
+		out.uid = chosen.uid;
+		out.status = effective_problem_status(chosen.status);
+		out.image = chosen.image;
+		out.audio = chosen.audio;
+		out.audio_start = chosen.audio_start;
+		out.audio_end = chosen.audio_end;
+		fill_drawn_extras(chosen, out.extras);
+		if constexpr (std::is_same_v<T, problem_choice>)
+		{
+			for (size_t i = 0; i < 4; ++i)
+				out.option_images[i] = chosen.option_images[i];
+		}
+	}
+
+	template <typename T>
+	int choose_round_complexity_group(const std::vector<std::pair<T, int>>& list, size_t team_count, const std::string& problem_dir)
 	{
 		int spare_count[4] = { 0, 0, 0, 0 };
 		for (int level = 1; level <= 3; ++level)
-			spare_count[level] = problem_list::count_unused(list, level);
+			spare_count[level] = problem_list::count_unused(list, level, problem_dir);
 
 		if (spare_count[1] < static_cast<int>(team_count)
 			&& spare_count[2] < static_cast<int>(team_count)
@@ -255,7 +279,8 @@ namespace
 		int requested_complexity,
 		const char* type_label,
 		DrawnProblem& out,
-		std::ostream& log)
+		std::ostream& log,
+		const std::string& problem_dir)
 	{
 		if (unused_group.empty())
 		{
@@ -264,11 +289,27 @@ namespace
 		}
 
 		std::vector<size_t> valid_indices;
+		size_t skipped_missing_media = 0;
 		valid_indices.reserve(unused_group.size());
 		for (size_t i = 0; i < unused_group.size(); ++i)
 		{
-			if (unused_group[i].first.id > 0 && unused_group[i].first.meta.drawable() && !unused_group[i].second)
-				valid_indices.push_back(i);
+			if (unused_group[i].first.id <= 0
+				|| !problem_list::is_drawable(unused_group[i])
+				|| !unused_group[i].first.meta.drawable())
+			{
+				continue;
+			}
+			if (has_missing_media(unused_group[i].first, problem_dir))
+			{
+				++skipped_missing_media;
+				continue;
+			}
+			valid_indices.push_back(i);
+		}
+		if (skipped_missing_media > 0)
+		{
+			log << "[WARN] Skipped " << skipped_missing_media << " unused " << type_label
+				<< " problem(s) due to missing media file(s) in " << problem_dir << std::endl;
 		}
 		if (valid_indices.empty())
 		{
@@ -300,11 +341,7 @@ namespace
 		}
 
 		const T chosen = unused_group[pick_idx].first;
-		out.type = type;
-		out.id = chosen.id;
-		out.content = chosen.content;
-		out.answer = chosen.answer;
-		fill_drawn_extras(chosen, out.extras);
+		fill_drawn_problem(chosen, type, out);
 
 		comp_group.emplace_back(chosen, 1);
 		unused_group.erase(unused_group.begin() + static_cast<std::ptrdiff_t>(pick_idx));
@@ -619,18 +656,129 @@ namespace
 		std::ostream& log)
 	{
 	std::lock_guard<std::mutex> lock(problem_bank_mutex);
+		if (ProblemBankService::is_review_active())
+			throw std::runtime_error("AI 审查正在运行，请等待完成后再编辑题目。");
 		if (!live.integrity_ok)
 			throw std::runtime_error("当前题库存在完整性异常（维护模式），请先执行「转换题库」或「从备份恢复」修复后再试。");
-		if (draft.level < 0 || draft.level > 3)
+		ProblemRecord eff = draft;
+		// Reconcile flat fields and ProblemMetadata so callers using either representation stay in sync.
+		if (eff.status != original.status)
+			eff.meta.status = effective_problem_status(eff.status);
+		else if (eff.meta.status != original.meta.status)
+			eff.status = effective_problem_status(eff.meta.status);
+		else
+		{
+			const std::string unified = (eff.status == "draft" || eff.meta.status == "draft") ? "draft" : "ready";
+			eff.status = unified;
+			eff.meta.status = unified;
+		}
+		if (eff.image != original.image)
+			eff.meta.media.image = eff.image;
+		else if (eff.meta.media.image != original.meta.media.image)
+			eff.image = eff.meta.media.image;
+		else if (eff.image.empty() && !eff.meta.media.image.empty())
+			eff.image = eff.meta.media.image;
+		else
+			eff.meta.media.image = eff.image;
+		if (eff.audio != original.audio)
+			eff.meta.media.audio = eff.audio;
+		else if (eff.meta.media.audio != original.meta.media.audio)
+			eff.audio = eff.meta.media.audio;
+		else if (eff.audio.empty() && !eff.meta.media.audio.empty())
+			eff.audio = eff.meta.media.audio;
+		else
+			eff.meta.media.audio = eff.audio;
+		if (eff.type == 0)
+		{
+			if (eff.option_images != original.option_images)
+				eff.meta.media.images = eff.option_images;
+			else if (eff.meta.media.images != original.meta.media.images)
+				eff.option_images = eff.meta.media.images;
+			else if (!has_any_option_image(eff.option_images) && has_any_option_image(eff.meta.media.images))
+				eff.option_images = eff.meta.media.images;
+			else
+				eff.meta.media.images = eff.option_images;
+		}
+		else
+		{
+			eff.option_images = {};
+			eff.meta.media.images = {};
+		}
+		eff.image = media::normalize_media_filename(eff.image);
+		eff.meta.media.image = eff.image;
+		for (auto& oi : eff.option_images)
+			oi = media::normalize_media_filename(oi);
+		eff.meta.media.images = eff.option_images;
+		if (eff.meta.pending_media == "image" && (!eff.image.empty() || has_any_option_image(eff.option_images)))
+			eff.meta.pending_media.clear();
+		else if (eff.meta.pending_media == "audio" && !eff.audio.empty())
+			eff.meta.pending_media.clear();
+
+		if (eff.level < 0 || eff.level > 3)
 			throw std::runtime_error("无效的题目难度等级（允许范围 0~3）。");
+		if (!is_problem_status_valid(eff.status))
+			throw std::runtime_error("无效的题目状态（仅允许 ready 或 draft）。");
+		if (!eff.meta.pending_media.empty()
+			&& (eff.meta.status != "draft" || (eff.meta.pending_media != "image" && eff.meta.pending_media != "audio")))
+		{
+			throw std::runtime_error("待配媒体未补齐的题目必须保持草稿状态且仅允许 image/audio。");
+		}
+		if (!eff.image.empty() && (!media::is_valid_media_filename(eff.image) || !media::is_image_extension(eff.image)))
+			throw std::runtime_error("无效的题干图片文件名。");
+		if (!eff.audio.empty() && (!media::is_valid_media_filename(eff.audio) || !media::is_audio_extension(eff.audio)))
+			throw std::runtime_error("无效的题干音频文件名。");
+		if (!std::isfinite(eff.audio_start) || eff.audio_start < 0.0 || eff.audio_start > 86400.0
+			|| !std::isfinite(eff.audio_end) || eff.audio_end < 0.0 || eff.audio_end > 86400.0
+			|| (eff.audio_end > 0.0 && eff.audio_end <= eff.audio_start))
+		{
+			throw std::runtime_error("无效的音频播放起止时间。");
+		}
+		if (eff.type == 0)
+		{
+			for (size_t i = 0; i < 4; ++i)
+			{
+				if (!eff.option_images[i].empty()
+					&& (!media::is_valid_media_filename(eff.option_images[i]) || !media::is_image_extension(eff.option_images[i])))
+				{
+					throw std::runtime_error("无效的选择题选项图片文件名。");
+				}
+			}
+		}
+
+		const bool adding = (original.id == 0);
+		if (!eff.image.empty() && (adding || eff.image != original.image) && !media::media_file_exists(paths.problem_dir, eff.image))
+			throw std::runtime_error("题干图片文件不存在，可能已被清理，请重新上传。");
+		if (!eff.audio.empty() && (adding || eff.audio != original.audio) && !media::media_file_exists(paths.problem_dir, eff.audio))
+			throw std::runtime_error("题干音频文件不存在，可能已被清理，请重新上传。");
+		if (eff.type == 0)
+		{
+			for (size_t i = 0; i < 4; ++i)
+			{
+				const bool changed = adding || eff.option_images[i] != original.option_images[i];
+				if (!eff.option_images[i].empty() && changed && !media::media_file_exists(paths.problem_dir, eff.option_images[i]))
+					throw std::runtime_error("选项图片文件不存在，可能已被清理，请重新上传。");
+			}
+		}
 
 		problem_list next = live;
 		auto& items = next.*member;
-		const bool adding = (original.id == 0);
 		int id = original.id;
 		size_t target_idx = items.size();
 		if (adding)
 		{
+			if (!eff.uid.empty())
+			{
+				auto uid_exists = [&](const auto& vec) {
+					for (const auto& entry : vec)
+					{
+						if (entry.first.uid == eff.uid)
+							return true;
+					}
+					return false;
+				};
+				if (uid_exists(next.choice_problems) || uid_exists(next.completion_problems) || uid_exists(next.info_problems))
+					throw std::runtime_error("题目 UID 已存在，请勿重复创建。");
+			}
 			for (size_t i = 0; i < items.size(); ++i)
 			{
 				if (items[i].first.id != static_cast<int>(i + 1))
@@ -651,7 +799,7 @@ namespace
 				}
 			}
 			if (target_idx == items.size()
-				|| bank_ops::to_record(draft.type, items[target_idx].first) != original)
+				|| bank_ops::to_record(eff.type, items[target_idx].first) != original)
 			{
 				throw std::runtime_error("这道题已被其他操作更改。请取消并重新打开题目。");
 			}
@@ -663,15 +811,35 @@ namespace
 
 		T& p = items[target_idx].first;
 		p.id = id;
-		p.content = draft.stem;
-		p.answer = draft.answer;
-		p.complexity = draft.level;
-		p.tags = draft.tags;
-		p.meta = draft.meta;
+		p.content = eff.stem;
+		p.answer = eff.answer;
+		p.complexity = eff.level;
+		p.tags = eff.tags;
+		p.uid = eff.uid;
+		p.status = effective_problem_status(eff.status);
+		p.author = eff.author;
+		p.updated_by = eff.updated_by;
+		p.notes = eff.notes;
+		p.image = eff.image;
+		p.audio = eff.audio;
+		p.audio_start = eff.audio_start;
+		p.audio_end = eff.audio_end;
+		p.meta = eff.meta;
+		p.meta.status = p.status;
+		p.meta.media.image = p.image;
+		p.meta.media.audio = p.audio;
 		if constexpr (std::is_same_v<T, problem_choice>)
-			p.options = draft.lines;
+		{
+			p.options = eff.lines;
+			p.option_images = eff.option_images;
+			p.meta.media.images = p.option_images;
+		}
+		else
+		{
+			p.meta.media.images = {};
+		}
 		if constexpr (std::is_same_v<T, problem_info>)
-			p.info = draft.lines;
+			p.info = eff.lines;
 
 		problem_list next_unused = next;
 		next_unused.remove_used();
@@ -809,11 +977,34 @@ namespace bank_ops
 		return out;
 	}
 
+	static std::string format_clip_time_canonical(double v)
+	{
+		if (v <= 0.0 || !std::isfinite(v))
+			return "";
+		std::ostringstream ss;
+		ss << std::setprecision(10) << v;
+		return ss.str();
+	}
+
 	std::string compute_problem_content_hash(
 		int type,
 		const std::string& content,
 		const std::string& answer,
 		const std::vector<std::string>& extras)
+	{
+		return compute_problem_content_hash(type, content, answer, extras, "", "", {}, 0.0, 0.0);
+	}
+
+	std::string compute_problem_content_hash(
+		int type,
+		const std::string& content,
+		const std::string& answer,
+		const std::vector<std::string>& extras,
+		const std::string& image,
+		const std::string& audio,
+		const std::array<std::string, 4>& option_images,
+		double audio_start,
+		double audio_end)
 	{
 		std::string payload = std::to_string(type);
 		payload.push_back('\x1E');
@@ -825,14 +1016,70 @@ namespace bank_ops
 			payload.push_back('\x1F');
 			payload += ex;
 		}
+		const bool has_media_or_clip = !image.empty() || !audio.empty()
+			|| has_any_option_image(option_images)
+			|| audio_start > 0.0 || audio_end > 0.0;
+		if (has_media_or_clip)
+		{
+			payload.push_back('\x1D');
+			payload += image;
+			payload.push_back('\x1F');
+			payload += audio;
+			payload.push_back('\x1F');
+			payload += format_clip_time_canonical(audio_start);
+			payload.push_back('\x1F');
+			payload += format_clip_time_canonical(audio_end);
+			for (const auto& img : option_images)
+			{
+				payload.push_back('\x1F');
+				payload += img;
+			}
+		}
 		return sha256_hex(payload);
 	}
 
 	std::string compute_problem_content_hash(const ProblemRecord& rec)
 	{
-		const auto base = compute_problem_content_hash(rec.type, rec.stem, rec.answer, rec.lines);
-		if (rec.meta.media.empty() && rec.meta.pending_media.empty()) return base;
-		return sha256_hex(base + "|" + rec.meta.pending_media + "|" + rec.meta.media.fields().dump());
+		return compute_problem_content_hash(
+			rec.type, rec.stem, rec.answer, rec.lines,
+			rec.image, rec.audio, rec.option_images,
+			rec.audio_start, rec.audio_end);
+	}
+
+	std::string compute_problem_revision_hash(const ProblemRecord& rec)
+	{
+		std::string payload;
+		auto append = [&](const std::string& field) {
+			payload += std::to_string(field.size());
+			payload.push_back(':');
+			payload += field;
+			payload.push_back('\x1E');
+		};
+		append(std::to_string(rec.type));
+		append(std::to_string(rec.id));
+		append(std::to_string(rec.level));
+		append(rec.uid);
+		append(effective_problem_status(rec.status));
+		append(rec.meta.source);
+		append(rec.meta.pending_media);
+		append(rec.stem);
+		append(rec.answer);
+		append(std::to_string(rec.lines.size()));
+		for (const auto& line : rec.lines)
+			append(line);
+		append(std::to_string(rec.tags.size()));
+		for (const auto& tag : rec.tags)
+			append(tag);
+		append(rec.author);
+		append(rec.updated_by);
+		append(rec.notes);
+		append(rec.image);
+		append(rec.audio);
+		append(format_clip_time_canonical(rec.audio_start));
+		append(format_clip_time_canonical(rec.audio_end));
+		for (const auto& img : rec.option_images)
+			append(img);
+		return sha256_hex(payload);
 	}
 
 	bool parse_problems_stream(std::istream& in, problem_list& out, std::ostream& log, bool log_parsed)
@@ -999,16 +1246,13 @@ namespace bank_ops
 		return restored;
 	}
 
-	std::vector<ProblemTypeStat> collect_bank_stats(const problem_list& bank)
+	std::vector<ProblemTypeStat> collect_bank_stats(const problem_list& bank, const std::string& problem_dir)
 	{
-		auto excluded = [](const auto& entries) {
-			return static_cast<int>(std::count_if(entries.begin(), entries.end(),
-				[](const auto& e) { return !e.second && !e.first.meta.drawable(); }));
-		};
+		const std::string eff_dir = problem_dir.empty() ? bank.problem_dir : problem_dir;
 		return {
-			{ "选择题", static_cast<int>(bank.choice_problems.size()),     problem_list::count_unused(bank.choice_problems), excluded(bank.choice_problems) },
-			{ "填空题", static_cast<int>(bank.completion_problems.size()), problem_list::count_unused(bank.completion_problems), excluded(bank.completion_problems) },
-			{ "信息题", static_cast<int>(bank.info_problems.size()),       problem_list::count_unused(bank.info_problems), excluded(bank.info_problems) }
+			{ "选择题", static_cast<int>(bank.choice_problems.size()),     problem_list::count_unused(bank.choice_problems, eff_dir),     problem_list::count_draft(bank.choice_problems),     problem_list::count_missing_media(bank.choice_problems, eff_dir),     problem_list::count_unused_missing_media(bank.choice_problems, eff_dir) },
+			{ "填空题", static_cast<int>(bank.completion_problems.size()), problem_list::count_unused(bank.completion_problems, eff_dir), problem_list::count_draft(bank.completion_problems), problem_list::count_missing_media(bank.completion_problems, eff_dir), problem_list::count_unused_missing_media(bank.completion_problems, eff_dir) },
+			{ "信息题", static_cast<int>(bank.info_problems.size()),       problem_list::count_unused(bank.info_problems, eff_dir),       problem_list::count_draft(bank.info_problems),       problem_list::count_missing_media(bank.info_problems, eff_dir),       problem_list::count_unused_missing_media(bank.info_problems, eff_dir) }
 		};
 	}
 
@@ -1020,50 +1264,71 @@ namespace bank_ops
 			bank.info_problems.size());
 	}
 
+	bool has_media_questions(const problem_list& bank)
+	{
+		for (const auto& [p, u] : bank.choice_problems)
+		{
+			(void)u;
+			if (!p.image.empty() || !p.audio.empty())
+				return true;
+			for (const auto& oi : p.option_images)
+			{
+				if (!oi.empty())
+					return true;
+			}
+		}
+		for (const auto& [p, u] : bank.completion_problems)
+		{
+			(void)u;
+			if (!p.image.empty() || !p.audio.empty())
+				return true;
+		}
+		for (const auto& [p, u] : bank.info_problems)
+		{
+			(void)u;
+			if (!p.image.empty() || !p.audio.empty())
+				return true;
+		}
+		return false;
+	}
+
 	bool lookup_problem(const problem_list& bank, int type, int id, DrawnProblem& out)
 	{
 		if (id <= 0)
 			return false;
-		out = DrawnProblem{};
-		out.type = type;
-		out.id = id;
 
 		if (type == 0)
 		{
 			const problem_choice* p = find_problem_by_id(bank.choice_problems, id);
 			if (!p) return false;
-			out.content = p->content;
-			out.answer = p->answer;
-			fill_drawn_extras(*p, out.extras);
+			fill_drawn_problem(*p, type, out);
 			return true;
 		}
 		if (type == 1)
 		{
 			const problem_completion* p = find_problem_by_id(bank.completion_problems, id);
 			if (!p) return false;
-			out.content = p->content;
-			out.answer = p->answer;
+			fill_drawn_problem(*p, type, out);
 			return true;
 		}
 		if (type == 2)
 		{
 			const problem_info* p = find_problem_by_id(bank.info_problems, id);
 			if (!p) return false;
-			out.content = p->content;
-			out.answer = p->answer;
-			fill_drawn_extras(*p, out.extras);
+			fill_drawn_problem(*p, type, out);
 			return true;
 		}
 		return false;
 	}
 
-	int choose_round_complexity(const problem_list& bank, int type, size_t team_count)
+	int choose_round_complexity(const problem_list& bank, int type, size_t team_count, const std::string& problem_dir)
 	{
+		const std::string eff_dir = problem_dir.empty() ? bank.problem_dir : problem_dir;
 		switch (type)
 		{
-		case 0: return choose_round_complexity_group(bank.choice_problems, team_count);
-		case 1: return choose_round_complexity_group(bank.completion_problems, team_count);
-		case 2: return choose_round_complexity_group(bank.info_problems, team_count);
+		case 0: return choose_round_complexity_group(bank.choice_problems, team_count, eff_dir);
+		case 1: return choose_round_complexity_group(bank.completion_problems, team_count, eff_dir);
+		case 2: return choose_round_complexity_group(bank.info_problems, team_count, eff_dir);
 		default: return 0;
 		}
 	}
@@ -1075,19 +1340,23 @@ namespace bank_ops
 		int type,
 		int requested_complexity,
 		DrawnProblem& out,
-		std::ostream& log)
+		std::ostream& log,
+		const std::string& problem_dir)
 	{
+		const std::string eff_dir = !problem_dir.empty()
+			? problem_dir
+			: (!live_bank.problem_dir.empty() ? live_bank.problem_dir : unused_bank.problem_dir);
 		switch (type)
 		{
 		case 0:
 			return draw_problem_group(live_bank.choice_problems, unused_bank.choice_problems,
-				comp_problems.choice_problems, 0, requested_complexity, "choice", out, log);
+				comp_problems.choice_problems, 0, requested_complexity, "choice", out, log, eff_dir);
 		case 1:
 			return draw_problem_group(live_bank.completion_problems, unused_bank.completion_problems,
-				comp_problems.completion_problems, 1, requested_complexity, "completion", out, log);
+				comp_problems.completion_problems, 1, requested_complexity, "completion", out, log, eff_dir);
 		case 2:
 			return draw_problem_group(live_bank.info_problems, unused_bank.info_problems,
-				comp_problems.info_problems, 2, requested_complexity, "info", out, log);
+				comp_problems.info_problems, 2, requested_complexity, "info", out, log, eff_dir);
 		default:
 			return DrawStatus::InvalidType;
 		}
@@ -1193,6 +1462,29 @@ ProblemBankService::OperationResult ProblemBankService::run_convert_unlocked(
 		res.summary = blocking_reason;
 		log << res.summary << std::endl;
 		return res;
+	}
+
+	size_t existing_media_questions = 0;
+	auto count_media_q = [&](const auto& list) {
+		for (const auto& [p, u] : list)
+		{
+			(void)u;
+			if (!p.image.empty() || !p.audio.empty())
+				++existing_media_questions;
+		}
+	};
+	for (const auto& [p, u] : live.choice_problems)
+	{
+		(void)u;
+		if (!p.image.empty() || !p.audio.empty() || has_any_option_image(p.option_images))
+			++existing_media_questions;
+	}
+	count_media_q(live.completion_problems);
+	count_media_q(live.info_problems);
+	if (existing_media_questions > 0)
+	{
+		log << "[WARN] 当前题库包含 " << existing_media_questions
+			<< " 道多媒体题目；旧版 .txt 格式不支持图片/音频，本次转换前将强制备份现有题库并保留 media/ 目录。" << std::endl;
 	}
 
 	auto pre_swap_backup = [&]() -> bool {
@@ -1462,11 +1754,77 @@ ProblemBankService::OperationResult ProblemBankService::run_restore_unlocked(
 		log << "恢复前已将当前有效题库备份到 " << paths_.backup_dir << std::endl;
 		return true;
 	};
-	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true, wide_to_utf8(chosen_backup.wstring())))
+	auto stage_backup_media = [&](const std::string& staged_dir) -> bool {
+		std::error_code m_ec;
+		const fs::path backup_media = chosen_backup / L"media";
+		const bool bm_exists = fs::exists(backup_media, m_ec);
+		if (m_ec)
+		{
+			log << "恢复失败：无法访问备份媒体目录：" << m_ec.message() << std::endl;
+			return false;
+		}
+		if (!bm_exists)
+			return true;
+		if (!fs::is_directory(backup_media, m_ec) || m_ec)
+		{
+			log << "恢复失败：备份媒体路径不是有效目录。" << std::endl;
+			return false;
+		}
+
+		const fs::path staged_media = utf8_to_wide_path(staged_dir) / L"media";
+		fs::create_directories(staged_media, m_ec);
+		if (m_ec)
+		{
+			log << "恢复失败：无法创建临时媒体目录：" << m_ec.message() << std::endl;
+			return false;
+		}
+
+		for (fs::directory_iterator it(backup_media, m_ec), end; !m_ec && it != end; it.increment(m_ec))
+		{
+			std::error_code f_ec;
+			if (!it->is_regular_file(f_ec))
+			{
+				if (f_ec)
+				{
+					log << "恢复失败：无法检查备份媒体文件 " << wide_to_utf8(it->path().filename().wstring()) << ": " << f_ec.message() << std::endl;
+					return false;
+				}
+				continue;
+			}
+			const fs::path src_file = it->path();
+			const auto expected_size = fs::file_size(src_file, f_ec);
+			if (f_ec)
+			{
+				log << "恢复失败：无法读取备份媒体文件大小 " << wide_to_utf8(src_file.filename().wstring()) << ": " << f_ec.message() << std::endl;
+				return false;
+			}
+			const fs::path dst_file = staged_media / src_file.filename();
+			std::string link_err;
+			if (!media::hardlink_or_copy_file(src_file, dst_file, link_err, nullptr))
+			{
+				log << "恢复失败：复制或硬链接备份媒体文件失败 " << wide_to_utf8(src_file.filename().wstring()) << ": " << link_err << std::endl;
+				return false;
+			}
+			const bool dst_ok = fs::is_regular_file(dst_file, f_ec) && !f_ec;
+			const auto actual_size = dst_ok ? fs::file_size(dst_file, f_ec) : 0;
+			if (!dst_ok || f_ec || actual_size != expected_size)
+			{
+				log << "恢复失败：校验已暂存备份媒体文件失败 " << wide_to_utf8(src_file.filename().wstring()) << std::endl;
+				return false;
+			}
+		}
+		if (m_ec)
+		{
+			log << "恢复失败：遍历备份媒体目录失败：" << m_ec.message() << std::endl;
+			return false;
+		}
+		return true;
+	};
+	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true, true, stage_backup_media))
 	{
 		res.ok = false;
 		res.title = "恢复失败";
-		res.summary = "将备份写入当前题库目录失败，原有目录未改变。请查看执行日志。";
+		res.summary = "将备份写入当前题库或恢复备份媒体失败，原有题库与媒体未改变。请查看执行日志。";
 		return res;
 	}
 
@@ -2112,7 +2470,7 @@ DrawStatus ProblemBankService::draw_for_competition_unlocked(
 	DrawnProblem candidate;
 
 	const DrawStatus status = bank_ops::draw_problem(
-		next_pl, next_unused, next_comp_problems, type, requested_complexity, candidate, log);
+		next_pl, next_unused, next_comp_problems, type, requested_complexity, candidate, log, paths_.problem_dir);
 	if (status != DrawStatus::Ok)
 		return status;
 
@@ -2173,4 +2531,300 @@ int ProblemBankService::save_question(const ProblemRecord& draft, const ProblemR
 	default:
 		throw std::runtime_error("无效的题目类型。");
 	}
+}
+
+namespace
+{
+	std::filesystem::path gc_utf8_to_path(const std::string& utf8)
+	{
+		if (utf8.empty())
+			return std::filesystem::path();
+		const int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+		if (len <= 0)
+			return std::filesystem::path(utf8);
+		std::wstring wide(static_cast<size_t>(len), L'\0');
+		MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
+		return std::filesystem::path(std::move(wide));
+	}
+
+	void collect_media_refs_from_json(const json& node, std::unordered_set<std::string>& out_refs)
+	{
+		if (node.is_string())
+		{
+			const std::string& s = node.get_ref<const std::string&>();
+			if (media::is_valid_media_filename(s))
+				out_refs.insert(media::normalize_media_filename(s));
+			return;
+		}
+		if (node.is_array())
+		{
+			for (const auto& el : node)
+				collect_media_refs_from_json(el, out_refs);
+			return;
+		}
+		if (node.is_object())
+		{
+			for (auto it = node.begin(); it != node.end(); ++it)
+				collect_media_refs_from_json(it.value(), out_refs);
+		}
+	}
+
+	bool is_question_json_filename(const std::string& name)
+	{
+		auto check_prefix = [&](const char* prefix) {
+			const size_t plen = std::strlen(prefix);
+			if (name.size() <= plen + 5 || name.compare(0, plen, prefix) != 0)
+				return false;
+			if (name.compare(name.size() - 5, 5, ".json") != 0)
+				return false;
+			for (size_t i = plen; i < name.size() - 5; ++i)
+			{
+				if (name[i] < '0' || name[i] > '9')
+					return false;
+			}
+			return true;
+		};
+		return check_prefix("choice_") || check_prefix("completion_") || check_prefix("info_");
+	}
+
+	void scan_media_refs_from_bank_file(
+		const std::filesystem::path& file_path,
+		std::unordered_set<std::string>& out_refs,
+		std::vector<std::string>& out_warnings)
+	{
+		std::error_code ec;
+		if (!std::filesystem::exists(file_path, ec) || ec)
+			return;
+		if (!std::filesystem::is_regular_file(file_path, ec) || ec)
+			return;
+		std::ifstream fin(file_path, std::ios::binary);
+		if (!fin.is_open())
+		{
+			out_warnings.push_back("unreadable:" + wide_to_utf8(file_path.wstring()));
+			return;
+		}
+		json parsed = json::parse(fin, nullptr, false);
+		if (parsed.is_discarded())
+		{
+			out_warnings.push_back("invalid_json:" + wide_to_utf8(file_path.wstring()));
+			return;
+		}
+		collect_media_refs_from_json(parsed, out_refs);
+	}
+
+	void scan_media_refs_from_bank_dir(
+		const std::filesystem::path& dir,
+		std::unordered_set<std::string>& out_refs,
+		std::vector<std::string>& out_warnings)
+	{
+		std::error_code ec;
+		if (dir.empty() || !std::filesystem::exists(dir, ec) || ec || !std::filesystem::is_directory(dir, ec) || ec)
+			return;
+		scan_media_refs_from_bank_file(dir / L"problem_list.json", out_refs, out_warnings);
+		for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+		{
+			std::error_code f_ec;
+			if (!it->is_regular_file(f_ec) || f_ec)
+				continue;
+			const std::string fname = wide_to_utf8(it->path().filename().wstring());
+			if (is_question_json_filename(fname))
+				scan_media_refs_from_bank_file(it->path(), out_refs, out_warnings);
+		}
+		if (ec)
+			out_warnings.push_back("dir_scan_failed:" + wide_to_utf8(dir.wstring()));
+	}
+
+	void collect_media_refs_from_bank_memory(const problem_list& bank, std::unordered_set<std::string>& out_refs)
+	{
+		auto add = [&](const std::string& fn) {
+			if (!fn.empty() && media::is_valid_media_filename(fn))
+				out_refs.insert(media::normalize_media_filename(fn));
+		};
+		for (const auto& [p, u] : bank.choice_problems)
+		{
+			(void)u;
+			add(p.image);
+			add(p.audio);
+			for (const auto& oi : p.option_images)
+				add(oi);
+		}
+		for (const auto& [p, u] : bank.completion_problems)
+		{
+			(void)u;
+			add(p.image);
+			add(p.audio);
+		}
+		for (const auto& [p, u] : bank.info_problems)
+		{
+			(void)u;
+			add(p.image);
+			add(p.audio);
+		}
+	}
+
+	bool file_modified_within_seconds(const std::filesystem::path& p, int64_t grace_seconds)
+	{
+		if (grace_seconds <= 0)
+			return false;
+		WIN32_FILE_ATTRIBUTE_DATA data{};
+		if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &data))
+			return true; // 保守策略：无法读取时间戳则跳过
+		FILETIME now_ft{};
+		GetSystemTimeAsFileTime(&now_ft);
+		ULARGE_INTEGER u_now{};
+		u_now.LowPart = now_ft.dwLowDateTime;
+		u_now.HighPart = now_ft.dwHighDateTime;
+		ULARGE_INTEGER u_mod{};
+		u_mod.LowPart = data.ftLastWriteTime.dwLowDateTime;
+		u_mod.HighPart = data.ftLastWriteTime.dwHighDateTime;
+		if (u_mod.QuadPart >= u_now.QuadPart)
+			return true;
+		const uint64_t diff_100ns = u_now.QuadPart - u_mod.QuadPart;
+		const uint64_t grace_100ns = static_cast<uint64_t>(grace_seconds) * 10000000ULL;
+		return diff_100ns < grace_100ns;
+	}
+}
+
+void ProblemBankService::run_media_gc_unlocked(
+	bool dry_run,
+	int64_t grace_seconds,
+	size_t active_uploads,
+	const problem_list& live_bank,
+	MediaGcReport& out,
+	std::ostream& log) const
+{
+	out = MediaGcReport{};
+	if (ProblemBankService::is_review_active())
+	{
+		out.ok = false;
+		out.http_status = 409;
+		out.error = "review_active";
+		return;
+	}
+	if (active_uploads > 0)
+	{
+		out.ok = false;
+		out.http_status = 409;
+		out.error = "upload_active";
+		return;
+	}
+	if (!live_bank.integrity_ok)
+	{
+		out.ok = false;
+		out.http_status = 409;
+		out.error = "bank_integrity_error";
+		return;
+	}
+
+	std::unordered_set<std::string> refs;
+	collect_media_refs_from_bank_memory(live_bank, refs);
+	if (!paths_.problem_dir.empty())
+		scan_media_refs_from_bank_dir(gc_utf8_to_path(paths_.problem_dir), refs, out.warnings);
+	else
+		scan_media_refs_from_bank_file(gc_utf8_to_path(paths_.problem_list_file), refs, out.warnings);
+
+	// 扫描主备份（含 problem_list.json 及全部单题 JSON）
+	if (!paths_.backup_dir.empty())
+		scan_media_refs_from_bank_dir(gc_utf8_to_path(paths_.backup_dir), refs, out.warnings);
+
+	// 扫描全部历史备份（通常最近 10 代；与备份/恢复共用 resolve_backup_history_dir）
+	const std::filesystem::path hist_dir = resolve_backup_history_dir(paths_);
+	if (!hist_dir.empty())
+	{
+		std::error_code ec;
+		if (std::filesystem::exists(hist_dir, ec) && !ec && std::filesystem::is_directory(hist_dir, ec) && !ec)
+		{
+			for (std::filesystem::directory_iterator it(hist_dir, ec), end; !ec && it != end; it.increment(ec))
+			{
+				std::error_code d_ec;
+				if (it->is_directory(d_ec) && !d_ec)
+					scan_media_refs_from_bank_dir(it->path(), refs, out.warnings);
+			}
+			if (ec)
+				out.warnings.push_back("dir_scan_failed:" + wide_to_utf8(hist_dir.wstring()));
+		}
+	}
+
+	// 扫描全部比赛快照
+	if (!paths_.competitions_dir.empty())
+	{
+		std::error_code ec;
+		const std::filesystem::path comp_root = gc_utf8_to_path(paths_.competitions_dir);
+		if (std::filesystem::exists(comp_root, ec) && !ec && std::filesystem::is_directory(comp_root, ec) && !ec)
+		{
+			for (std::filesystem::directory_iterator it(comp_root, ec), end; !ec && it != end; it.increment(ec))
+			{
+				std::error_code d_ec;
+				if (it->is_directory(d_ec) && !d_ec)
+					scan_media_refs_from_bank_file(it->path() / L"problems.json", refs, out.warnings);
+			}
+			if (ec)
+				out.warnings.push_back("dir_scan_failed:" + wide_to_utf8(comp_root.wstring()));
+		}
+	}
+
+	if (!dry_run && !out.warnings.empty())
+	{
+		out.ok = false;
+		out.http_status = 409;
+		out.error = "scan_incomplete";
+		return;
+	}
+
+	const std::filesystem::path media_dir = media::media_dir_for_bank(paths_.problem_dir);
+	std::error_code ec;
+	if (media_dir.empty() || !std::filesystem::exists(media_dir, ec) || ec || !std::filesystem::is_directory(media_dir, ec) || ec)
+	{
+		out.ok = true;
+		out.http_status = 200;
+		return;
+	}
+
+	for (std::filesystem::directory_iterator it(media_dir, ec), end; !ec && it != end; it.increment(ec))
+	{
+		std::error_code f_ec;
+		if (!it->is_regular_file(f_ec) || f_ec)
+			continue;
+		const std::string fname = wide_to_utf8(it->path().filename().wstring());
+		if (!media::is_valid_media_filename(fname))
+			continue;
+		++out.scanned_files;
+		if (refs.count(fname) > 0)
+		{
+			++out.referenced_count;
+			continue;
+		}
+		if (file_modified_within_seconds(it->path(), grace_seconds))
+		{
+			++out.skipped_recent_count;
+			continue;
+		}
+		const uint64_t fsize = std::filesystem::file_size(it->path(), f_ec);
+		if (f_ec)
+			continue;
+		out.candidates.push_back({ fname, fsize });
+		out.reclaimable_bytes += fsize;
+	}
+
+	if (!dry_run)
+	{
+		for (const auto& item : out.candidates)
+		{
+			const std::filesystem::path target = media_dir / gc_utf8_to_path(item.filename);
+			std::error_code rm_ec;
+			if (std::filesystem::remove(target, rm_ec) && !rm_ec)
+			{
+				++out.deleted_count;
+				out.reclaimed_bytes += item.size;
+				log << "[Media GC] Deleted orphan media: " << item.filename << " (" << item.size << " bytes)" << std::endl;
+			}
+			else
+			{
+				out.warnings.push_back("delete_failed:" + item.filename);
+			}
+		}
+	}
+
+	out.ok = true;
+	out.http_status = 200;
 }

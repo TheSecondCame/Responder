@@ -10,6 +10,7 @@
 #include "problem_bank_service.h"
 #include "responder_problem.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -31,8 +32,25 @@ namespace review
 		std::string resolved_answer;
 		std::vector<std::string> extras;
 		std::vector<std::string> tags;
-		std::string hash;
+		std::string image;
+		std::string audio;
+		double audio_start = 0.0;
+		double audio_end = 0.0;
+		std::array<std::string, 4> option_images{};
 		ProblemMedia media;
+		std::string hash;
+
+		bool has_media() const
+		{
+			if (!image.empty() || !audio.empty() || !media.empty())
+				return true;
+			for (const auto& oi : option_images)
+			{
+				if (!oi.empty())
+					return true;
+			}
+			return false;
+		}
 	};
 
 	struct ReviewItemEntry
@@ -45,11 +63,28 @@ namespace review
 		std::string content;
 		std::string answer;
 		std::vector<std::string> extras;
-		std::string hash;
+		std::string image;
+		std::string audio;
+		double audio_start = 0.0;
+		double audio_end = 0.0;
+		std::array<std::string, 4> option_images{};
 		ProblemMedia media;
+		std::string hash;
 		double confidence = 0.0;
 		bool stale = false;
 		std::string status = "未用";
+
+		bool has_media() const
+		{
+			if (!image.empty() || !audio.empty() || !media.empty())
+				return true;
+			for (const auto& oi : option_images)
+			{
+				if (!oi.empty())
+					return true;
+			}
+			return false;
+		}
 	};
 
 	struct ReviewGroup

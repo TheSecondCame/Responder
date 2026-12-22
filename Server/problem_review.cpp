@@ -267,21 +267,59 @@ namespace review
 			return trimmed;
 		}
 
+		std::string short_media_hash(const std::string& filename)
+		{
+			return filename.size() > 12 ? filename.substr(0, 12) : filename;
+		}
+
+		std::string build_media_markers(const ReviewQuestionSnapshot& q)
+		{
+			std::string m;
+			if (!q.image.empty())
+				m += " [img:" + short_media_hash(q.image) + "]";
+			if (!q.audio.empty())
+			{
+				m += " [aud:" + short_media_hash(q.audio);
+				if (q.audio_start > 0.0 || q.audio_end > 0.0)
+				{
+					char range_buf[64]{};
+					std::snprintf(range_buf, sizeof(range_buf), ":%.2f-%.2f", q.audio_start, q.audio_end);
+					m += range_buf;
+				}
+				m += "]";
+			}
+			for (size_t i = 0; i < 4; ++i)
+			{
+				if (!q.option_images[i].empty())
+				{
+					m += " [optimg";
+					m.push_back(static_cast<char>('A' + i));
+					m += ":" + short_media_hash(q.option_images[i]) + "]";
+				}
+			}
+			return m;
+		}
+
 		std::string canonical_prescreen_text(const ReviewQuestionSnapshot& q)
 		{
+			std::string base;
 			if (q.type == 2)
 			{
-				std::string combined = q.content;
+				base = q.content;
 				for (const auto& clue : q.extras)
 				{
-					combined.push_back(' ');
-					combined += clue;
+					base.push_back(' ');
+					base += clue;
 				}
-				combined.push_back(' ');
-				combined += q.resolved_answer;
-				return combined;
+				base.push_back(' ');
+				base += q.resolved_answer;
 			}
-			return q.content;
+			else
+			{
+				base = q.content;
+			}
+			base += build_media_markers(q);
+			return base;
 		}
 
 		std::string format_iso8601_now(std::string* out_filename_stamp = nullptr)
@@ -390,7 +428,7 @@ namespace review
 
 		std::string endpoint_hash_for_cache(const ai::AiConfig& cfg)
 		{
-			return cfg.exact_endpoint ? bank_ops::sha256_hex("exact:" + cfg.endpoint) : ai::compute_endpoint_cache_digest(cfg.endpoint);
+			return ai::compute_endpoint_cache_digest(cfg.endpoint);
 		}
 
 		bool load_cached_analysis(
@@ -477,8 +515,32 @@ namespace review
 				{ "content", q.content },
 				{ "answer", q.resolved_answer }
 			};
-			if (!q.media.empty())
-				obj["media"] = q.media.fields();
+			if (q.has_media())
+			{
+				json media_meta = json::object();
+				if (!q.image.empty())
+					media_meta["image_hash"] = short_media_hash(q.image);
+				if (!q.audio.empty())
+				{
+					media_meta["audio_hash"] = short_media_hash(q.audio);
+					if (q.audio_start > 0.0 || q.audio_end > 0.0)
+					{
+						media_meta["audio_start"] = q.audio_start;
+						media_meta["audio_end"] = q.audio_end;
+					}
+				}
+				json opt_hashes = json::array();
+				bool any_opt_img = false;
+				for (size_t i = 0; i < 4; ++i)
+				{
+					opt_hashes.push_back(q.option_images[i].empty() ? "" : short_media_hash(q.option_images[i]));
+					if (!q.option_images[i].empty())
+						any_opt_img = true;
+				}
+				if (any_opt_img)
+					media_meta["option_image_hashes"] = std::move(opt_hashes);
+				obj["media"] = std::move(media_meta);
+			}
 			if (send_content)
 			{
 				obj["complexity"] = q.complexity;
@@ -501,6 +563,11 @@ namespace review
 			e.content = q.content;
 			e.answer = q.resolved_answer;
 			e.extras = q.extras;
+			e.image = q.image;
+			e.audio = q.audio;
+			e.audio_start = q.audio_start;
+			e.audio_end = q.audio_end;
+			e.option_images = q.option_images;
 			e.media = q.media;
 			e.hash = q.hash;
 			e.confidence = confidence;
@@ -692,7 +759,6 @@ namespace review
 
 		for (const auto& [p, flag] : bank.choice_problems)
 		{
-			if (!p.meta.pending_media.empty()) continue;
 			ReviewQuestionSnapshot s;
 			s.type = 0;
 			s.id = p.id;
@@ -703,13 +769,19 @@ namespace review
 			s.resolved_answer = resolve_choice_answer(p.answer, p.options);
 			s.extras = p.options;
 			s.tags = p.tags;
-			s.media = p.meta.media;
-			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(s.type, p));
+			s.image = p.image;
+			s.audio = p.audio;
+			s.audio_start = p.audio_start;
+			s.audio_end = p.audio_end;
+			s.option_images = p.option_images;
+			s.media.image = p.image;
+			s.media.audio = p.audio;
+			s.media.images = p.option_images;
+			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(0, p));
 			out.push_back(std::move(s));
 		}
 		for (const auto& [p, flag] : bank.completion_problems)
 		{
-			if (!p.meta.pending_media.empty()) continue;
 			ReviewQuestionSnapshot s;
 			s.type = 1;
 			s.id = p.id;
@@ -719,13 +791,17 @@ namespace review
 			s.answer = p.answer;
 			s.resolved_answer = trim_ascii(p.answer);
 			s.tags = p.tags;
-			s.media = p.meta.media;
-			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(s.type, p));
+			s.image = p.image;
+			s.audio = p.audio;
+			s.audio_start = p.audio_start;
+			s.audio_end = p.audio_end;
+			s.media.image = p.image;
+			s.media.audio = p.audio;
+			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(1, p));
 			out.push_back(std::move(s));
 		}
 		for (const auto& [p, flag] : bank.info_problems)
 		{
-			if (!p.meta.pending_media.empty()) continue;
 			ReviewQuestionSnapshot s;
 			s.type = 2;
 			s.id = p.id;
@@ -736,8 +812,13 @@ namespace review
 			s.resolved_answer = trim_ascii(p.answer);
 			s.extras = p.info;
 			s.tags = p.tags;
-			s.media = p.meta.media;
-			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(s.type, p));
+			s.image = p.image;
+			s.audio = p.audio;
+			s.audio_start = p.audio_start;
+			s.audio_end = p.audio_end;
+			s.media.image = p.image;
+			s.media.audio = p.audio;
+			s.hash = bank_ops::compute_problem_content_hash(bank_ops::to_record(2, p));
 			out.push_back(std::move(s));
 		}
 		return out;
@@ -747,29 +828,6 @@ namespace review
 		const std::vector<ReviewQuestionSnapshot>& snapshot,
 		const std::atomic<bool>* cancel_flag)
 	{
-		// Keep all three local indexes in the same media partition. A common
-		// placeholder stem must never join two different pictures or recordings.
-		std::map<std::string, std::vector<size_t>> partitions;
-		for (size_t i = 0; i < snapshot.size(); ++i)
-		{
-			if (cancel_flag && cancel_flag->load()) return {};
-			const auto& m = snapshot[i].media;
-			partitions[m.empty() ? std::string{} : m.fields().dump()].push_back(i);
-		}
-		if (partitions.size() > 1)
-		{
-			std::vector<ReviewGroup> groups;
-			for (const auto& [key, indices] : partitions)
-			{
-				if (cancel_flag && cancel_flag->load()) return {};
-				if (indices.size() < 2) continue;
-				std::vector<ReviewQuestionSnapshot> subset;
-				for (auto i : indices) subset.push_back(snapshot[i]);
-				for (auto& group : run_local_prescreen(subset, cancel_flag))
-					groups.push_back(std::move(group));
-			}
-			return groups;
-		}
 		const size_t n = snapshot.size();
 		if (n < 2)
 			return {};
@@ -1244,7 +1302,7 @@ namespace review
 			std::atomic<int> failed_batches{ 0 };
 
 			const std::string tag_system_prompt =
-				"你是竞赛题库考点标注助手。media 仅为媒体标识，不要推测媒体内容。请为每道题目提炼 1~3 个精准、标准化的中文核心考点标签"
+				"你是竞赛题库考点标注助手。请为每道题目提炼 1~3 个精准、标准化的中文核心考点标签"
 				"（例如 \"HTTP 状态码 404\"、\"阿拉伯半岛\"、\"二分查找\"），避免仅写泛学科词（如 \"地理\"、\"历史\"、\"计算机\"）。"
 				"请严格输出合法 JSON 对象，格式如下（禁止输出额外解释）："
 				"{\"items\":[{\"type\":0,\"id\":12,\"knowledge_points\":[\"考点1\",\"考点2\"],\"confidence\":0.90}]}。"
@@ -1615,7 +1673,7 @@ namespace review
 			if (!pending_clusters.empty())
 			{
 				const std::string verify_system_prompt =
-					"你是竞赛题库重复考点审查助手。media 是媒体标识，标识不同时不能仅因题干相同判重。下面给出一个候选题目组（每题含 type、id、题干、答案等）。"
+					"你是竞赛题库重复考点审查助手。下面给出一个候选题目组（每题含 type、id、题干、答案等）。"
 					"请判断组内哪些题目确实考查“同一核心考点/同一知识点”（即同一考点不同问法，比赛中不宜同时出现），"
 					"并将它们归为重复组；若只是同大类主题但考点不同（如分别考 HTTP 404 与 502），请勿归入。"
 					"请严格输出合法 JSON 对象："
@@ -1829,15 +1887,6 @@ namespace review
 
 		for (auto& fg : final_groups)
 		{
-			// Enforce after cache lookup and overlap merging, even if the LLM
-			// ignored the media markers or a local high-risk group was absorbed.
-			if (!fg.items.empty() && std::any_of(fg.items.begin(), fg.items.end(),
-				[&](const auto& item) { return item.media != fg.items.front().media; }))
-			{
-				fg.severity = "low";
-				fg.confidence = (std::min)(fg.confidence, 0.49);
-				fg.reason = "媒体不同，模型未查看图片或收听音频，请人工核对。";
-			}
 			std::sort(fg.items.begin(), fg.items.end(),
 				[](const ReviewItemEntry& a, const ReviewItemEntry& b) {
 					if (a.type != b.type) return a.type < b.type;
@@ -1959,7 +2008,7 @@ namespace review
 			json items_arr = json::array();
 			for (const auto& it : g.items)
 			{
-				items_arr.push_back({
+				json item_j = {
 					{ "type", it.type },
 					{ "id", it.id },
 					{ "complexity", it.complexity },
@@ -1968,12 +2017,30 @@ namespace review
 					{ "content", it.content },
 					{ "answer", it.answer },
 					{ "extras", it.extras },
-					{ "media", it.media.fields() },
 					{ "hash", it.hash },
 					{ "confidence", it.confidence },
 					{ "stale", it.stale },
 					{ "status", it.status }
-				});
+				};
+				if (!it.image.empty()) item_j["image"] = it.image;
+				if (!it.audio.empty())
+				{
+					item_j["audio"] = it.audio;
+					if (it.audio_start > 0.0) item_j["audio_start"] = it.audio_start;
+					if (it.audio_end > 0.0) item_j["audio_end"] = it.audio_end;
+				}
+				bool any_oi = false;
+				for (const auto& oi : it.option_images)
+				{
+					if (!oi.empty()) { any_oi = true; break; }
+				}
+				if (any_oi) item_j["option_images"] = it.option_images;
+				ProblemMedia media_out = it.media;
+				if (media_out.image.empty()) media_out.image = it.image;
+				if (media_out.audio.empty()) media_out.audio = it.audio;
+				if (media_out.images == std::array<std::string, 4>{} && any_oi) media_out.images = it.option_images;
+				if (!media_out.empty()) item_j["media"] = media_out.fields();
+				items_arr.push_back(std::move(item_j));
 			}
 			groups_arr.push_back({
 				{ "knowledge_point", g.knowledge_point },
@@ -2009,46 +2076,68 @@ namespace review
 	{
 		if (!j.is_object() || !j.contains("groups") || !j["groups"].is_array())
 			return std::nullopt;
+		auto get_bool = [](const nlohmann::json& obj, const char* key, bool def) -> bool {
+			auto it = obj.find(key);
+			return (it != obj.end() && it->is_boolean()) ? it->get<bool>() : def;
+		};
+		auto get_int = [](const nlohmann::json& obj, const char* key, int def) -> int {
+			auto it = obj.find(key);
+			if (it == obj.end() || !it->is_number_integer() || it->is_boolean()) return def;
+			const int64_t v = it->get<int64_t>();
+			if (v < (std::numeric_limits<int>::min)() || v > (std::numeric_limits<int>::max)()) return def;
+			return static_cast<int>(v);
+		};
+		auto get_double = [](const nlohmann::json& obj, const char* key, double def) -> double {
+			auto it = obj.find(key);
+			if (it == obj.end() || !it->is_number() || it->is_boolean()) return def;
+			const double v = it->get<double>();
+			return std::isfinite(v) ? v : def;
+		};
+		auto get_str = [](const nlohmann::json& obj, const char* key, const std::string& def = std::string{}) -> std::string {
+			auto it = obj.find(key);
+			return (it != obj.end() && it->is_string()) ? it->get<std::string>() : def;
+		};
+
 		ProblemReviewReport r;
-		r.ok = j.value("ok", true);
-		r.cancelled = j.value("cancelled", false);
-		r.scanned = j.value("scanned", 0);
-		r.skipped_cached = j.value("skipped_cached", 0);
-		r.newly_analyzed = j.value("newly_analyzed", 0);
-		r.failed_batches = j.value("failed_batches", 0);
-		r.untagged_count = j.value("untagged_count", 0);
-		r.skipped_broad_tags = j.value("skipped_broad_tags", 0);
-		r.local_candidates = j.value("local_candidates", 0);
-		r.model = j.value("model", std::string{});
-		r.generated_at = j.value("generated_at", std::string{});
-		r.ai_error = j.value("ai_error", std::string{});
-		r.report_file = !report_file.empty() ? report_file : j.value("report_file", std::string{});
-		r.bank_signature = j.value("bank_signature", std::string{});
-		r.stale_bank = j.value("stale_bank", false);
+		r.ok = get_bool(j, "ok", true);
+		r.cancelled = get_bool(j, "cancelled", false);
+		r.scanned = get_int(j, "scanned", 0);
+		r.skipped_cached = get_int(j, "skipped_cached", 0);
+		r.newly_analyzed = get_int(j, "newly_analyzed", 0);
+		r.failed_batches = get_int(j, "failed_batches", 0);
+		r.untagged_count = get_int(j, "untagged_count", 0);
+		r.skipped_broad_tags = get_int(j, "skipped_broad_tags", 0);
+		r.local_candidates = get_int(j, "local_candidates", 0);
+		r.model = get_str(j, "model");
+		r.generated_at = get_str(j, "generated_at");
+		r.ai_error = get_str(j, "ai_error");
+		r.report_file = !report_file.empty() ? report_file : get_str(j, "report_file");
+		r.bank_signature = get_str(j, "bank_signature");
+		r.stale_bank = get_bool(j, "stale_bank", false);
 
 		for (const auto& gj : j["groups"])
 		{
 			if (!gj.is_object() || !gj.contains("items") || !gj["items"].is_array())
 				continue;
 			ReviewGroup rg;
-			rg.knowledge_point = gj.value("knowledge_point", std::string{});
-			rg.severity = gj.value("severity", std::string("medium"));
-			rg.source = gj.value("source", std::string("ai"));
-			rg.reason = gj.value("reason", std::string{});
-			rg.confidence = gj.value("confidence", 0.0);
+			rg.knowledge_point = get_str(gj, "knowledge_point");
+			rg.severity = get_str(gj, "severity", "medium");
+			rg.source = get_str(gj, "source", "ai");
+			rg.reason = get_str(gj, "reason");
+			rg.confidence = get_double(gj, "confidence", 0.0);
 
 			for (const auto& ij : gj["items"])
 			{
 				if (!ij.is_object())
 					continue;
 				ReviewItemEntry e;
-				e.type = ij.value("type", 0);
-				e.id = ij.value("id", 0);
-				e.complexity = ij.value("complexity", 0);
-				e.used = ij.value("used", false);
-				e.type_name = ij.value("type_name", std::string(type_label_zh(e.type)));
-				e.content = ij.value("content", std::string{});
-				e.answer = ij.value("answer", std::string{});
+				e.type = get_int(ij, "type", 0);
+				e.id = get_int(ij, "id", 0);
+				e.complexity = get_int(ij, "complexity", 0);
+				e.used = get_bool(ij, "used", false);
+				e.type_name = get_str(ij, "type_name", std::string(type_label_zh(e.type)));
+				e.content = get_str(ij, "content");
+				e.answer = get_str(ij, "answer");
 				if (ij.contains("extras") && ij["extras"].is_array())
 				{
 					for (const auto& ex : ij["extras"])
@@ -2057,11 +2146,29 @@ namespace review
 							e.extras.push_back(ex.get<std::string>());
 					}
 				}
-				if (ij.contains("media") && !e.media.load(ij["media"], e.type == 0)) return std::nullopt;
-				e.hash = ij.value("hash", std::string{});
-				e.confidence = ij.value("confidence", rg.confidence);
-				e.stale = ij.value("stale", false);
-				e.status = ij.value("status", e.used ? std::string("已用") : std::string("未用"));
+				e.image = get_str(ij, "image");
+				e.audio = get_str(ij, "audio");
+				e.audio_start = get_double(ij, "audio_start", 0.0);
+				e.audio_end = get_double(ij, "audio_end", 0.0);
+				if (ij.contains("option_images") && ij["option_images"].is_array() && ij["option_images"].size() == 4)
+				{
+					for (size_t oi = 0; oi < 4; ++oi)
+					{
+						if (ij["option_images"][oi].is_string())
+							e.option_images[oi] = ij["option_images"][oi].get<std::string>();
+					}
+				}
+				e.media.load(ij.contains("media") && ij["media"].is_object() ? ij["media"] : ij, e.type == 0);
+				if (e.image.empty()) e.image = e.media.image;
+				if (e.audio.empty()) e.audio = e.media.audio;
+				if (e.option_images == std::array<std::string, 4>{}) e.option_images = e.media.images;
+				if (e.media.image.empty()) e.media.image = e.image;
+				if (e.media.audio.empty()) e.media.audio = e.audio;
+				if (e.media.images == std::array<std::string, 4>{}) e.media.images = e.option_images;
+				e.hash = get_str(ij, "hash");
+				e.confidence = get_double(ij, "confidence", rg.confidence);
+				e.stale = get_bool(ij, "stale", false);
+				e.status = get_str(ij, "status", e.used ? std::string("已用") : std::string("未用"));
 				rg.items.push_back(std::move(e));
 			}
 			r.groups.push_back(std::move(rg));

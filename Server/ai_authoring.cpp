@@ -141,8 +141,8 @@ namespace
 		{
 			authoring::keys(input, {"id","type","revision","confirmed"});
 			authoring::require(input.at("confirmed") == true);
-			if (!original.meta.pending_media.empty() || !original.meta.media.empty())
-				return make_json_error("大屏暂不支持媒体，含媒体或待补媒体的草稿不能加入比赛。", 409);
+			if (!original.meta.pending_media.empty())
+				return make_json_error("请先补齐待配媒体文件后再加入比赛。", 409);
 			record = original;
 			record.meta.status = "ready";
 		}
@@ -161,6 +161,10 @@ namespace
 				record.meta = original.meta;
 			}
 		}
+		record.status = record.meta.status;
+		record.image = record.meta.media.image;
+		record.audio = record.meta.media.audio;
+		record.option_images = record.meta.media.images;
 		try
 		{
 			const int id = bank.save_question(record, original, pl, pl_unused);
@@ -202,4 +206,9 @@ http_response_data problem_authoring_handler::generate_http_response(const reque
 	}
 	catch (const std::exception&) {}
 	return make_json_error("题目参数无效，请检查题型、选项、标签与长度。", 400);
+}
+
+void cancel_web_ai_authoring_jobs()
+{
+	job.cancelled.store(true, std::memory_order_release);
 }

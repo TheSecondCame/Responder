@@ -1,9 +1,13 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Path = (Join-Path (Split-Path -Parent $PSScriptRoot) 'Server/build.h')
+    [string]$Path
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($Path)) {
+    $Path = Join-Path (Split-Path -Parent $PSScriptRoot) 'Server/build.h'
+}
 
 if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
     throw "[update_build] Missing build header: $Path"

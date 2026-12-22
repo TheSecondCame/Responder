@@ -430,7 +430,147 @@ body.display-body {
   padding: 4px 8px;
 }
 
+/* ====== 多媒体题干、2×2 图片选项与音频控制条 ====== */
+.quiz-stem-media {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: clamp(12px, 1.8vh, 22px);
+}
+
+.quiz-stem-img {
+  display: block;
+  max-width: 100%;
+  max-height: clamp(150px, 31vh, 340px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 10px;
+  border: 1px solid var(--r-border);
+  background: #F8FAFC;
+  cursor: zoom-in;
+}
+
+.quiz-audio-bar {
+  width: 100%;
+  max-width: 720px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--r-border);
+  background: #F8FAFC;
+}
+
+.quiz-audio-seek {
+  flex: 1 1 140px;
+  min-width: 100px;
+  margin: 0;
+}
+
+.quiz-audio-time {
+  font-family: var(--r-font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--r-text-sub);
+  white-space: nowrap;
+}
+
+.quiz-audio-alert {
+  flex: 1 0 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #FEF3C7;
+  border: 1px solid #F59E0B;
+  color: #92400E;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.quiz-options-grid-2x2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(10px, 1.3vh, 16px);
+  margin-bottom: clamp(10px, 1.2vh, 16px);
+}
+
+.quiz-options-grid-2x2 .quiz-option {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  min-width: 0;
+}
+
+.quiz-options-grid-2x2 .quiz-option-text {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  gap: 6px;
+}
+
+.quiz-option-caption {
+  display: block;
+  width: 100%;
+  word-break: break-word;
+}
+
+.quiz-option-img {
+  display: block;
+  max-width: 100%;
+  max-height: clamp(88px, 16.5vh, 175px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+
+.quiz-option-pure-img .quiz-option-img {
+  max-height: clamp(100px, 19vh, 210px);
+}
+
+/* ====== 图片放大灯箱 ====== */
+.media-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: rgba(15, 23, 42, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.media-lightbox-img {
+  max-width: 94vw;
+  max-height: 92vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 10px;
+  background: #FFFFFF;
+}
+
+.media-lightbox-close {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  z-index: 2001;
+}
+
 /* ====== 窄屏 / 平板响应式降级 ====== */
+@media (max-width: 639.98px) {
+  .quiz-options-grid-2x2 {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 991.98px) {
   body.display-body {
     overflow-y: auto;

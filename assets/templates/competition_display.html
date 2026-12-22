@@ -293,6 +293,11 @@
     </div>
   </div>
 
+  <div id="mediaLightbox" class="media-lightbox" role="dialog" aria-modal="true" aria-label="图片放大预览" style="display:none">
+    <button type="button" class="btn btn-light btn-sm media-lightbox-close" id="mediaLightboxClose" aria-label="关闭预览"><i class="bi bi-x-lg"></i></button>
+    <img id="mediaLightboxImg" class="media-lightbox-img" src="" alt="放大图片">
+  </div>
+
   <script>
     var competition_guid = {{COMP_GUID_JSON}};
     var Teams = {{TEAMS_JSON}};

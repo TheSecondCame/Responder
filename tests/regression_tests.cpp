@@ -25,6 +25,9 @@
 #include "responder_request.h"
 #include "responder_problem.h"
 #include "problem_bank_service.h"
+#include "media_service.h"
+#include "bank_package.h"
+#include "miniz.h"
 #include "responder_competition.h"
 #include "competition_scoring.h"
 #include "responder_pages.h"
@@ -1060,35 +1063,6 @@ static void TestCompetitionStateMachineAndErrorPages(const fs::path& workdir)
     {
         auto j = ParseJsonApiResponse(rBadComp);
         assert(rBadComp->status == 400 && j["ok"] == false && j["error"] == "invalid complexity");
-    }
-
-    // The current display is text-only. Even an unfiltered pool must not
-    // return an empty stem, an image-only option, or an audio-dependent card.
-    {
-        problem_list original, pool;
-        {
-            std::lock_guard guard(problem_bank_mutex);
-            original = pl;
-            pool = pl_unused;
-            auto& choices = pl.choice_problems;
-            REQUIRE(choices.size() == 4);
-            choices[0].first.content.clear();
-            choices[0].first.meta.media.image = std::string(64, 'a') + ".png";
-            choices[1].first.options[0].clear();
-            choices[1].first.meta.media.images[0] = std::string(64, 'b') + ".jpg";
-            choices[2].first.meta.media.audio = std::string(64, 'c') + ".mp3";
-            choices[3].first.meta.status = "draft";
-            pl_unused = pl;
-            REQUIRE(problem_list::count_unused(choices) == 0);
-            REQUIRE(bank_ops::choose_round_complexity(pl, 0, 1) == 0);
-        }
-        auto blocked = cli.Post("/main/competition/display/problem?guid=" + guid1 + "&type=0",
-            hdrs, "", "application/x-www-form-urlencoded");
-        REQUIRE(blocked && blocked->status == 409);
-        REQUIRE(ParseJsonApiResponse(blocked)["error"] == "no unused choice problems");
-        std::lock_guard guard(problem_bank_mutex);
-        pl = original;
-        pl_unused = pool;
     }
 
     // Draw 3 choice problems for #6
@@ -4287,53 +4261,6 @@ static void TestAuditFixesM8ToM12M17CompetitionAndLogging(const fs::path& temp_d
     pl_unused = saved_unused;
 }
 
-static void TestDraftAndMediaReview(const fs::path& temp_dir)
-{
-    const auto dir = temp_dir / "draft_and_media";
-    fs::create_directories(dir / "data" / "problems" / "media");
-    ScopedCurrentDir cwd(dir);
-    problem_list bank, unused, competition;
-    ProblemBankService service;
-    ProblemRecord draft{ 1, 0, 2, "请识别下图中的建筑", "故宫", {} };
-    draft.meta.source = "ai";
-    draft.meta.status = "draft";
-    draft.meta.pending_media = "image";
-    REQUIRE(service.save_question(draft, {}, bank, unused) == 1);
-    REQUIRE(service.reload_unlocked(bank, unused));
-    REQUIRE(bank.completion_problems.front().first.meta == draft.meta);
-    REQUIRE(unused.completion_problems.empty());
-    REQUIRE(problem_list::count_unused(bank.completion_problems) == 0);
-    unused = bank; // Even an unfiltered copy must not yield drafts.
-    DrawnProblem drawn;
-    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::NoUnused);
-
-    const std::string file = std::string(64, 'a') + ".png";
-    WriteText(dir / "data" / "problems" / "media" / file, "media");
-    auto original = bank_ops::to_record(1, bank.completion_problems.front().first);
-    draft.meta.pending_media.clear();
-    draft.meta.media.image = file;
-    draft.meta.status = "ready";
-    REQUIRE(service.save_question(draft, original, bank, unused) == 1);
-    draft.meta.media.image = std::string(64, 'b') + ".png";
-    REQUIRE(service.save_question(draft, {}, bank, unused) == 2);
-    REQUIRE(service.run_dedup_unlocked(bank, unused).ok);
-    REQUIRE(fs::exists(dir / "data" / "problems" / "media" / file));
-    auto snapshot = review::build_bank_snapshot(bank);
-    REQUIRE(snapshot.size() == 2);
-    REQUIRE(snapshot[0].hash != snapshot[1].hash);
-    REQUIRE(review::run_local_prescreen(snapshot).empty());
-    snapshot[1].media = snapshot[0].media;
-    review::ProblemReviewReport report;
-    report.groups = review::run_local_prescreen(snapshot);
-    REQUIRE(report.groups.size() == 1);
-    auto restored = review::report_from_json(review::report_to_json(report));
-    REQUIRE(restored && restored->groups.at(0).items.at(0).media.image == file);
-    REQUIRE(unused.completion_problems.empty());
-    REQUIRE(problem_list::count_unused(bank.completion_problems, 2) == 0);
-    unused = bank;
-    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::NoUnused);
-}
-
 static void TestProblemTagsAndP0LocalPrescreen(const fs::path& temp_dir)
 {
     const fs::path case_dir = temp_dir / "tags_and_p0";
@@ -5016,6 +4943,58 @@ static void TestAiReviewPipelineCacheFailuresAndDelete(const fs::path& temp_dir)
     pl_unused = saved_unused;
 }
 
+static void TestDraftAndMediaReview(const fs::path& temp_dir)
+{
+    const auto dir = temp_dir / "draft_and_media";
+    fs::create_directories(dir / "data" / "problems" / "media");
+    ScopedCurrentDir cwd(dir);
+    problem_list bank, unused, competition;
+    ProblemBankService service;
+    ProblemRecord draft{ 1, 0, 2, "请识别下图中的建筑", "故宫", {} };
+    draft.meta.source = "ai";
+    draft.meta.status = "draft";
+    draft.meta.pending_media = "image";
+    REQUIRE(service.save_question(draft, {}, bank, unused) == 1);
+    REQUIRE(service.reload_unlocked(bank, unused));
+    REQUIRE(bank.completion_problems.front().first.meta == draft.meta);
+    REQUIRE(bank.completion_problems.front().first.status == "draft");
+    REQUIRE(unused.completion_problems.empty());
+    REQUIRE(problem_list::count_unused(bank.completion_problems) == 0);
+    unused = bank; // Even an unfiltered copy must not yield drafts or pending_media placeholders.
+    DrawnProblem drawn;
+    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::NoUnused);
+
+    const std::string file = std::string(64, 'a') + ".png";
+    WriteText(dir / "data" / "problems" / "media" / file, "media");
+    auto original = bank_ops::to_record(1, bank.completion_problems.front().first);
+    draft.meta.pending_media.clear();
+    draft.meta.media.image = file;
+    draft.meta.status = "ready";
+    REQUIRE(service.save_question(draft, original, bank, unused) == 1);
+    const std::string file2 = std::string(64, 'b') + ".png";
+    WriteText(dir / "data" / "problems" / "media" / file2, "media2");
+    draft.meta.media.image = file2;
+    REQUIRE(service.save_question(draft, {}, bank, unused) == 2);
+    REQUIRE(service.run_dedup_unlocked(bank, unused).ok);
+    REQUIRE(fs::exists(dir / "data" / "problems" / "media" / file));
+    auto snapshot = review::build_bank_snapshot(bank);
+    REQUIRE(snapshot.size() == 2);
+    REQUIRE(snapshot[0].hash != snapshot[1].hash);
+    REQUIRE(review::run_local_prescreen(snapshot).empty());
+    snapshot[1].image = snapshot[0].image;
+    snapshot[1].media = snapshot[0].media;
+    review::ProblemReviewReport report;
+    report.groups = review::run_local_prescreen(snapshot);
+    REQUIRE(report.groups.size() == 1);
+    auto restored = review::report_from_json(review::report_to_json(report));
+    REQUIRE(restored && restored->groups.at(0).items.at(0).media.image == file);
+    // Display now renders multimedia (#58): completed ready media questions ARE drawable.
+    REQUIRE(unused.completion_problems.size() == 2);
+    REQUIRE(problem_list::count_unused(bank.completion_problems, 2) == 2);
+    REQUIRE(bank_ops::draw_problem(bank, unused, competition, 1, 2, drawn) == DrawStatus::Ok);
+    REQUIRE(!drawn.image.empty());
+}
+
 static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
 {
     const fs::path case_dir = temp_dir / "web_ai_review";
@@ -5103,11 +5082,13 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
     problem_review_cancel_handler prch;
     problem_review_delete_handler prdh;
     problem_authoring_handler author;
-    author.set_handler(svr);
+    problem_media_get_handler media_get;
     pmp.set_handler(svr);
     prh.set_handler(svr);
     prch.set_handler(svr);
     prdh.set_handler(svr);
+    author.set_handler(svr);
+    media_get.set_handler(svr);
 
     const int port = svr.bind_to_any_port("127.0.0.1");
     REQUIRE(port > 0);
@@ -5167,22 +5148,23 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
         REQUIRE(rCsrf && rCsrf->status == 403);
         REQUIRE(ParseJsonApiResponse(rCsrf)["error"] == "csrf_forbidden");
 
-        const std::string path = "/main/problems/ai_generate";
+        // PR #61 AI authoring & media auth/Range checks
+        const std::string author_path = "/main/problems/ai_generate";
         const std::string form = "application/x-www-form-urlencoded";
-        auto unauth = cli.Post(path, "action=list", form);
-        REQUIRE(unauth && unauth->status == 401);
-        auto cross = cli.Post(path, csrf_hdrs, "action=add", form);
-        REQUIRE(cross && cross->status == 403);
-        const std::string media = std::string(64, 'a') + ".mp3";
-        const auto media_url = "/main/problems/media/" + media;
+        auto rAuthorUnauth = cli.Post(author_path, "action=list", form);
+        REQUIRE(rAuthorUnauth && rAuthorUnauth->status == 401);
+        auto rAuthorCross = cli.Post(author_path, csrf_hdrs, "action=add", form);
+        REQUIRE(rAuthorCross && rAuthorCross->status == 403);
+        const std::string media_name = std::string(64, 'a') + ".mp3";
+        const auto media_url = "/main/problems/media/" + media_name;
         fs::create_directories(case_dir / "data" / "problems" / "media");
-        WriteText(case_dir / "data" / "problems" / "media" / media, "ID3abc");
-        auto denied = cli.Get(media_url);
-        REQUIRE(denied && denied->status == 401);
+        WriteText(case_dir / "data" / "problems" / "media" / media_name, "ID3abc");
+        auto rMediaDenied = cli.Get(media_url);
+        REQUIRE(rMediaDenied && rMediaDenied->status == 401);
         auto range_headers = hdrs;
         range_headers.emplace("Range", "bytes=0-2");
-        auto range = cli.Get(media_url, range_headers);
-        REQUIRE(range && range->status == 206 && range->body == "ID3");
+        auto rMediaRange = cli.Get(media_url, range_headers);
+        REQUIRE(rMediaRange && rMediaRange->status == 206 && rMediaRange->body == "ID3");
 
         // Start async review job
         auto rStart = cli.Post("/main/problems/review", hdrs, "confirmed=1", "application/x-www-form-urlencoded");
@@ -5308,37 +5290,1561 @@ static void TestWebAiReviewRoutesAndSecurity(const fs::path& temp_dir)
             slow_cv.notify_all();
         }
 
-        auto post = [&](const std::string& action, const json& payload) {
-            return cli.Post(path, hdrs, "job=test&action=" + action + "&payload=" + EncodeFormComponent(payload.dump()), form);
+        // PR #61 AI authoring workbench workflow (draft isolation, rate limit, approve, stale revision)
+        auto post_author = [&](const std::string& action, const json& payload) {
+            return cli.Post(author_path, hdrs, "job=test&action=" + action + "&payload=" + EncodeFormComponent(payload.dump()), form);
         };
-        const json req = {{"mode","batch"},{"topic","算术"},{"type",1},{"complexity",2},{"count",1},{"media",""}};
-        auto generated = post("generate", req);
+        const json gen_req = {{"mode","batch"},{"topic","算术"},{"type",1},{"complexity",2},{"count",1},{"media",""}};
+        auto generated = post_author("generate", gen_req);
         REQUIRE(generated && generated->status == 200);
         auto q = ParseJsonApiResponse(generated)["data"]["items"].at(0);
         REQUIRE(q["status"] == "draft" && q["source"] == "ai");
         REQUIRE(pl.completion_problems.empty());
-        auto limited = post("generate", req);
+        auto limited = post_author("generate", gen_req);
         REQUIRE(limited && limited->status == 429);
         q["status"] = "ready";
-        auto rejected = post("add", {{"question",q},{"media",""}});
+        auto rejected = post_author("add", {{"question",q},{"media",""}});
         REQUIRE(rejected && rejected->status == 400 && pl.completion_problems.empty());
         q.erase("status");
         q.erase("source");
-        auto added = post("add", {{"question",q},{"media",""}});
+        auto added = post_author("add", {{"question",q},{"media",""}});
         REQUIRE(added && added->status == 200 && pl_unused.completion_problems.empty());
-        auto listed = post("list", json::object());
+        auto listed = post_author("list", json::object());
         REQUIRE(listed && listed->status == 200);
         auto entry = ParseJsonApiResponse(listed)["data"]["items"].at(0);
         json approve = {{"type",1},{"id",entry["id"]},{"revision",entry["revision"]},{"confirmed",true}};
-        auto approved = post("approve", approve);
+        auto approved = post_author("approve", approve);
         REQUIRE(approved && approved->status == 200 && pl_unused.completion_problems.size() == 1);
-        auto stale = post("approve", approve);
+        auto stale = post_author("approve", approve);
         REQUIRE(stale && stale->status == 409);
     }
 
     auth::revoke_all_sessions();
     pl = saved_pl;
     pl_unused = saved_unused;
+}
+
+static std::vector<uint8_t> MakeMinimalPng()
+{
+    return {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82
+    };
+}
+
+static std::vector<uint8_t> MakeMinimalJpeg()
+{
+    return { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0xFF, 0xD9 };
+}
+
+static std::vector<uint8_t> MakeWavBytes(size_t total_size)
+{
+    if (total_size < 44) total_size = 44;
+    std::vector<uint8_t> buf(total_size, 0);
+    const uint32_t riff_size = static_cast<uint32_t>(total_size - 8);
+    const uint32_t data_size = static_cast<uint32_t>(total_size - 44);
+    memcpy(buf.data(), "RIFF", 4);
+    memcpy(buf.data() + 4, &riff_size, 4);
+    memcpy(buf.data() + 8, "WAVEfmt ", 8);
+    const uint32_t fmt_size = 16;
+    const uint16_t audio_fmt = 1, channels = 1, block_align = 2, bits = 16;
+    const uint32_t sample_rate = 8000, byte_rate = 16000;
+    memcpy(buf.data() + 16, &fmt_size, 4);
+    memcpy(buf.data() + 20, &audio_fmt, 2);
+    memcpy(buf.data() + 22, &channels, 2);
+    memcpy(buf.data() + 24, &sample_rate, 4);
+    memcpy(buf.data() + 28, &byte_rate, 4);
+    memcpy(buf.data() + 32, &block_align, 2);
+    memcpy(buf.data() + 34, &bits, 2);
+    memcpy(buf.data() + 36, "data", 4);
+    memcpy(buf.data() + 40, &data_size, 4);
+    for (size_t i = 44; i < total_size; ++i)
+        buf[i] = static_cast<uint8_t>(i & 0xFFu);
+    return buf;
+}
+
+static void TestMediaServiceValidationDedupAndHardlinks(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "media_service_case";
+    fs::create_directories(case_dir / "data" / "problems");
+    const std::string problem_dir = (case_dir / "data" / "problems").string();
+
+    // Magic-byte sniffing for all allowed formats
+    std::string ext;
+    const auto png = MakeMinimalPng();
+    REQUIRE(media::sniff_media_extension(png.data(), png.size(), ext) && ext == "png");
+    const auto jpg = MakeMinimalJpeg();
+    REQUIRE(media::sniff_media_extension(jpg.data(), jpg.size(), ext) && ext == "jpg");
+    const std::vector<uint8_t> webp = { 'R','I','F','F', 4,0,0,0, 'W','E','B','P','V','P','8',' ' };
+    REQUIRE(media::sniff_media_extension(webp.data(), webp.size(), ext) && ext == "webp");
+    const std::vector<uint8_t> gif = { 'G','I','F','8','9','a', 1,0,1,0 };
+    REQUIRE(media::sniff_media_extension(gif.data(), gif.size(), ext) && ext == "gif");
+    const std::vector<uint8_t> wav = MakeWavBytes(64);
+    REQUIRE(media::sniff_media_extension(wav.data(), wav.size(), ext) && ext == "wav");
+    const std::vector<uint8_t> ogg = { 'O','g','g','S', 0, 2, 0, 0 };
+    REQUIRE(media::sniff_media_extension(ogg.data(), ogg.size(), ext) && ext == "ogg");
+    const std::vector<uint8_t> m4a = { 0,0,0,24,'f','t','y','p','M','4','A',' ',0,0,0,0 };
+    REQUIRE(media::sniff_media_extension(m4a.data(), m4a.size(), ext) && ext == "m4a");
+    const std::vector<uint8_t> mp3_id3 = { 'I','D','3', 3, 0, 0, 0, 0, 0, 0 };
+    REQUIRE(media::sniff_media_extension(mp3_id3.data(), mp3_id3.size(), ext) && ext == "mp3");
+    const std::vector<uint8_t> mp3_frame = { 0xFF, 0xFB, 0x90, 0x64 };
+    REQUIRE(media::sniff_media_extension(mp3_frame.data(), mp3_frame.size(), ext) && ext == "mp3");
+
+    // Reject SVG, HTML, forged extension, traversal, oversize
+    const std::string svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+    REQUIRE(!media::sniff_media_extension(reinterpret_cast<const uint8_t*>(svg.data()), svg.size(), ext));
+    REQUIRE(!media::store_media_bytes(problem_dir, reinterpret_cast<const uint8_t*>(svg.data()), svg.size(), "x.svg", "image/svg+xml").ok);
+    REQUIRE(media::store_media_bytes(problem_dir, png.data(), png.size(), "fake.jpg", "image/jpeg").http_status == 415);
+    REQUIRE(!media::store_media_bytes(problem_dir, png.data(), png.size(), "../evil.png", "image/png").ok);
+    REQUIRE(!media::is_valid_media_filename("../evil.png"));
+    REQUIRE(!media::is_valid_media_filename("0000000000000000000000000000000000000000000000000000000000000000.svg"));
+    std::string meta_ext, meta_err;
+    int meta_status = 0;
+    REQUIRE(!media::validate_media_upload_meta("big.png", "image/png", media::kMaxImageBytes + 1, meta_ext, meta_err, meta_status));
+    REQUIRE(meta_status == 413);
+    REQUIRE(!media::validate_media_upload_meta("big.wav", "audio/wav", media::kMaxAudioBytes + 1, meta_ext, meta_err, meta_status));
+    REQUIRE(meta_status == 413);
+
+    // .jpg and .jpeg normalize and deduplicate to a single content-addressed file
+    const auto r1 = media::store_media_bytes(problem_dir, jpg.data(), jpg.size(), "photo.JPG", "image/jpeg");
+    REQUIRE(r1.ok && !r1.deduplicated && r1.ext == "jpg");
+    const auto r2 = media::store_media_bytes(problem_dir, jpg.data(), jpg.size(), "photo.jpeg", "image/jpeg", r1.sha256);
+    REQUIRE(r2.ok && r2.deduplicated && r2.filename == r1.filename);
+    REQUIRE(media::media_file_exists(problem_dir, r1.filename));
+
+    // Chunked upload: out-of-order + retry + commit + incomplete reject + abort
+    media::MediaUploadManager mgr((case_dir / "uploads").string());
+    const auto big_wav = MakeWavBytes(media::kMaxUploadChunkBytes + 2048);
+    std::string upload_id, uerr;
+    size_t chunk_sz = 0, total_chunks = 0, rx_chunks = 0, tc2 = 0;
+    uint64_t rx_bytes = 0;
+    int ustatus = 0;
+    REQUIRE(mgr.init_session("clip.wav", "audio/wav", big_wav.size(), "", upload_id, chunk_sz, total_chunks, uerr, ustatus));
+    REQUIRE(total_chunks == 2 && chunk_sz == media::kMaxUploadChunkBytes);
+    REQUIRE(!mgr.commit_session(upload_id, problem_dir).ok);
+    REQUIRE(mgr.write_chunk(upload_id, 1, big_wav.data() + chunk_sz, big_wav.size() - chunk_sz, rx_bytes, rx_chunks, tc2, uerr, ustatus));
+    REQUIRE(rx_chunks == 1);
+    REQUIRE(mgr.write_chunk(upload_id, 0, big_wav.data(), chunk_sz, rx_bytes, rx_chunks, tc2, uerr, ustatus));
+    // Idempotent retry of chunk 0
+    REQUIRE(mgr.write_chunk(upload_id, 0, big_wav.data(), chunk_sz, rx_bytes, rx_chunks, tc2, uerr, ustatus));
+    REQUIRE(rx_chunks == 2 && rx_bytes == big_wav.size());
+    const auto committed = mgr.commit_session(upload_id, problem_dir);
+    REQUIRE(committed.ok && committed.ext == "wav" && committed.size == big_wav.size());
+    REQUIRE(mgr.active_session_count() == 0);
+    REQUIRE(!fs::exists(case_dir / "uploads" / (upload_id + ".part")));
+
+    std::string abort_id;
+    REQUIRE(mgr.init_session("abort.wav", "audio/wav", 1024, "", abort_id, chunk_sz, total_chunks, uerr, ustatus));
+    REQUIRE(mgr.abort_session(abort_id));
+    REQUIRE(!fs::exists(case_dir / "uploads" / (abort_id + ".part")));
+    REQUIRE(!mgr.write_chunk("not-hex", 0, wav.data(), 10, rx_bytes, rx_chunks, tc2, uerr, ustatus));
+
+    // HTTP Range parser checks
+    REQUIRE(media::parse_single_byte_range("", 100).status == media::RangeStatus::NoRange);
+    auto br1 = media::parse_single_byte_range("bytes=0-9", 100);
+    REQUIRE(br1.status == media::RangeStatus::Satisfiable && br1.start == 0 && br1.length == 10);
+    auto br2 = media::parse_single_byte_range("bytes=90-", 100);
+    REQUIRE(br2.status == media::RangeStatus::Satisfiable && br2.start == 90 && br2.length == 10);
+    auto br3 = media::parse_single_byte_range("bytes=-12", 100);
+    REQUIRE(br3.status == media::RangeStatus::Satisfiable && br3.start == 88 && br3.length == 12);
+    REQUIRE(media::parse_single_byte_range("bytes=100-", 100).status == media::RangeStatus::Unsatisfiable);
+    REQUIRE(media::parse_single_byte_range("bytes=0-0", 0).status == media::RangeStatus::Unsatisfiable);
+    REQUIRE(media::parse_single_byte_range("bytes=10-5", 100).status == media::RangeStatus::InvalidIgnored);
+    REQUIRE(media::parse_single_byte_range("bytes=0-1,2-3", 100).status == media::RangeStatus::InvalidIgnored);
+
+    // Hardlink backup & publish_problem_bank media preservation
+    problem_choice c1;
+    c1.id = 1;
+    c1.content = "Img";
+    c1.answer = "A";
+    c1.complexity = 1;
+    c1.options = { "A", "B", "C", "D" };
+    c1.image = r1.filename;
+    responder_problem_output_handler bank;
+    bank.choice_problems.emplace_back(c1, 0);
+    std::ostringstream log;
+    REQUIRE(publish_problem_bank(bank, problem_dir, log, {}, true, true));
+    REQUIRE(media::media_file_exists(problem_dir, r1.filename));
+
+    const fs::path backup_dir = case_dir / "data" / "problems_backup";
+    REQUIRE(backup_problem_bank(problem_dir, backup_dir.string(), log));
+    const fs::path backed_media = backup_dir / "media" / r1.filename;
+    REQUIRE(fs::is_regular_file(backed_media));
+    HANDLE hFile = CreateFileW(backed_media.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(hFile != INVALID_HANDLE_VALUE);
+    BY_HANDLE_FILE_INFORMATION fi{};
+    const bool got_fi = GetFileInformationByHandle(hFile, &fi) != 0;
+    CloseHandle(hFile);
+    REQUIRE(got_fi && fi.nNumberOfLinks >= 2);
+}
+
+static void TestMultimediaModelDraftFilteringAndHashes(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "mm_model_case";
+    fs::create_directories(case_dir / "data" / "problems");
+    const std::string pdir = (case_dir / "data" / "problems").string();
+
+    const auto imgA = media::store_media_bytes(pdir, MakeMinimalPng().data(), MakeMinimalPng().size(), "a.png", "image/png");
+    const auto imgB = media::store_media_bytes(pdir, MakeMinimalJpeg().data(), MakeMinimalJpeg().size(), "b.jpg", "image/jpeg");
+    const auto audA = media::store_media_bytes(pdir, MakeWavBytes(80).data(), 80, "a.wav", "audio/wav");
+    REQUIRE(imgA.ok && imgB.ok && audA.ok);
+
+    // Legacy text-only question hash stays identical to 4-arg legacy overload
+    problem_completion legacy_q;
+    legacy_q.id = 1;
+    legacy_q.content = "Legacy stem";
+    legacy_q.answer = "42";
+    legacy_q.complexity = 2;
+    const ProblemRecord legacy_rec = bank_ops::to_record(1, legacy_q);
+    REQUIRE(bank_ops::compute_problem_content_hash(legacy_rec)
+        == bank_ops::compute_problem_content_hash(1, "Legacy stem", "42", {}));
+
+    // Pure-image choice options + pure-image stem + pure-audio completion
+    problem_choice c1;
+    c1.id = 1;
+    c1.uid = "11111111-1111-4111-8111-111111111111";
+    c1.status = "ready";
+    c1.author = "Alice";
+    c1.updated_by = "Alice";
+    c1.notes = "internal review note";
+    c1.content = ""; // pure-image stem
+    c1.image = imgA.filename;
+    c1.answer = "A";
+    c1.complexity = 1;
+    c1.options = { "", "", "", "" };
+    c1.option_images = { imgA.filename, imgB.filename, imgA.filename, imgB.filename };
+
+    problem_choice c2 = c1;
+    c2.id = 2;
+    c2.uid = "22222222-2222-4222-8222-222222222222";
+    c2.image = imgB.filename; // same empty text, different image!
+
+    problem_choice c_draft = c1;
+    c_draft.id = 3;
+    c_draft.uid = "33333333-3333-4333-8333-333333333333";
+    c_draft.status = "draft";
+
+    problem_completion comp_aud;
+    comp_aud.id = 1;
+    comp_aud.content = ""; // pure-audio stem
+    comp_aud.audio = audA.filename;
+    comp_aud.audio_start = 1.5;
+    comp_aud.audio_end = 10.0;
+    comp_aud.answer = "Mozart";
+    comp_aud.complexity = 2;
+
+    responder_problem_output_handler bank;
+    bank.choice_problems.emplace_back(c1, 0);
+    bank.choice_problems.emplace_back(c2, 0);
+    bank.choice_problems.emplace_back(c_draft, 0);
+    bank.completion_problems.emplace_back(comp_aud, 0);
+    std::ostringstream log;
+    REQUIRE(publish_problem_bank(bank, pdir, log, {}, true, true));
+
+    problem_list loaded;
+    REQUIRE(loaded.load((case_dir / "data" / "problems" / "problem_list.json").string(), log, pdir));
+    REQUIRE(loaded.integrity_ok);
+    REQUIRE(loaded.choice_problems.size() == 3);
+    REQUIRE(loaded.completion_problems.size() == 1);
+    REQUIRE(loaded.choice_problems[0].first.option_images[1] == imgB.filename);
+    REQUIRE(loaded.choice_problems[0].first.notes == "internal review note");
+    REQUIRE(loaded.choice_problems[2].first.status == "draft");
+    REQUIRE(loaded.completion_problems[0].first.audio_start == 1.5);
+    REQUIRE(loaded.completion_problems[0].first.audio_end == 10.0);
+
+    // Media and draft status differences prevent false deduplication (PR #61 draft isolation)
+    REQUIRE(!bank_ops::is_duplicate_problem(loaded.choice_problems[0].first, loaded.choice_problems[1].first));
+    REQUIRE(!bank_ops::is_duplicate_problem(loaded.choice_problems[0].first, loaded.choice_problems[2].first));
+    problem_list deduped = loaded;
+    bank_ops::deduplicate_problem_list(deduped);
+    REQUIRE(deduped.choice_problems.size() == 3); // c1, c2, and c_draft kept separate
+    problem_list deduped_same = loaded;
+    problem_choice c1_dup = loaded.choice_problems[0].first;
+    c1_dup.id = 4;
+    c1_dup.uid = "44444444-4444-4444-8444-444444444444";
+    deduped_same.choice_problems.emplace_back(c1_dup, 0);
+    bank_ops::deduplicate_problem_list(deduped_same);
+    REQUIRE(deduped_same.choice_problems.size() == 3); // true duplicate of c1 merged
+
+    // Audio clip range difference affects content_hash and duplicate check
+    problem_completion comp_aud2 = comp_aud;
+    comp_aud2.audio_end = 20.0;
+    REQUIRE(!bank_ops::is_duplicate_problem(comp_aud, comp_aud2));
+    REQUIRE(bank_ops::compute_problem_content_hash(bank_ops::to_record(1, comp_aud))
+        != bank_ops::compute_problem_content_hash(bank_ops::to_record(1, comp_aud2)));
+
+    // Author/status change preserves content_hash but updates revision_hash
+    ProblemRecord r_base = bank_ops::to_record(0, c1);
+    ProblemRecord r_meta = r_base;
+    r_meta.author = "Bob";
+    r_meta.status = "draft";
+    REQUIRE(bank_ops::compute_problem_content_hash(r_base) == bank_ops::compute_problem_content_hash(r_meta));
+    REQUIRE(bank_ops::compute_problem_revision_hash(r_base) != bank_ops::compute_problem_revision_hash(r_meta));
+
+    // draft is excluded from count_unused, choose_round_complexity, and draw_problem
+    REQUIRE(problem_list::count_unused(loaded.choice_problems, loaded.problem_dir) == 2);
+    REQUIRE(problem_list::count_draft(loaded.choice_problems) == 1);
+    REQUIRE(bank_ops::choose_round_complexity(loaded, 0, 3) == 0); // only 2 ready, not 3!
+    problem_list unused = loaded;
+    unused.remove_used();
+    problem_list comp_probs;
+    DrawnProblem drawn;
+    REQUIRE(bank_ops::draw_problem(loaded, unused, comp_probs, 0, 1, drawn, log) == DrawStatus::Ok);
+    REQUIRE(drawn.id == 1 || drawn.id == 2);
+    REQUIRE(bank_ops::draw_problem(loaded, unused, comp_probs, 0, 1, drawn, log) == DrawStatus::Ok);
+    REQUIRE(drawn.id == 1 || drawn.id == 2);
+    REQUIRE(bank_ops::draw_problem(loaded, unused, comp_probs, 0, 1, drawn, log) == DrawStatus::NoUnused); // draft skipped!
+
+    // Invalid empty stem without media, invalid status, invalid media ref, bad audio range fail load
+    auto write_bad = [&](const std::string& name, const json& j) {
+        const fs::path f = case_dir / name;
+        std::ofstream out(f, std::ios::binary | std::ios::trunc);
+        out << j.dump();
+        out.close();
+        problem_completion q;
+        REQUIRE(!q.load(f.string(), log));
+    };
+    write_bad("bad_empty.json", { { "id", 1 }, { "content", "   " }, { "answer", "A" }, { "complexity", 1 } });
+    write_bad("bad_status.json", { { "id", 1 }, { "content", "Hi" }, { "answer", "A" }, { "complexity", 1 }, { "status", "pending" } });
+    write_bad("bad_media.json", { { "id", 1 }, { "content", "Hi" }, { "answer", "A" }, { "complexity", 1 }, { "image", "../evil.png" } });
+    write_bad("bad_clip.json", { { "id", 1 }, { "content", "Hi" }, { "answer", "A" }, { "complexity", 1 }, { "audio", audA.filename }, { "audio_start", 10.0 }, { "audio_end", 5.0 } });
+}
+
+static void TestMediaHttpRoutesRangeAndCrudApi(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "media_http_case";
+    fs::create_directories(case_dir / "data" / "problems");
+    ScopedCurrentDir case_cwd(case_dir);
+
+    problem_list saved_pl = pl;
+    problem_list saved_unused = pl_unused;
+    pl = problem_list{};
+    pl.integrity_ok = true;
+    pl_unused = pl;
+    auth::revoke_all_sessions();
+    const std::string token = auth::create_session("127.0.0.1");
+
+    httplib::Server svr;
+    responder_http::configure_server_defaults(svr);
+    problem_media_get_handler pmgh;
+    problem_media_upload_handler pmuh;
+    problem_media_upload_init_handler pmuih;
+    problem_media_upload_chunk_handler pmuch;
+    problem_media_upload_commit_handler pmucmh;
+    problem_media_upload_abort_handler pmuah;
+    problem_api_list_handler palh;
+    problem_api_item_handler paih;
+    problem_api_create_handler pach;
+    problem_api_update_handler pauh;
+    problem_api_delete_handler padh;
+    pmgh.set_handler(svr);
+    pmuh.set_handler(svr);
+    pmuih.set_handler(svr);
+    pmuch.set_handler(svr);
+    pmucmh.set_handler(svr);
+    pmuah.set_handler(svr);
+    palh.set_handler(svr);
+    paih.set_handler(svr);
+    pach.set_handler(svr);
+    pauh.set_handler(svr);
+    padh.set_handler(svr);
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread server_thread([&]() { svr.listen_after_bind(); });
+    struct StopGuard
+    {
+        httplib::Server& s;
+        std::thread& t;
+        ~StopGuard() { s.stop(); if (t.joinable()) t.join(); }
+    } stop_guard{ svr, server_thread };
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(5, 0);
+    cli.set_read_timeout(10, 0);
+    const httplib::Headers auth_hdrs = { { "Cookie", "token=" + token } };
+
+    // Auth & CSRF guards
+    const std::string dummy_fn(64, 'a');
+    auto rUnauthGet = cli.Get(("/main/problems/media/" + dummy_fn + ".png").c_str());
+    REQUIRE(rUnauthGet && rUnauthGet->status == 401);
+    REQUIRE(rUnauthGet->get_header_value("Cache-Control") == "no-store");
+    const std::string csp = rUnauthGet->get_header_value("Content-Security-Policy");
+    REQUIRE(csp.find("media-src 'self' blob:") != std::string::npos);
+    REQUIRE(csp.find("img-src 'self' data: blob:") != std::string::npos);
+
+    auto rUnauthPost = cli.Post("/main/problems/api/create", "{}", "application/json");
+    REQUIRE(rUnauthPost && rUnauthPost->status == 401);
+    httplib::Headers evil_hdrs = auth_hdrs;
+    evil_hdrs.emplace("Origin", "http://evil.example");
+    auto rCsrf = cli.Post("/main/problems/api/create", evil_hdrs, "{}", "application/json");
+    REQUIRE(rCsrf && rCsrf->status == 403);
+
+    // Direct multipart upload: PNG ok, SVG rejected, forged .jpg rejected
+    const auto png = MakeMinimalPng();
+    httplib::UploadFormDataItems png_item = {
+        { "file", std::string(reinterpret_cast<const char*>(png.data()), png.size()), "test.png", "image/png" }
+    };
+    auto rUpPng = cli.Post("/main/problems/media/upload", auth_hdrs, png_item);
+    REQUIRE(rUpPng && rUpPng->status == 200);
+    const json upPngJ = ParseJsonApiResponse(rUpPng);
+    const std::string png_fn = upPngJ["data"]["filename"].get<std::string>();
+    REQUIRE(media::is_valid_media_filename(png_fn));
+
+    httplib::UploadFormDataItems svg_item = {
+        { "file", "<svg></svg>", "bad.svg", "image/svg+xml" }
+    };
+    auto rUpSvg = cli.Post("/main/problems/media/upload", auth_hdrs, svg_item);
+    REQUIRE(rUpSvg && rUpSvg->status == 415);
+
+    httplib::UploadFormDataItems forged_item = {
+        { "file", std::string(reinterpret_cast<const char*>(png.data()), png.size()), "forged.jpg", "image/jpeg" }
+    };
+    auto rUpForged = cli.Post("/main/problems/media/upload", auth_hdrs, forged_item);
+    REQUIRE(rUpForged && rUpForged->status == 415);
+
+    // Chunked upload for > 4 MB wav (under unchanged global 8 MB limit)
+    const auto big_wav = MakeWavBytes(media::kMaxUploadChunkBytes + 1024);
+    const json init_body = { { "filename", "song.wav" }, { "mime_type", "audio/wav" }, { "size", big_wav.size() } };
+    auto rInit = cli.Post("/main/problems/media/upload/init", auth_hdrs, init_body.dump(), "application/json");
+    REQUIRE(rInit && rInit->status == 200);
+    const json initJ = ParseJsonApiResponse(rInit);
+    const std::string upload_id = initJ["data"]["upload_id"].get<std::string>();
+    const size_t chunk_sz = initJ["data"]["chunk_size"].get<size_t>();
+    auto rC0 = cli.Post(("/main/problems/media/upload/chunk?upload_id=" + upload_id + "&index=0").c_str(),
+        auth_hdrs, reinterpret_cast<const char*>(big_wav.data()), chunk_sz, "application/octet-stream");
+    REQUIRE(rC0 && rC0->status == 200);
+    auto rC1 = cli.Post(("/main/problems/media/upload/chunk?upload_id=" + upload_id + "&index=1").c_str(),
+        auth_hdrs, reinterpret_cast<const char*>(big_wav.data() + chunk_sz), big_wav.size() - chunk_sz, "application/octet-stream");
+    REQUIRE(rC1 && rC1->status == 200);
+    auto rCommit = cli.Post("/main/problems/media/upload/commit", auth_hdrs,
+        json({ { "upload_id", upload_id } }).dump(), "application/json");
+    REQUIRE(rCommit && rCommit->status == 200);
+    const std::string wav_fn = ParseJsonApiResponse(rCommit)["data"]["filename"].get<std::string>();
+
+    // GET, HEAD, Range 206, suffix Range, 416, invalid filename
+    auto rGetFull = cli.Get(("/main/problems/media/" + wav_fn).c_str(), auth_hdrs);
+    REQUIRE(rGetFull && rGetFull->status == 200 && rGetFull->body.size() == big_wav.size());
+    REQUIRE(rGetFull->get_header_value("Accept-Ranges") == "bytes");
+    REQUIRE(rGetFull->get_header_value("X-Content-Type-Options") == "nosniff");
+    REQUIRE(rGetFull->get_header_value("Cache-Control") == "private, max-age=31536000, immutable");
+
+    auto rHead = cli.Head(("/main/problems/media/" + wav_fn).c_str(), auth_hdrs);
+    REQUIRE(rHead && rHead->status == 200);
+    REQUIRE(rHead->get_header_value("Content-Length") == std::to_string(big_wav.size()));
+
+    httplib::Headers range_hdrs = auth_hdrs;
+    range_hdrs.emplace("Range", "bytes=0-15");
+    auto rPart = cli.Get(("/main/problems/media/" + wav_fn).c_str(), range_hdrs);
+    REQUIRE(rPart && rPart->status == 206 && rPart->body.size() == 16);
+    REQUIRE(memcmp(rPart->body.data(), big_wav.data(), 16) == 0);
+
+    httplib::Headers suffix_hdrs = auth_hdrs;
+    suffix_hdrs.emplace("Range", "bytes=-8");
+    auto rSuffix = cli.Get(("/main/problems/media/" + wav_fn).c_str(), suffix_hdrs);
+    REQUIRE(rSuffix && rSuffix->status == 206 && rSuffix->body.size() == 8);
+    REQUIRE(memcmp(rSuffix->body.data(), big_wav.data() + big_wav.size() - 8, 8) == 0);
+
+    httplib::Headers bad_range_hdrs = auth_hdrs;
+    bad_range_hdrs.emplace("Range", "bytes=99999999-");
+    auto r416 = cli.Get(("/main/problems/media/" + wav_fn).c_str(), bad_range_hdrs);
+    REQUIRE(r416 && r416->status == 416);
+
+    auto rBadFn = cli.Get("/main/problems/media/not_a_hash.png", auth_hdrs);
+    REQUIRE(rBadFn && rBadFn->status == 400);
+
+    // CRUD API lifecycle with optimistic locking & draft filtering
+    const json create_missing_media = {
+        { "type", 1 }, { "content", "" }, { "answer", "X" }, { "level", 1 },
+        { "image", dummy_fn + ".png" }
+    };
+    auto rMiss = cli.Post("/main/problems/api/create", auth_hdrs, create_missing_media.dump(), "application/json");
+    REQUIRE(rMiss && rMiss->status == 400);
+
+    const json create_ok = {
+        { "type", 0 }, { "content", "" }, { "answer", "A" }, { "level", 2 },
+        { "options", json::array({ "", "B", "C", "D" }) },
+        { "option_images", json::array({ png_fn, "", "", "" }) },
+        { "image", png_fn }, { "audio", wav_fn },
+        { "audio_start", 1.0 }, { "audio_end", 5.0 },
+        { "status", "draft" }, { "author", "Alice" },
+        { "tags", json::array({ "music", "img" }) },
+        { "notes", "verify key" }
+    };
+    auto rCreate = cli.Post("/main/problems/api/create", auth_hdrs, create_ok.dump(), "application/json");
+    REQUIRE(rCreate && rCreate->status == 200);
+    const json created = ParseJsonApiResponse(rCreate)["data"];
+    const int qid = created["id"].get<int>();
+    const std::string quid = created["uid"].get<std::string>();
+    const std::string rev1 = created["revision_hash"].get<std::string>();
+    REQUIRE(qid == 1 && !quid.empty() && created["status"] == "draft");
+
+    auto rListDraft = cli.Get("/main/problems/api/list?status=draft&has_media=1&author=ali&tag=music", auth_hdrs);
+    REQUIRE(rListDraft && rListDraft->status == 200);
+    REQUIRE(ParseJsonApiResponse(rListDraft)["data"]["total"] == 1);
+
+    auto rItem = cli.Get(("/main/problems/api/item?type=0&id=" + std::to_string(qid)).c_str(), auth_hdrs);
+    REQUIRE(rItem && rItem->status == 200);
+    REQUIRE(ParseJsonApiResponse(rItem)["data"]["uid"] == quid);
+
+    json update_body = create_ok;
+    update_body["id"] = qid;
+    update_body["status"] = "ready";
+    update_body["updated_by"] = "Bob";
+    update_body["expected_hash"] = "stale_hash";
+    auto rStale = cli.Post("/main/problems/api/update", auth_hdrs, update_body.dump(), "application/json");
+    REQUIRE(rStale && rStale->status == 409);
+
+    update_body["expected_hash"] = rev1;
+    update_body["uid"] = "00000000-0000-4000-8000-000000000000";
+    auto rUidMut = cli.Post("/main/problems/api/update", auth_hdrs, update_body.dump(), "application/json");
+    REQUIRE(rUidMut && rUidMut->status == 400);
+
+    update_body.erase("uid");
+    auto rUpd = cli.Post("/main/problems/api/update", auth_hdrs, update_body.dump(), "application/json");
+    REQUIRE(rUpd && rUpd->status == 200);
+    const json updated = ParseJsonApiResponse(rUpd)["data"];
+    const std::string rev2 = updated["revision_hash"].get<std::string>();
+    REQUIRE(rev2 != rev1 && updated["status"] == "ready" && updated["author"] == "Alice" && updated["updated_by"] == "Bob");
+
+    // Lock problem as used -> update returns 409 problem_in_use
+    {
+        std::lock_guard<std::mutex> lk(problem_bank_mutex);
+        pl.choice_problems[0].second = 1;
+    }
+    json upd_used = update_body;
+    upd_used["expected_hash"] = rev2;
+    auto rUsed = cli.Post("/main/problems/api/update", auth_hdrs, upd_used.dump(), "application/json");
+    REQUIRE(rUsed && rUsed->status == 409);
+    REQUIRE(ParseJsonApiResponse(rUsed)["error"] == "problem_in_use");
+    {
+        std::lock_guard<std::mutex> lk(problem_bank_mutex);
+        pl.choice_problems[0].second = 0;
+    }
+
+    // Delete with stale revision_hash rejected, then succeeds with current revision_hash
+    auto rDelStale = cli.Post("/main/problems/api/delete", auth_hdrs,
+        json({ { "type", 0 }, { "id", qid }, { "expected_hash", rev1 } }).dump(), "application/json");
+    REQUIRE(rDelStale && rDelStale->status == 409);
+
+    auto rDelOk = cli.Post("/main/problems/api/delete", auth_hdrs,
+        json({ { "type", 0 }, { "id", qid }, { "expected_hash", rev2 }, { "actor", "Bob" } }).dump(), "application/json");
+    REQUIRE(rDelOk && rDelOk->status == 200);
+    REQUIRE(ParseJsonApiResponse(rDelOk)["data"]["deleted_count"] == 1);
+    REQUIRE(pl.choice_problems.empty());
+    REQUIRE(fs::exists(case_dir / "data" / "problems_backup" / "problem_list.json"));
+
+    auth::revoke_all_sessions();
+    pl = saved_pl;
+    pl_unused = saved_unused;
+}
+
+static bool WriteRawTestZip(const fs::path& path, const std::vector<std::tuple<std::string, std::string, mz_uint16, mz_uint32>>& entries)
+{
+    mz_zip_archive z{};
+    mz_zip_zero_struct(&z);
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path.c_str(), L"wb") != 0 || !fp) return false;
+    if (!mz_zip_writer_init_cfile(&z, fp, 0))
+    {
+        std::fclose(fp);
+        return false;
+    }
+    bool ok = true;
+    for (const auto& [name, content, ver_made_by, ext_attr] : entries)
+    {
+        if (!mz_zip_writer_add_mem_ex(&z, name.c_str(), content.data(), content.size(), nullptr, 0, static_cast<mz_uint>(MZ_DEFAULT_LEVEL), 0, 0))
+        {
+            ok = false;
+            break;
+        }
+        (void)ver_made_by;
+        (void)ext_attr;
+    }
+    if (ok && !mz_zip_writer_finalize_archive(&z))
+        ok = false;
+    mz_zip_writer_end(&z);
+    std::fclose(fp);
+    return ok;
+}
+
+static void TestBankPackageRoundTripAndUidConflicts(const fs::path& temp_dir)
+{
+    const fs::path src_dir = temp_dir / "pkg_src";
+    const fs::path dst_dir = temp_dir / "pkg_dst";
+    fs::create_directories(src_dir / "data" / "problems");
+    fs::create_directories(dst_dir / "data" / "problems");
+
+    const std::string src_pdir = (src_dir / "data" / "problems").string();
+    const auto imgA = media::store_media_bytes(src_pdir, MakeMinimalPng().data(), MakeMinimalPng().size(), "a.png", "image/png");
+    const auto audA = media::store_media_bytes(src_pdir, MakeWavBytes(120).data(), 120, "a.wav", "audio/wav");
+    REQUIRE(imgA.ok && audA.ok);
+
+    problem_choice c1;
+    c1.id = 1;
+    c1.uid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    c1.status = "ready";
+    c1.author = "Alice";
+    c1.updated_by = "Alice";
+    c1.notes = "source note";
+    c1.tags = { "art", "visual" };
+    c1.content = "";
+    c1.image = imgA.filename;
+    c1.answer = "A";
+    c1.complexity = 2;
+    c1.options = { "", "B", "C", "D" };
+    c1.option_images = { imgA.filename, "", "", "" };
+
+    problem_completion comp1;
+    comp1.id = 1;
+    comp1.uid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    comp1.status = "draft";
+    comp1.author = "Bob";
+    comp1.content = "";
+    comp1.audio = audA.filename;
+    comp1.audio_start = 0.5;
+    comp1.audio_end = 5.0;
+    comp1.answer = "Bach";
+    comp1.complexity = 1;
+
+    problem_info info1;
+    info1.id = 1;
+    info1.uid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    info1.status = "ready";
+    info1.author = "Carol";
+    info1.content = "Guess who";
+    info1.info = { "c1", "c2", "c3", "c4" };
+    info1.answer = "Euler";
+    info1.complexity = 3;
+
+    responder_problem_output_handler src_bank;
+    src_bank.choice_problems.emplace_back(c1, 1); // marked used in src
+    src_bank.completion_problems.emplace_back(comp1, 0);
+    src_bank.info_problems.emplace_back(info1, 0);
+    std::ostringstream log;
+    REQUIRE(publish_problem_bank(src_bank, src_pdir, log, {}, true, true));
+
+    // Full export
+    const fs::path full_zip = temp_dir / "full_export.zip";
+    bank_pkg::PackageFilter full_filter;
+    full_filter.exporter = "Alice";
+    full_filter.notes = "roundtrip test";
+    const auto exp = bank_pkg::export_bank_package(src_bank, src_pdir, full_filter, full_zip, log);
+    REQUIRE(exp.ok && exp.question_count == 3 && exp.media_count == 2 && !exp.sha256.empty());
+
+    // Filtered export (draft only)
+    const fs::path draft_zip = temp_dir / "draft_export.zip";
+    bank_pkg::PackageFilter draft_filter;
+    draft_filter.status = "draft";
+    const auto exp_draft = bank_pkg::export_bank_package(src_bank, src_pdir, draft_filter, draft_zip, log);
+    REQUIRE(exp_draft.ok && exp_draft.question_count == 1 && exp_draft.media_count == 1);
+
+    // Import into empty destination bank
+    ProblemBankPaths dst_paths;
+    dst_paths.problem_dir = (dst_dir / "data" / "problems").string() + "\\";
+    dst_paths.problem_list_file = (dst_dir / "data" / "problems" / "problem_list.json").string();
+    dst_paths.backup_dir = (dst_dir / "data" / "problems_backup").string() + "\\";
+    dst_paths.backup_history_dir = (dst_dir / "data" / "problems_backups").string() + "\\";
+    dst_paths.upload_dir = (dst_dir / "data" / "upload_tmp").string() + "\\";
+    dst_paths.competitions_dir = (dst_dir / "data" / "competitions").string() + "\\";
+    ProblemBankService dst_svc(dst_paths);
+
+    problem_list dst_live, dst_unused;
+    dst_live.integrity_ok = true;
+    bank_pkg::PackageInspectReport rep1;
+    bank_pkg::inspect_package_zip(full_zip, dst_live, dst_paths.problem_dir, rep1);
+    REQUIRE(rep1.ok && rep1.can_merge && rep1.question_count == 3 && rep1.draft_count == 1);
+    REQUIRE(rep1.new_count == 3 && rep1.unchanged_count == 0 && rep1.conflict_count == 0);
+    REQUIRE(rep1.missing_media.empty() && rep1.bad_media.empty() && rep1.invalid_questions.empty());
+
+    const auto m1 = bank_pkg::merge_package_zip(full_zip, {}, "Importer", dst_svc, dst_live, dst_unused, log);
+    REQUIRE(m1.ok && m1.added_count == 3 && m1.media_imported_count == 2);
+    REQUIRE(dst_live.choice_problems.size() == 1 && dst_live.choice_problems[0].second == 0); // used reset to 0
+    REQUIRE(dst_live.choice_problems[0].first.option_images[0] == imgA.filename);
+    REQUIRE(dst_live.choice_problems[0].first.notes == "source note");
+    REQUIRE(dst_live.completion_problems[0].first.status == "draft");
+    REQUIRE(dst_live.completion_problems[0].first.audio_start == 0.5);
+    REQUIRE(media::media_file_exists(dst_paths.problem_dir, imgA.filename));
+    REQUIRE(media::media_file_exists(dst_paths.problem_dir, audA.filename));
+
+    // Re-importing identical package skips all 3
+    bank_pkg::PackageInspectReport rep2;
+    bank_pkg::inspect_package_zip(full_zip, dst_live, dst_paths.problem_dir, rep2);
+    REQUIRE(rep2.ok && rep2.can_merge && rep2.new_count == 0 && rep2.unchanged_count == 3 && rep2.conflict_count == 0);
+
+    // Build revised package: c1 revised (but local c1 marked used -> overwrite blocked),
+    // comp1 revised (unused -> overwrite ok), info1 revised (save_as_new test)
+    dst_live.choice_problems[0].second = 1;
+    problem_choice c1_rev = c1;
+    c1_rev.content = "Revised choice stem";
+    problem_completion comp1_rev = comp1;
+    comp1_rev.answer = "Beethoven";
+    problem_info info1_rev = info1;
+    info1_rev.answer = "Gauss";
+    responder_problem_output_handler rev_bank;
+    rev_bank.choice_problems.emplace_back(c1_rev, 0);
+    rev_bank.completion_problems.emplace_back(comp1_rev, 0);
+    rev_bank.info_problems.emplace_back(info1_rev, 0);
+    const fs::path rev_zip = temp_dir / "revised.zip";
+    REQUIRE(bank_pkg::export_bank_package(rev_bank, src_pdir, {}, rev_zip, log).ok);
+
+    bank_pkg::PackageInspectReport rep_rev;
+    bank_pkg::inspect_package_zip(rev_zip, dst_live, dst_paths.problem_dir, rep_rev);
+    REQUIRE(rep_rev.ok && rep_rev.can_merge && rep_rev.conflict_count == 3);
+    bool saw_used_block = false;
+    for (const auto& c : rep_rev.conflicts)
+    {
+        if (c.uid == c1.uid)
+        {
+            REQUIRE(c.local_used && !c.overwrite_allowed && c.overwrite_block_reason == "problem_in_use");
+            saw_used_block = true;
+        }
+        else
+        {
+            REQUIRE(c.overwrite_allowed);
+        }
+    }
+    REQUIRE(saw_used_block);
+
+    // Attempting overwrite on used question fails with 409
+    const auto m_block = bank_pkg::merge_package_zip(
+        rev_zip, { { c1.uid, "overwrite" } }, "Importer", dst_svc, dst_live, dst_unused, log);
+    REQUIRE(!m_block.ok && m_block.http_status == 409 && m_block.error == "problem_in_use");
+
+    // Apply keep + overwrite + save_as_new
+    const auto m_rev = bank_pkg::merge_package_zip(
+        rev_zip,
+        { { c1.uid, "keep" }, { comp1.uid, "overwrite" }, { info1.uid, "save_as_new" } },
+        "Merger",
+        dst_svc, dst_live, dst_unused, log);
+    REQUIRE(m_rev.ok && m_rev.skipped_count == 1 && m_rev.overwritten_count == 1 && m_rev.saved_as_new_count == 1);
+    REQUIRE(dst_live.choice_problems[0].first.content.empty()); // kept local
+    REQUIRE(dst_live.completion_problems[0].first.answer == "Beethoven"); // overwritten
+    REQUIRE(dst_live.completion_problems[0].first.author == "Bob"); // original author preserved
+    REQUIRE(dst_live.completion_problems[0].first.updated_by == "Merger");
+    REQUIRE(dst_live.info_problems.size() == 2); // saved as new
+    REQUIRE(dst_live.info_problems[1].first.uid != info1.uid);
+    REQUIRE(dst_live.info_problems[1].first.answer == "Gauss");
+
+    // Verify run_convert_unlocked logs prominent warning when bank contains media
+    dst_live.choice_problems[0].second = 0;
+    const fs::path txt_file = temp_dir / "legacy.txt";
+    {
+        std::ofstream tout(txt_file, std::ios::binary | std::ios::trunc);
+        tout << "2 0\nText stem\nOptA\nOptB\nOptC\nOptD\nA\n";
+    }
+    std::ostringstream conv_log;
+    const auto conv_res = dst_svc.run_convert_unlocked(txt_file.string(), dst_live, dst_unused, conv_log);
+    if (!conv_res.ok)
+        std::cerr << conv_log.str() << std::endl;
+    REQUIRE(conv_res.ok);
+    REQUIRE(conv_log.str().find("[WARN]") != std::string::npos);
+    REQUIRE(conv_log.str().find("media/") != std::string::npos);
+}
+
+static void TestBankPackageSecurityValidation(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "pkg_sec";
+    fs::create_directories(case_dir / "data" / "problems");
+    problem_list empty_bank;
+    empty_bank.integrity_ok = true;
+    const std::string pdir = (case_dir / "data" / "problems").string();
+
+    // 1. Zip slip (../evil.png)
+    const fs::path slip_zip = case_dir / "slip.zip";
+    REQUIRE(WriteRawTestZip(slip_zip, {
+        { "../evil.png", "bad", 0, 0 },
+        { "manifest.json", R"({"schema_version":1,"questions":[]})", 0, 0 }
+    }));
+    bank_pkg::PackageInspectReport rep;
+    bank_pkg::inspect_package_zip(slip_zip, empty_bank, pdir, rep);
+    REQUIRE(!rep.ok && rep.error == "zip_slip_detected");
+
+    // 2. Zip slip backslash
+    const fs::path bslash_zip = case_dir / "bslash.zip";
+    REQUIRE(WriteRawTestZip(bslash_zip, {
+        { "media\\evil.png", "bad", 0, 0 },
+        { "manifest.json", R"({"schema_version":1,"questions":[]})", 0, 0 }
+    }));
+    bank_pkg::inspect_package_zip(bslash_zip, empty_bank, pdir, rep);
+    REQUIRE(!rep.ok && rep.error == "zip_slip_detected");
+
+    // 3. Zip bomb (> 1 MB repetitive zeros compressed > 100:1)
+    const fs::path bomb_zip = case_dir / "bomb.zip";
+    const std::string zeros(2u * 1024u * 1024u, '\0');
+    REQUIRE(WriteRawTestZip(bomb_zip, {
+        { "manifest.json", zeros, 0, 0 }
+    }));
+    bank_pkg::inspect_package_zip(bomb_zip, empty_bank, pdir, rep);
+    REQUIRE(!rep.ok && rep.error == "zip_bomb_compression_ratio");
+
+    // 4. Missing media + unreferenced bad media + invalid question
+    const std::string fake_sha(64, 'a');
+    const std::string miss_sha(64, 'b');
+    const json bad_manifest = {
+        { "schema_version", 1 },
+        { "questions", json::array({
+            { { "uid", "u1" }, { "type", 1 }, { "content", "" }, { "answer", "X" }, { "image", miss_sha + ".png" } },
+            { { "uid", "u2" }, { "type", 1 }, { "content", "NoAnswer" }, { "answer", "" } }
+        }) }
+    };
+    const fs::path bad_zip = case_dir / "bad_contents.zip";
+    REQUIRE(WriteRawTestZip(bad_zip, {
+        { "manifest.json", bad_manifest.dump(), 0, 0 },
+        { "media/" + fake_sha + ".png", "<svg></svg>", 0, 0 }
+    }));
+    bank_pkg::inspect_package_zip(bad_zip, empty_bank, pdir, rep);
+    REQUIRE(rep.ok && !rep.can_merge);
+    REQUIRE(rep.missing_media.size() == 1 && rep.missing_media[0] == miss_sha + ".png");
+    REQUIRE(rep.unreferenced_media.size() == 1 && rep.unreferenced_media[0] == fake_sha + ".png");
+    REQUIRE(rep.bad_media.size() == 1 && rep.bad_media[0].error == "media_magic_mismatch");
+    REQUIRE(rep.invalid_questions.size() == 1 && rep.invalid_questions[0].error == "empty_answer");
+}
+
+static void TestBankPackageHttpRoutes(const fs::path& temp_dir)
+{
+    const fs::path case_dir = temp_dir / "pkg_http";
+    fs::create_directories(case_dir / "data" / "problems");
+    ScopedCurrentDir cwd(case_dir);
+
+    problem_list saved_pl = pl;
+    problem_list saved_unused = pl_unused;
+    pl = problem_list{};
+    pl.integrity_ok = true;
+    pl_unused = pl;
+    auth::revoke_all_sessions();
+    const std::string token = auth::create_session("127.0.0.1");
+
+    // Seed one multimedia question in source bank
+    const std::string pdir = (case_dir / "data" / "problems").string();
+    const auto png = MakeMinimalPng();
+    const auto img = media::store_media_bytes(pdir, png.data(), png.size(), "pic.png", "image/png");
+    REQUIRE(img.ok);
+    problem_choice c;
+    c.id = 1;
+    c.uid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    c.content = "HTTP pkg";
+    c.answer = "A";
+    c.complexity = 1;
+    c.options = { "", "B", "C", "D" };
+    c.option_images = { img.filename, "", "", "" };
+    c.image = img.filename;
+    responder_problem_output_handler seed;
+    seed.choice_problems.emplace_back(c, 0);
+    std::ostringstream log;
+    REQUIRE(publish_problem_bank(seed, pdir, log, {}, true, true));
+    REQUIRE(pl.load((case_dir / "data" / "problems" / "problem_list.json").string(), log, pdir));
+    pl_unused = pl;
+
+    httplib::Server svr;
+    responder_http::configure_server_defaults(svr);
+    problem_package_upload_init_handler ppuih;
+    problem_package_upload_chunk_handler ppuch;
+    problem_package_upload_finalize_handler ppufh;
+    problem_package_inspect_handler ppih;
+    problem_package_merge_handler ppmh;
+    problem_package_abort_handler ppah;
+    problem_package_export_handler ppeh;
+    ppuih.set_handler(svr);
+    ppuch.set_handler(svr);
+    ppufh.set_handler(svr);
+    ppih.set_handler(svr);
+    ppmh.set_handler(svr);
+    ppah.set_handler(svr);
+    ppeh.set_handler(svr);
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    std::thread th([&]() { svr.listen_after_bind(); });
+    struct StopGuard { httplib::Server& s; std::thread& t; ~StopGuard() { s.stop(); if (t.joinable()) t.join(); } } guard{ svr, th };
+
+    httplib::Client cli("127.0.0.1", port);
+    const httplib::Headers auth_hdrs = { { "Cookie", "token=" + token } };
+
+    // Unauth & CSRF checks
+    REQUIRE(cli.Get("/main/problems/package/export")->status == 401);
+    httplib::Headers evil = auth_hdrs;
+    evil.emplace("Origin", "http://evil.example");
+    REQUIRE(cli.Post("/main/problems/package/upload/init", evil, "{}", "application/json")->status == 403);
+
+    // Export ZIP
+    auto rExp = cli.Get("/main/problems/package/export?exporter=Alice", auth_hdrs);
+    REQUIRE(rExp && rExp->status == 200);
+    REQUIRE(rExp->get_header_value("Content-Type").find("application/zip") != std::string::npos);
+    const std::string exp_sha = rExp->get_header_value("X-Package-Sha256");
+    REQUIRE(exp_sha.size() == 64);
+    const std::string zip_bytes = rExp->body;
+
+    // Wipe live bank & re-import via HTTP chunked upload + finalize (dry-run) + merge
+    fs::remove_all(case_dir / "data" / "problems");
+    fs::create_directories(case_dir / "data" / "problems");
+    pl = problem_list{};
+    pl.integrity_ok = true;
+    pl_unused = pl;
+
+    auto rInit = cli.Post("/main/problems/package/upload/init", auth_hdrs,
+        json({ { "filename", "bank.zip" }, { "size", zip_bytes.size() }, { "sha256", exp_sha } }).dump(),
+        "application/json");
+    REQUIRE(rInit && rInit->status == 200);
+    const std::string uid = ParseJsonApiResponse(rInit)["data"]["upload_id"].get<std::string>();
+
+    auto rChunk = cli.Post(("/main/problems/package/upload/chunk?upload_id=" + uid + "&index=0").c_str(),
+        auth_hdrs, zip_bytes.data(), zip_bytes.size(), "application/octet-stream");
+    REQUIRE(rChunk && rChunk->status == 200);
+
+    auto rFin = cli.Post("/main/problems/package/upload/finalize", auth_hdrs,
+        json({ { "upload_id", uid } }).dump(), "application/json");
+    REQUIRE(rFin && rFin->status == 200);
+    const json fin_data = ParseJsonApiResponse(rFin)["data"];
+    const std::string pkg_id = fin_data["package_id"].get<std::string>();
+    REQUIRE(fin_data["report"]["can_merge"] == true && fin_data["report"]["new_count"] == 1);
+
+    auto rInsp = cli.Post("/main/problems/package/inspect", auth_hdrs,
+        json({ { "package_id", pkg_id } }).dump(), "application/json");
+    REQUIRE(rInsp && rInsp->status == 200);
+
+    auto rMerge = cli.Post("/main/problems/package/merge", auth_hdrs,
+        json({ { "package_id", pkg_id }, { "actor", "Alice" } }).dump(), "application/json");
+    REQUIRE(rMerge && rMerge->status == 200);
+    REQUIRE(ParseJsonApiResponse(rMerge)["data"]["added_count"] == 1);
+    REQUIRE(pl.choice_problems.size() == 1 && media::media_file_exists(pdir, img.filename));
+
+    // Abort cleans up staged upload
+    auto rInit2 = cli.Post("/main/problems/package/upload/init", auth_hdrs,
+        json({ { "filename", "cancel.zip" }, { "size", 100 } }).dump(), "application/json");
+    REQUIRE(rInit2 && rInit2->status == 200);
+    const std::string uid2 = ParseJsonApiResponse(rInit2)["data"]["upload_id"].get<std::string>();
+    auto rAbort = cli.Post("/main/problems/package/abort", auth_hdrs,
+        json({ { "upload_id", uid2 } }).dump(), "application/json");
+    REQUIRE(rAbort && rAbort->status == 200 && ParseJsonApiResponse(rAbort)["data"]["aborted_upload"] == true);
+
+    auth::revoke_all_sessions();
+    pl = saved_pl;
+    pl_unused = saved_unused;
+}
+
+static void SetFileLastWriteHoursAgo(const fs::path& p, int hours)
+{
+    HANDLE h = CreateFileW(p.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h != INVALID_HANDLE_VALUE);
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui{};
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    ui.QuadPart -= static_cast<uint64_t>(hours) * 3600ULL * 10000000ULL;
+    ft.dwLowDateTime = ui.LowPart;
+    ft.dwHighDateTime = ui.HighPart;
+    REQUIRE(SetFileTime(h, nullptr, nullptr, &ft));
+    CloseHandle(h);
+}
+
+static void TestOrphanMediaGcSafety(const fs::path& temp_root)
+{
+    const fs::path root = temp_root / "media_gc_test";
+    fs::remove_all(root);
+    ProblemBankPaths paths;
+    paths.problem_dir = (root / "problems").string() + "/";
+    paths.problem_list_file = (root / "problems" / "problem_list.json").string();
+    paths.backup_dir = (root / "backup").string() + "/";
+    paths.backup_history_dir = (root / "backups").string() + "/";
+    paths.competitions_dir = (root / "competitions").string() + "/";
+    fs::create_directories(root / "problems" / "media");
+    fs::create_directories(root / "backup");
+    fs::create_directories(root / "backups" / "gen1");
+    fs::create_directories(root / "competitions" / "COMP1");
+
+    const std::vector<uint8_t> png_live = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 1 };
+    const std::vector<uint8_t> png_bak  = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 2 };
+    const std::vector<uint8_t> png_comp = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 3 };
+    const std::vector<uint8_t> png_rec  = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 4 };
+    const std::vector<uint8_t> png_orph = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 5 };
+
+    auto rLive = media::store_media_bytes(paths.problem_dir, png_live.data(), png_live.size(), "live.png");
+    auto rBak  = media::store_media_bytes(paths.problem_dir, png_bak.data(),  png_bak.size(),  "bak.png");
+    auto rComp = media::store_media_bytes(paths.problem_dir, png_comp.data(), png_comp.size(), "comp.png");
+    auto rRec  = media::store_media_bytes(paths.problem_dir, png_rec.data(),  png_rec.size(),  "recent.png");
+    auto rOrph = media::store_media_bytes(paths.problem_dir, png_orph.data(), png_orph.size(), "orphan.png");
+    REQUIRE(rLive.ok && rBak.ok && rComp.ok && rRec.ok && rOrph.ok);
+
+    // Backdate everything except recent.png so only orphan.png should be deleted
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rLive.filename), 2);
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rBak.filename), 2);
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rComp.filename), 2);
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rOrph.filename), 2);
+
+    problem_list live;
+    problem_completion q1;
+    q1.id = 1; q1.complexity = 1; q1.content = "live"; q1.answer = "a"; q1.image = rLive.filename;
+    live.completion_problems.emplace_back(q1, 0);
+    live.save(paths.problem_list_file);
+
+    // Backup history gen1 references rBak
+    {
+        std::ofstream f(root / "backups" / "gen1" / "problem_list.json", std::ios::binary);
+        f << json({ { "choice", json::array() }, { "completion", json::array({ json({ { "image", rBak.filename } }) }) }, { "info", json::array() } }).dump();
+    }
+    // Competition snapshot references rComp
+    {
+        std::ofstream f(root / "competitions" / "COMP1" / "problems.json", std::ios::binary);
+        f << json({ { "completion", json::array({ json({ { "image", rComp.filename } }) }) } }).dump();
+    }
+
+    ProblemBankService svc(paths);
+    std::ostringstream log;
+
+    // Blocked during active review
+    ProblemBankService::set_review_active(true);
+    MediaGcReport repBusy;
+    svc.run_media_gc_unlocked(true, 3600, 0, live, repBusy, log);
+    ProblemBankService::set_review_active(false);
+    REQUIRE(!repBusy.ok && repBusy.http_status == 409 && repBusy.error == "review_active");
+
+    // Blocked during active uploads
+    MediaGcReport repUp;
+    svc.run_media_gc_unlocked(true, 3600, 1, live, repUp, log);
+    REQUIRE(!repUp.ok && repUp.http_status == 409 && repUp.error == "upload_active");
+
+    // Dry-run finds strictly orphan.png and skips recent.png
+    MediaGcReport repDry;
+    svc.run_media_gc_unlocked(true, 3600, 0, live, repDry, log);
+    REQUIRE(repDry.ok && repDry.scanned_files == 5 && repDry.referenced_count == 3 && repDry.skipped_recent_count == 1);
+    REQUIRE(repDry.candidates.size() == 1 && repDry.candidates[0].filename == rOrph.filename);
+    REQUIRE(media::media_file_exists(paths.problem_dir, rOrph.filename));
+
+    // Real GC deletes strictly orphan.png and preserves live, backup, competition, recent
+    MediaGcReport repRun;
+    svc.run_media_gc_unlocked(false, 3600, 0, live, repRun, log);
+    REQUIRE(repRun.ok && repRun.deleted_count == 1);
+    REQUIRE(!media::media_file_exists(paths.problem_dir, rOrph.filename));
+    REQUIRE(media::media_file_exists(paths.problem_dir, rLive.filename));
+    REQUIRE(media::media_file_exists(paths.problem_dir, rBak.filename));
+    REQUIRE(media::media_file_exists(paths.problem_dir, rComp.filename));
+    REQUIRE(media::media_file_exists(paths.problem_dir, rRec.filename));
+
+    // Corrupt backup JSON blocks non-dry-run GC conservatively
+    {
+        std::ofstream f(root / "backup" / "problem_list.json", std::ios::binary);
+        f << "{broken json";
+    }
+    MediaGcReport repCorrupt;
+    svc.run_media_gc_unlocked(false, 3600, 0, live, repCorrupt, log);
+    REQUIRE(!repCorrupt.ok && repCorrupt.http_status == 409 && repCorrupt.error == "scan_incomplete");
+
+    // Bank with integrity_ok == false must refuse GC unconditionally
+    problem_list brokenLive = live;
+    brokenLive.integrity_ok = false;
+    MediaGcReport repBrokenLive;
+    svc.run_media_gc_unlocked(false, 3600, 0, brokenLive, repBrokenLive, log);
+    REQUIRE(!repBrokenLive.ok && repBrokenLive.http_status == 409 && repBrokenLive.error == "bank_integrity_error");
+}
+
+static void TestIssue54To59AuditFixes(const fs::path& temp_root)
+{
+    const fs::path root = temp_root / "issue54_59_fixes";
+    fs::remove_all(root);
+    ProblemBankPaths paths;
+    paths.problem_dir = (root / "problems").string() + "/";
+    paths.problem_list_file = (root / "problems" / "problem_list.json").string();
+    paths.backup_dir = (root / "backup").string() + "/";
+    // Leave backup_history_dir as default sentinel to verify resolve_backup_history_dir() is honored
+    paths.competitions_dir = (root / "competitions").string() + "/";
+    fs::create_directories(root / "problems" / "media");
+    fs::create_directories(root / "backup");
+    fs::create_directories(root / "problems_backups" / "gen_real");
+    fs::create_directories(root / "competitions");
+
+    const std::vector<uint8_t> png1 = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 11 };
+    const std::vector<uint8_t> png2 = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 22 };
+    const std::vector<uint8_t> png3 = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 33 };
+    const std::vector<uint8_t> jpgBytes = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01 };
+    const auto rBakQ = media::store_media_bytes(paths.problem_dir, png1.data(), png1.size(), "bakq.png");
+    const auto rHistQ = media::store_media_bytes(paths.problem_dir, png2.data(), png2.size(), "histq.png");
+    const auto rJpg = media::store_media_bytes(paths.problem_dir, jpgBytes.data(), jpgBytes.size(), "photo.jpeg");
+    const auto rOrph = media::store_media_bytes(paths.problem_dir, png3.data(), png3.size(), "orph.png");
+    REQUIRE(rBakQ.ok && rHistQ.ok && rJpg.ok && rOrph.ok);
+    REQUIRE(rJpg.ext == "jpg" && rJpg.filename == rJpg.sha256 + ".jpg");
+
+    // resolve_media_path normalizes .jpeg -> .jpg
+    const std::string jpegAlias = rJpg.sha256 + ".jpeg";
+    REQUIRE(media::normalize_media_filename(jpegAlias) == rJpg.filename);
+    REQUIRE(media::media_file_exists(paths.problem_dir, jpegAlias));
+
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rBakQ.filename), 2);
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rHistQ.filename), 2);
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rJpg.filename), 2);
+    SetFileLastWriteHoursAgo(media::resolve_media_path(paths.problem_dir, rOrph.filename), 2);
+
+    problem_list live;
+    live.integrity_ok = true;
+    live.save(paths.problem_list_file);
+
+    // Put valid index-only problem_list.json plus real single-question JSON inside backup & problems_backups/gen_real
+    {
+        std::ofstream idx(root / "backup" / "problem_list.json", std::ios::binary);
+        idx << json({ { "choice_problems", json::array({ json::array({ 1, 0 }) }) }, { "completion_problems", json::array() }, { "info_problems", json::array() } }).dump();
+        std::ofstream qf(root / "backup" / "choice_1.json", std::ios::binary);
+        qf << json({ { "id", 1 }, { "complexity", 1 }, { "content", "bak" }, { "options", json::array({ "a", "b", "c", "d" }) }, { "answer", "A" }, { "image", rBakQ.filename } }).dump();
+    }
+    {
+        std::ofstream idx(root / "problems_backups" / "gen_real" / "problem_list.json", std::ios::binary);
+        idx << json({ { "choice_problems", json::array() }, { "completion_problems", json::array({ json::array({ 1, 0 }) }) }, { "info_problems", json::array() } }).dump();
+        std::ofstream qf(root / "problems_backups" / "gen_real" / "completion_1.json", std::ios::binary);
+        // Reference via .jpeg alias to ensure GC normalizes and protects .jpg file
+        qf << json({ { "id", 1 }, { "complexity", 2 }, { "content", "hist" }, { "answer", "ok" }, { "image", rHistQ.filename } }).dump();
+    }
+    {
+        std::ofstream qf(root / "problems_backups" / "gen_real" / "info_1.json", std::ios::binary);
+        qf << json({ { "id", 1 }, { "complexity", 2 }, { "content", "jpeg" }, { "info", json::array({ "1", "2", "3", "4" }) }, { "answer", "ok" }, { "image", jpegAlias } }).dump();
+    }
+
+    ProblemBankService svc(paths);
+    std::ostringstream log;
+    MediaGcReport gcRep;
+    svc.run_media_gc_unlocked(true, 3600, 0, live, gcRep, log);
+    REQUIRE(gcRep.ok && gcRep.warnings.empty());
+    REQUIRE(gcRep.referenced_count == 3);
+    REQUIRE(gcRep.candidates.size() == 1 && gcRep.candidates[0].filename == rOrph.filename);
+
+    // save_question enforces is_review_active() and duplicate uid check on add
+    ProblemRecord qAdd;
+    qAdd.type = 1; qAdd.level = 1; qAdd.stem = "unique"; qAdd.answer = "ans"; qAdd.uid = "uid-fixed-test-1";
+    ProblemBankService::set_review_active(true);
+    bool blockedReview = false;
+    try { svc.save_question(qAdd, ProblemRecord{}, live, live, log); }
+    catch (...) { blockedReview = true; }
+    ProblemBankService::set_review_active(false);
+    REQUIRE(blockedReview);
+
+    problem_list unused = live;
+    const int createdId = svc.save_question(qAdd, ProblemRecord{}, live, unused, log);
+    REQUIRE(createdId == 1);
+    bool blockedDupUid = false;
+    try { svc.save_question(qAdd, ProblemRecord{}, live, unused, log); }
+    catch (...) { blockedDupUid = true; }
+    REQUIRE(blockedDupUid);
+
+    // Export filters level, has_media, q
+    problem_completion qMedia;
+    qMedia.id = 2; qMedia.complexity = 3; qMedia.content = "needle_media"; qMedia.answer = "x"; qMedia.image = rJpg.filename;
+    live.completion_problems.emplace_back(qMedia, 0);
+    bank_pkg::PackageFilter flt;
+    flt.level = 3; flt.has_media = "1"; flt.q = "needle";
+    const fs::path filteredZip = root / "filtered.zip";
+    const auto eres = bank_pkg::export_bank_package(live, paths.problem_dir, flt, filteredZip, log);
+    REQUIRE(eres.ok && eres.question_count == 1 && eres.media_count == 1);
+
+    // PackageUploadManager rejects bare "zip" filename
+    bank_pkg::PackageUploadManager mgr((root / "pkg_tmp").string());
+    std::string upId, err;
+    size_t chunkSz = 0, totalChunks = 0;
+    int httpStatus = 0;
+    REQUIRE(!mgr.init_upload("zip", 100, "", upId, chunkSz, totalChunks, err, httpStatus));
+    REQUIRE(httpStatus == 400);
+}
+
+static void TestAiReviewMediaAwarenessAndPromptV3(const fs::path& temp_root)
+{
+    const fs::path root = temp_root / "ai_media_review";
+    fs::remove_all(root);
+    ProblemBankPaths paths;
+    paths.problem_dir = (root / "problems").string() + "/";
+    paths.problem_list_file = (root / "problems" / "problem_list.json").string();
+    fs::create_directories(root / "problems" / "analysis");
+
+    // Two questions with identical stem text but distinct image hashes must NOT collide in local prescreen
+    problem_list bank;
+    problem_choice c1;
+    c1.id = 1; c1.complexity = 1; c1.content = "请识别下图"; c1.options = { "A", "B", "C", "D" }; c1.answer = "A";
+    c1.image = std::string(64, 'a') + ".png";
+    problem_choice c2 = c1;
+    c2.id = 2; c2.image = std::string(64, 'b') + ".png";
+    bank.choice_problems.emplace_back(c1, 0);
+    bank.choice_problems.emplace_back(c2, 0);
+
+    auto snap = review::build_bank_snapshot(bank);
+    REQUIRE(snap.size() == 2 && snap[0].has_media() && snap[0].image == c1.image && snap[1].image == c2.image);
+    auto groups = review::run_local_prescreen(snap);
+    REQUIRE(groups.empty());
+
+    // Identical stem AND identical image MUST collide
+    problem_choice c3 = c1; c3.id = 3;
+    bank.choice_problems.emplace_back(c3, 0);
+    auto snap2 = review::build_bank_snapshot(bank);
+    auto groups2 = review::run_local_prescreen(snap2);
+    REQUIRE(groups2.size() == 1 && groups2[0].items.size() == 2);
+    REQUIRE(groups2[0].items[0].image == c1.image);
+
+    // Report JSON round-trip preserves media fields
+    review::ProblemReviewReport rep;
+    rep.ok = true;
+    rep.groups = groups2;
+    auto parsed = review::report_from_json(review::report_to_json(rep));
+    REQUIRE(parsed.has_value() && parsed->groups.size() == 1 && parsed->groups[0].items[0].image == c1.image);
+
+    // Legacy prompt_version=2 cache must miss under kPromptVersion=3
+    ai::AiConfig cfg;
+    cfg.enabled = true;
+    cfg.provider = "local-only";
+    {
+        std::ofstream f(root / "problems" / "analysis" / "0_1.json", std::ios::binary);
+        f << json({
+            { "prompt_version", 2 },
+            { "type", 0 }, { "id", 1 }, { "hash", snap[0].hash },
+            { "knowledge_points", json::array({ "旧缓存考点" }) },
+            { "provider", "local-only" },
+            { "endpoint_hash", ai::compute_endpoint_cache_digest(cfg.endpoint) },
+            { "model", cfg.model },
+            { "send_content", cfg.send_content }
+        }).dump();
+    }
+    problem_list unused = bank;
+    auto run_rep = review::run_problem_review(cfg, paths, bank, &unused);
+    REQUIRE(run_rep.ok && run_rep.skipped_cached == 0);
+}
+
+class FileTransferDenyGuard
+{
+public:
+    explicit FileTransferDenyGuard(const fs::path& file_path)
+        : path_buf_(file_path.wstring())
+    {
+        SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+        const BOOL sid_ok = AllocateAndInitializeSid(&world_auth, 1, SECURITY_WORLD_RID,
+            0, 0, 0, 0, 0, 0, 0, &everyone_sid_);
+        REQUIRE(sid_ok);
+
+        DWORD rc = GetNamedSecurityInfoW(
+            path_buf_.data(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &orig_dacl_, nullptr, &orig_sd_);
+        REQUIRE(rc == ERROR_SUCCESS);
+
+        EXPLICIT_ACCESS_W ea{};
+        ea.grfAccessPermissions = FILE_READ_DATA | FILE_WRITE_ATTRIBUTES;
+        ea.grfAccessMode = DENY_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea.Trustee.ptstrName = static_cast<LPWSTR>(everyone_sid_);
+
+        rc = SetEntriesInAclW(1, &ea, orig_dacl_, &new_dacl_);
+        REQUIRE(rc == ERROR_SUCCESS);
+
+        rc = SetNamedSecurityInfoW(
+            path_buf_.data(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, new_dacl_, nullptr);
+        REQUIRE(rc == ERROR_SUCCESS);
+        applied_ = true;
+    }
+
+    ~FileTransferDenyGuard()
+    {
+        restore();
+    }
+
+    FileTransferDenyGuard(const FileTransferDenyGuard&) = delete;
+    FileTransferDenyGuard& operator=(const FileTransferDenyGuard&) = delete;
+
+    void restore()
+    {
+        if (applied_)
+        {
+            SetNamedSecurityInfoW(
+                path_buf_.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, orig_dacl_, nullptr);
+            applied_ = false;
+        }
+        if (new_dacl_)
+        {
+            LocalFree(new_dacl_);
+            new_dacl_ = nullptr;
+        }
+        if (orig_sd_)
+        {
+            LocalFree(orig_sd_);
+            orig_sd_ = nullptr;
+        }
+        if (everyone_sid_)
+        {
+            FreeSid(everyone_sid_);
+            everyone_sid_ = nullptr;
+        }
+    }
+
+private:
+    std::wstring path_buf_;
+    PSID everyone_sid_ = nullptr;
+    PACL orig_dacl_ = nullptr;
+    PACL new_dacl_ = nullptr;
+    PSECURITY_DESCRIPTOR orig_sd_ = nullptr;
+    bool applied_ = false;
+};
+
+static void TestRestoreFailsWhenBackupOnlyMediaCopyFails(const fs::path& temp_root)
+{
+    const fs::path root = temp_root / "restore_media_fail";
+    fs::remove_all(root);
+
+    ProblemBankPaths paths;
+    paths.problem_dir = (root / "data" / "problems").string() + "/";
+    paths.problem_list_file = (root / "data" / "problems" / "problem_list.json").string();
+    paths.backup_dir = (root / "data" / "problems_backup").string() + "/";
+    paths.backup_history_dir = (root / "data" / "problems_backups").string() + "/";
+    paths.competitions_dir = (root / "data" / "competitions").string() + "/";
+    fs::create_directories(root / "data" / "problems" / "media");
+    fs::create_directories(root / "data" / "problems_backup" / "media");
+    fs::create_directories(root / "data" / "problems_backups");
+    fs::create_directories(root / "data" / "competitions");
+
+    const auto live_png = MakeMinimalPng();
+    const auto live_img = media::store_media_bytes(paths.problem_dir, live_png.data(), live_png.size(), "live.png", "image/png");
+    REQUIRE(live_img.ok);
+
+    // Distinct valid PNG bytes that exist ONLY inside backup/media/
+    std::vector<uint8_t> bak_png = MakeMinimalPng();
+    bak_png.push_back(0x42);
+    const auto bak_img = media::store_media_bytes(paths.backup_dir, bak_png.data(), bak_png.size(), "backup_only.png", "image/png");
+    REQUIRE(bak_img.ok);
+    REQUIRE(bak_img.filename != live_img.filename);
+    REQUIRE(!media::media_file_exists(paths.problem_dir, bak_img.filename));
+
+    // Seed live bank with LIVE_Q1 referencing live_img
+    {
+        problem_choice c_live;
+        c_live.id = 1;
+        c_live.complexity = 1;
+        c_live.content = "LIVE_Q1";
+        c_live.options = { "A", "B", "C", "D" };
+        c_live.answer = "A";
+        c_live.image = live_img.filename;
+        responder_problem_output_handler live_seed;
+        live_seed.choice_problems.emplace_back(c_live, 0);
+        std::ostringstream seed_log;
+        REQUIRE(publish_problem_bank(live_seed, paths.problem_dir, seed_log, {}, true, true));
+    }
+
+    // Seed backup bank with BACKUP_Q1 referencing backup-only image
+    {
+        problem_choice c_bak;
+        c_bak.id = 1;
+        c_bak.complexity = 2;
+        c_bak.content = "BACKUP_Q1";
+        c_bak.options = { "1", "2", "3", "4" };
+        c_bak.answer = "B";
+        c_bak.image = bak_img.filename;
+        responder_problem_output_handler bak_seed;
+        bak_seed.choice_problems.emplace_back(c_bak, 0);
+        std::ostringstream seed_log;
+        REQUIRE(publish_problem_bank(bak_seed, paths.backup_dir, seed_log, {}, true, true));
+    }
+
+    ProblemBankService svc(paths);
+    problem_list live, unused;
+    std::ostringstream log;
+    REQUIRE(svc.reload_unlocked(live, unused, log));
+    REQUIRE(live.choice_problems.size() == 1 && live.choice_problems[0].first.content == "LIVE_Q1");
+
+    const fs::path backup_only_file = root / "data" / "problems_backup" / "media" / bak_img.filename;
+    const fs::path probe_dst = root / "probe_copy.png";
+    REQUIRE(fs::is_regular_file(backup_only_file));
+
+    // 1. Fail when both hardlink and copy of backup-only media fail
+    {
+        FileTransferDenyGuard deny_guard(backup_only_file);
+        std::string probe_err;
+        const bool probe_ok = media::hardlink_or_copy_file(backup_only_file, probe_dst, probe_err, nullptr);
+        fs::remove(probe_dst);
+        REQUIRE(!probe_ok);
+
+        const auto fail_res = svc.run_restore_unlocked(live, unused, log);
+        REQUIRE(!fail_res.ok);
+
+        // Live bank, live media, and backup must remain completely untouched
+        REQUIRE(ReadAllText(root / "data" / "problems" / "choice_1.json").find("LIVE_Q1") != std::string::npos);
+        REQUIRE(media::media_file_exists(paths.problem_dir, live_img.filename));
+        REQUIRE(!media::media_file_exists(paths.problem_dir, bak_img.filename));
+        REQUIRE(ReadAllText(root / "data" / "problems_backup" / "choice_1.json").find("BACKUP_Q1") != std::string::npos);
+        REQUIRE(!fs::exists(root / "data" / "problems_tmp"));
+        REQUIRE(!fs::exists(root / "data" / "problems_old"));
+        REQUIRE(live.choice_problems.size() == 1 && live.choice_problems[0].first.content == "LIVE_Q1");
+    }
+
+    // 2. Fail cleanly when backup/media directory cannot be enumerated
+    {
+        DirectoryListDenyGuard dir_deny(root / "data" / "problems_backup" / "media");
+        const auto fail_res = svc.run_restore_unlocked(live, unused, log);
+        REQUIRE(!fail_res.ok);
+        REQUIRE(ReadAllText(root / "data" / "problems" / "choice_1.json").find("LIVE_Q1") != std::string::npos);
+        REQUIRE(media::media_file_exists(paths.problem_dir, live_img.filename));
+        REQUIRE(!media::media_file_exists(paths.problem_dir, bak_img.filename));
+        REQUIRE(ReadAllText(root / "data" / "problems_backup" / "choice_1.json").find("BACKUP_Q1") != std::string::npos);
+    }
+
+    // 3. Retry after restoring permissions succeeds and brings over backup-only media while preserving live media
+    const auto ok_res = svc.run_restore_unlocked(live, unused, log);
+    REQUIRE(ok_res.ok);
+    REQUIRE(live.integrity_ok);
+    REQUIRE(live.choice_problems.size() == 1 && live.choice_problems[0].first.content == "BACKUP_Q1");
+    REQUIRE(ReadAllText(root / "data" / "problems" / "choice_1.json").find("BACKUP_Q1") != std::string::npos);
+    REQUIRE(media::media_file_exists(paths.problem_dir, bak_img.filename));
+    REQUIRE(media::media_file_exists(paths.problem_dir, live_img.filename));
+}
+
+static void TestMissingMediaExcludedFromCountsAndDraw(const fs::path& temp_root)
+{
+    const fs::path root = temp_root / "missing_media_draw";
+    fs::remove_all(root);
+
+    ProblemBankPaths paths;
+    paths.problem_dir = (root / "data" / "problems").string() + "/";
+    paths.problem_list_file = (root / "data" / "problems" / "problem_list.json").string();
+    paths.backup_dir = (root / "data" / "problems_backup").string() + "/";
+    paths.backup_history_dir = (root / "data" / "problems_backups").string() + "/";
+    paths.competitions_dir = (root / "data" / "competitions").string() + "/";
+    fs::create_directories(root / "data" / "problems" / "media");
+    fs::create_directories(root / "data" / "competitions" / "comp1");
+
+    const std::string missing_img = std::string(64, '1') + ".png";
+    const std::string missing_opt = std::string(64, '2') + ".png";
+    const std::string missing_aud = std::string(64, '3') + ".wav";
+
+    const auto present_png = MakeMinimalPng();
+    const auto present_img = media::store_media_bytes(paths.problem_dir, present_png.data(), present_png.size(), "present.png", "image/png");
+    REQUIRE(present_img.ok);
+
+    // Direct ProblemMetadata::drawable(media_exists) predicate checks
+    {
+        ProblemMetadata m;
+        m.status = "ready";
+        m.media.image = missing_img;
+        REQUIRE(m.drawable());
+        REQUIRE(!m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+        m.media.image = present_img.filename;
+        REQUIRE(m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+        m.media.audio = missing_aud;
+        REQUIRE(!m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+        m.media.audio.clear();
+        m.media.images[1] = missing_opt;
+        REQUIRE(!m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+    }
+
+    // Build bank with:
+    // - choice #1: pure-image stem referencing missing_img
+    // - choice #2: text stem + missing option image missing_opt
+    // - choice #3: valid ready image referencing present_img
+    // - completion #1: pure-audio stem referencing missing_aud
+    {
+        responder_problem_output_handler seed;
+        problem_choice c1;
+        c1.id = 1; c1.complexity = 1; c1.content = ""; c1.image = missing_img;
+        c1.options = { "A", "B", "C", "D" }; c1.answer = "A"; c1.status = "ready";
+
+        problem_choice c2;
+        c2.id = 2; c2.complexity = 1; c2.content = "Option img missing";
+        c2.options = { "A", "B", "C", "D" }; c2.option_images[1] = missing_opt;
+        c2.answer = "B"; c2.status = "ready";
+
+        problem_choice c3;
+        c3.id = 3; c3.complexity = 1; c3.content = ""; c3.image = present_img.filename;
+        c3.options = { "A", "B", "C", "D" }; c3.answer = "C"; c3.status = "ready";
+
+        problem_completion q1;
+        q1.id = 1; q1.complexity = 1; q1.content = ""; q1.audio = missing_aud;
+        q1.answer = "Mozart"; q1.status = "ready";
+
+        seed.choice_problems.emplace_back(c1, 0);
+        seed.choice_problems.emplace_back(c2, 0);
+        seed.choice_problems.emplace_back(c3, 0);
+        seed.completion_problems.emplace_back(q1, 0);
+
+        std::ostringstream seed_log;
+        REQUIRE(publish_problem_bank(seed, paths.problem_dir, seed_log, {}, true, true));
+    }
+
+    problem_list loaded;
+    std::ostringstream load_log;
+    REQUIRE(loaded.load(paths.problem_list_file, load_log, paths.problem_dir));
+    REQUIRE(loaded.integrity_ok);
+    REQUIRE(load_log.str().find("[WARN] Missing media file(s)") != std::string::npos);
+    REQUIRE(loaded.choice_problems.size() == 3);
+    REQUIRE(loaded.completion_problems.size() == 1);
+
+    // Counts, stats, and round complexity must all exclude missing-media items
+    REQUIRE(problem_list::count_unused(loaded.choice_problems, loaded.problem_dir) == 1);
+    REQUIRE(problem_list::count_unused(loaded.choice_problems, 1, loaded.problem_dir) == 1);
+    REQUIRE(problem_list::count_unused(loaded.completion_problems, loaded.problem_dir) == 0);
+    REQUIRE(problem_list::count_missing_media(loaded.choice_problems, loaded.problem_dir) == 2);
+    REQUIRE(problem_list::count_unused_missing_media(loaded.choice_problems, loaded.problem_dir) == 2);
+    REQUIRE(problem_list::count_missing_media(loaded.completion_problems, loaded.problem_dir) == 1);
+    REQUIRE(problem_list::count_unused_missing_media(loaded.completion_problems, loaded.problem_dir) == 1);
+
+    const auto stats = bank_ops::collect_bank_stats(loaded);
+    REQUIRE(stats.size() == 3);
+    REQUIRE(stats[0].total == 3 && stats[0].unused == 1 && stats[0].draft == 0 && stats[0].missing_media == 2 && stats[0].unused_missing_media == 2);
+    REQUIRE(stats[1].total == 1 && stats[1].unused == 0 && stats[1].draft == 0 && stats[1].missing_media == 1 && stats[1].unused_missing_media == 1);
+    REQUIRE(bank_ops::choose_round_complexity(loaded, 0, 2) == 0);
+    REQUIRE(bank_ops::choose_round_complexity(loaded, 0, 1) == 1);
+    REQUIRE(bank_ops::choose_round_complexity(loaded, 1, 1) == 0);
+
+    // Even with an unfiltered unused pool, draw_problem and draw_for_competition_unlocked skip missing media
+    ProblemBankService svc(paths);
+    problem_list unused = loaded;
+    problem_list comp_probs;
+    const std::string comp_file = (root / "data" / "competitions" / "comp1" / "problems.json").string();
+    DrawnProblem drawn;
+    std::ostringstream draw_log;
+
+    // Pure-audio completion with missing file must NOT consume a draw slot
+    REQUIRE(svc.draw_for_competition_unlocked(loaded, unused, comp_probs, comp_file, 1, 1, drawn, draw_log) == DrawStatus::NoUnused);
+    REQUIRE(comp_probs.completion_problems.empty());
+    REQUIRE(draw_log.str().find("missing media") != std::string::npos);
+
+    // Choice draw skips choice #1 and choice #2, returning only choice #3
+    REQUIRE(svc.draw_for_competition_unlocked(loaded, unused, comp_probs, comp_file, 0, 1, drawn, draw_log) == DrawStatus::Ok);
+    REQUIRE(drawn.id == 3);
+    REQUIRE(comp_probs.choice_problems.size() == 1);
+    REQUIRE(svc.draw_for_competition_unlocked(loaded, unused, comp_probs, comp_file, 0, 1, drawn, draw_log) == DrawStatus::NoUnused);
+
+    // External deletion AFTER load is blocked at draw time; restoring the file makes it drawable again
+    {
+        problem_list live2, unused2, comp2;
+        std::ostringstream log2;
+        REQUIRE(svc.reload_unlocked(live2, unused2, log2));
+        // Release choice #3 for this check
+        live2.choice_problems[2].second = 0;
+        live2.save(paths.problem_list_file);
+        REQUIRE(svc.reload_unlocked(live2, unused2, log2));
+        REQUIRE(problem_list::count_unused(live2.choice_problems, live2.problem_dir) == 1);
+
+        const fs::path present_path = media::resolve_media_path(paths.problem_dir, present_img.filename);
+        const std::string saved_bytes = ReadAllText(present_path);
+        fs::remove(present_path);
+
+        REQUIRE(problem_list::count_unused(live2.choice_problems, live2.problem_dir) == 0);
+        REQUIRE(bank_ops::collect_bank_stats(live2)[0].missing_media == 3);
+        REQUIRE(svc.draw_for_competition_unlocked(live2, unused2, comp2, comp_file, 0, 1, drawn, log2) == DrawStatus::NoUnused);
+        REQUIRE(comp2.choice_problems.empty());
+
+        // Restore the missing media file on disk: immediately becomes drawable again without reload
+        WriteText(present_path, saved_bytes);
+        REQUIRE(problem_list::count_unused(live2.choice_problems, live2.problem_dir) == 1);
+        REQUIRE(svc.draw_for_competition_unlocked(live2, unused2, comp2, comp_file, 0, 1, drawn, log2) == DrawStatus::Ok);
+        REQUIRE(drawn.id == 3);
+    }
 }
 
 int main()
@@ -5397,6 +6903,17 @@ int main()
     TestProblemTagsAndP0LocalPrescreen(temp_dir);
     TestAiReviewPipelineCacheFailuresAndDelete(temp_dir);
     TestWebAiReviewRoutesAndSecurity(temp_dir);
+    TestMediaServiceValidationDedupAndHardlinks(temp_dir);
+    TestMultimediaModelDraftFilteringAndHashes(temp_dir);
+    TestMediaHttpRoutesRangeAndCrudApi(temp_dir);
+    TestBankPackageRoundTripAndUidConflicts(temp_dir);
+    TestBankPackageSecurityValidation(temp_dir);
+    TestBankPackageHttpRoutes(temp_dir);
+    TestOrphanMediaGcSafety(temp_dir);
+    TestIssue54To59AuditFixes(temp_dir);
+    TestAiReviewMediaAwarenessAndPromptV3(temp_dir);
+    TestRestoreFailsWhenBackupOnlyMediaCopyFails(temp_dir);
+    TestMissingMediaExcludedFromCountsAndDraw(temp_dir);
 
     std::cout << "All regression tests passed." << std::endl;
     return 0;

@@ -52,7 +52,7 @@ namespace responder_http
 	inline constexpr size_t kMaxQueuedRequests = 128u;
 
 	void configure_server_defaults(httplib::Server& svr);
-	void register_json_api_route(const std::string& path);
+	void register_json_api_route(const std::string& path, bool allow_post = true);
 	bool is_json_api_route(const std::string& path);
 	void register_post_route(const std::string& path);
 	bool is_registered_post_route(const std::string& path);
