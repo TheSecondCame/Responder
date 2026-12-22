@@ -189,9 +189,9 @@ void main_page::generate_page(const request_context&, page_context& page)
 		choice_total = pl.choice_problems.size();
 		info_total = pl.info_problems.size();
 
-		completion_unused = problem_list::count_unused(pl.completion_problems);
-		choice_unused = problem_list::count_unused(pl.choice_problems);
-		info_unused = problem_list::count_unused(pl.info_problems);
+		completion_unused = problem_list::count_unused(pl.completion_problems, pl.problem_dir);
+		choice_unused = problem_list::count_unused(pl.choice_problems, pl.problem_dir);
+		info_unused = problem_list::count_unused(pl.info_problems, pl.problem_dir);
 		bank_corrupt = !pl.integrity_ok;
 	}
 

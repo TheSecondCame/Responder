@@ -253,9 +253,9 @@ namespace
 		int info_avail = 0;
 		{
 			std::lock_guard<std::mutex> bank_lock(problem_bank_mutex);
-			choice_avail = problem_list::count_unused(pl.choice_problems);
-			completion_avail = problem_list::count_unused(pl.completion_problems);
-			info_avail = problem_list::count_unused(pl.info_problems);
+			choice_avail = problem_list::count_unused(pl.choice_problems, pl.problem_dir);
+			completion_avail = problem_list::count_unused(pl.completion_problems, pl.problem_dir);
+			info_avail = problem_list::count_unused(pl.info_problems, pl.problem_dir);
 		}
 
 		return render_template("competition_form.html", {
@@ -926,9 +926,9 @@ void competition_detail_page::generate_page(const request_context& ctx, page_con
     int info_avail = 0;
     {
         std::lock_guard<std::mutex> bank_lock(problem_bank_mutex);
-        choice_avail = problem_list::count_unused(pl.choice_problems);
-        completion_avail = problem_list::count_unused(pl.completion_problems);
-        info_avail = problem_list::count_unused(pl.info_problems);
+        choice_avail = problem_list::count_unused(pl.choice_problems, pl.problem_dir);
+        completion_avail = problem_list::count_unused(pl.completion_problems, pl.problem_dir);
+        info_avail = problem_list::count_unused(pl.info_problems, pl.problem_dir);
     }
 
     problems = R"(

@@ -47,12 +47,29 @@ namespace
 		return std::filesystem::path(std::move(wide));
 	}
 
+	json collect_bank_stats_json(const problem_list& bank)
+	{
+		json stats_json = json::array();
+		for (const auto& s : bank_ops::collect_bank_stats(bank))
+		{
+			stats_json.push_back({
+				{ "name", s.name },
+				{ "total", s.total },
+				{ "unused", s.unused },
+				{ "draft", s.draft },
+				{ "missing_media", s.missing_media },
+				{ "unused_missing_media", s.unused_missing_media }
+			});
+		}
+		return stats_json;
+	}
+
 	std::string problem_stats_rows()
 	{
 		std::string html;
 		for (const auto& r : bank_ops::collect_bank_stats(pl))
 		{
-			int used = r.total - r.unused - r.draft;
+			int used = r.total - r.unused - r.draft - r.unused_missing_media;
 			if (used < 0) used = 0;
 			int percent = (r.total > 0) ? static_cast<int>(100.0 * r.unused / r.total) : 0;
 
@@ -60,6 +77,8 @@ namespace
 			html += "<td>" + std::to_string(r.unused) + " / " + std::to_string(r.total);
 			if (r.draft > 0)
 				html += " <span class=\"badge bg-secondary-subtle text-secondary ms-1\">草稿 " + std::to_string(r.draft) + "</span>";
+			if (r.missing_media > 0)
+				html += " <span class=\"badge bg-danger-subtle text-danger ms-1\">缺媒体 " + std::to_string(r.missing_media) + "</span>";
 			html += "</td>";
 			html += "<td>" + std::to_string(used) + "</td>";
 			html += R"(<td><div class="progress" role="progressbar" style="height:8px;"><div class="progress-bar" style="width:)";
@@ -203,6 +222,15 @@ void problem_manage_page::generate_page(const request_context&, page_context& pa
 		if (!pl.integrity_ok)
 		{
 			integrity_alert = R"(<div class="alert alert-danger mb-4" role="alert"><strong><i class="bi bi-exclamation-octagon-fill"></i> 题库完整性异常（维护模式）</strong>：启动或最近一次加载 <code>data/problems/problem_list.json</code> 时检测到损坏或缺失题目。为防止题库丢失，当前已禁止抽题与单题写入；请点击右侧「从备份恢复」或重新「转换题库」。</div>)";
+		}
+		int total_missing_media = 0;
+		for (const auto& s : bank_ops::collect_bank_stats(pl))
+			total_missing_media += s.missing_media;
+		if (total_missing_media > 0)
+		{
+			integrity_alert += R"(<div class="alert alert-warning mb-4" role="alert"><strong><i class="bi bi-exclamation-triangle-fill"></i> 检测到 )"
+				+ std::to_string(total_missing_media)
+				+ R"( 道题目引用了缺失的媒体文件</strong>：相关题目已从可用题量与比赛抽题池中排除，不会消耗空白题位。请检查 <code>data/problems/media/</code>、从备份恢复，或在下方工作台重新上传/替换对应媒体。</div>)";
 		}
 		stats_html = problem_stats_table();
 		has_media = bank_ops::has_media_questions(pl);
@@ -726,15 +754,7 @@ http_response_data problem_review_delete_handler::generate_http_response(const r
 	{
 		std::lock_guard<std::mutex> bank_lock(problem_bank_mutex);
 		op_res = g_bank_service.delete_problems_unlocked(targets, actor, pl, pl_unused, log, true);
-		for (const auto& s : bank_ops::collect_bank_stats(pl))
-		{
-			stats_json.push_back({
-				{ "name", s.name },
-				{ "total", s.total },
-				{ "unused", s.unused },
-				{ "draft", s.draft }
-			});
-		}
+		stats_json = collect_bank_stats_json(pl);
 	}
 
 	if (!op_res.ok)
@@ -956,6 +976,28 @@ namespace
 		obj["audio_end"] = rec.audio_end;
 		obj["used"] = (used != 0);
 		obj["has_media"] = record_has_media(rec);
+		json missing_media_json = json::array();
+		{
+			const std::string& pdir = g_bank_service.paths().problem_dir;
+			std::vector<std::string> checked;
+			auto check_ref = [&](const std::string& ref) {
+				if (ref.empty()) return;
+				const std::string norm = media::normalize_media_filename(ref);
+				if (std::find(checked.begin(), checked.end(), norm) != checked.end()) return;
+				checked.push_back(norm);
+				if (!media::media_file_exists(pdir, ref))
+					missing_media_json.push_back(norm);
+			};
+			check_ref(rec.image);
+			check_ref(rec.audio);
+			if (rec.type == 0)
+			{
+				for (const auto& oi : rec.option_images)
+					check_ref(oi);
+			}
+		}
+		obj["media_missing"] = !missing_media_json.empty();
+		obj["missing_media"] = missing_media_json;
 		obj["content_hash"] = bank_ops::compute_problem_content_hash(rec);
 		obj["revision_hash"] = bank_ops::compute_problem_revision_hash(rec);
 		return obj;
@@ -1637,15 +1679,7 @@ void problem_api_list_handler::set_handler(httplib::Server& svr)
 			for (const auto& [p, u] : pl.completion_problems) consider(1, p, u);
 			for (const auto& [p, u] : pl.info_problems) consider(2, p, u);
 
-			for (const auto& s : bank_ops::collect_bank_stats(pl))
-			{
-				stats_json.push_back({
-					{ "name", s.name },
-					{ "total", s.total },
-					{ "unused", s.unused },
-					{ "draft", s.draft }
-				});
-			}
+			stats_json = collect_bank_stats_json(pl);
 		}
 
 		const size_t total = matched.size();
@@ -1954,15 +1988,7 @@ void problem_api_delete_handler::set_handler(httplib::Server& svr)
 				resolved_targets.push_back({ rt.type, rt.id, bank_ops::compute_problem_content_hash(rec) });
 			}
 			op_res = g_bank_service.delete_problems_unlocked(resolved_targets, actor, pl, pl_unused, log, true);
-			for (const auto& s : bank_ops::collect_bank_stats(pl))
-			{
-				stats_json.push_back({
-					{ "name", s.name },
-					{ "total", s.total },
-					{ "unused", s.unused },
-					{ "draft", s.draft }
-				});
-			}
+			stats_json = collect_bank_stats_json(pl);
 		}
 
 		if (!op_res.ok)
@@ -2218,15 +2244,7 @@ void problem_package_merge_handler::set_handler(httplib::Server& svr)
 		{
 			std::lock_guard<std::mutex> lock(problem_bank_mutex);
 			mres = bank_pkg::merge_package_zip(zip_path, resolutions, actor, g_bank_service, pl, pl_unused, log);
-			for (const auto& s : bank_ops::collect_bank_stats(pl))
-			{
-				stats_json.push_back({
-					{ "name", s.name },
-					{ "total", s.total },
-					{ "unused", s.unused },
-					{ "draft", s.draft }
-				});
-			}
+			stats_json = collect_bank_stats_json(pl);
 		}
 
 		if (!mres.ok)

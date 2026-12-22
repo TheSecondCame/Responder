@@ -691,6 +691,68 @@ bool has_problem_stem_content(const problem_completion& p)
 	return has_non_whitespace(p.content) || !p.image.empty() || !p.audio.empty();
 }
 
+namespace
+{
+	void check_missing_media_ref(
+		const std::string& ref,
+		const std::string& problem_dir,
+		std::unordered_set<std::string>& seen,
+		std::vector<std::string>& out)
+	{
+		if (ref.empty())
+			return;
+		const std::string norm = media::normalize_media_filename(ref);
+		if (!seen.insert(norm).second)
+			return;
+		const std::string eff_dir = problem_dir.empty() ? std::string("data/problems/") : problem_dir;
+		if (!media::media_file_exists(eff_dir, ref))
+			out.push_back(norm);
+	}
+}
+
+std::vector<std::string> collect_missing_media(const problem_completion& p, const std::string& problem_dir)
+{
+	std::vector<std::string> missing;
+	std::unordered_set<std::string> seen;
+	check_missing_media_ref(!p.image.empty() ? p.image : p.meta.media.image, problem_dir, seen, missing);
+	check_missing_media_ref(!p.audio.empty() ? p.audio : p.meta.media.audio, problem_dir, seen, missing);
+	return missing;
+}
+
+std::vector<std::string> collect_missing_media(const problem_choice& p, const std::string& problem_dir)
+{
+	std::vector<std::string> missing;
+	std::unordered_set<std::string> seen;
+	check_missing_media_ref(!p.image.empty() ? p.image : p.meta.media.image, problem_dir, seen, missing);
+	check_missing_media_ref(!p.audio.empty() ? p.audio : p.meta.media.audio, problem_dir, seen, missing);
+	for (size_t i = 0; i < 4; ++i)
+	{
+		const std::string& opt = !p.option_images[i].empty() ? p.option_images[i] : p.meta.media.images[i];
+		check_missing_media_ref(opt, problem_dir, seen, missing);
+	}
+	return missing;
+}
+
+std::vector<std::string> collect_missing_media(const problem_info& p, const std::string& problem_dir)
+{
+	return collect_missing_media(static_cast<const problem_completion&>(p), problem_dir);
+}
+
+bool has_missing_media(const problem_completion& p, const std::string& problem_dir)
+{
+	return !collect_missing_media(p, problem_dir).empty();
+}
+
+bool has_missing_media(const problem_choice& p, const std::string& problem_dir)
+{
+	return !collect_missing_media(p, problem_dir).empty();
+}
+
+bool has_missing_media(const problem_info& p, const std::string& problem_dir)
+{
+	return !collect_missing_media(p, problem_dir).empty();
+}
+
 // Report write failures to callers before they publish a new index or bank.
 static void write_problem_json(const std::string& filename, const json& record)
 {
@@ -799,6 +861,7 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 	choice_problems.clear();
 	completion_problems.clear();
 	info_problems.clear();
+	this->problem_dir = problem_dir;
 	integrity_ok = false;
 
 	std::ifstream fin(utf8_to_fs_path(filename));
@@ -911,6 +974,20 @@ bool problem_list::load(std::string filename, std::ostream& log, std::string pro
 		}
 		info_problems.emplace_back(std::move(item), info.second);
 	}
+
+	auto warn_missing_media = [&](const char* prefix, const auto& item) {
+		const auto missing = collect_missing_media(item, problem_dir);
+		if (!missing.empty())
+		{
+			log << "[WARN] Missing media file(s) referenced by " << prefix << item.id << ".json:";
+			for (const auto& f : missing)
+				log << " " << f;
+			log << std::endl;
+		}
+	};
+	for (const auto& [item, used] : choice_problems) { (void)used; warn_missing_media("choice_", item); }
+	for (const auto& [item, used] : completion_problems) { (void)used; warn_missing_media("completion_", item); }
+	for (const auto& [item, used] : info_problems) { (void)used; warn_missing_media("info_", item); }
 
 	integrity_ok = all_ok;
 	return all_ok;
@@ -1144,7 +1221,7 @@ void responder_problem_output_handler::output_to_folder(std::string output_folde
 	write_bank_to_path(*this, folder);
 }
 
-bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish, bool preserve_review_artifacts, bool preserve_media)
+bool publish_problem_bank(const responder_problem_output_handler& bank, const std::string& dst_dir, std::ostream& log, const std::function<bool()>& before_publish, bool preserve_review_artifacts, bool preserve_media, const std::function<bool(const std::string& staged_dir)>& stage_media)
 {
 	namespace fs = std::filesystem;
 	std::error_code ec;
@@ -1323,6 +1400,13 @@ bool publish_problem_bank(const responder_problem_output_handler& bank, const st
 			cleanup_tmp();
 			return false;
 		}
+	}
+
+	if (stage_media && !stage_media(fs_path_to_utf8(tmp)))
+	{
+		log << "Publish aborted: staging media assets failed." << std::endl;
+		cleanup_tmp();
+		return false;
 	}
 
 	if (before_publish && !before_publish())

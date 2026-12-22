@@ -72,6 +72,8 @@ struct ProblemTypeStat
 	int total = 0;
 	int unused = 0;
 	int draft = 0;
+	int missing_media = 0;
+	int unused_missing_media = 0;
 };
 
 struct DrawnProblem
@@ -231,8 +233,8 @@ namespace bank_ops
 	// 将某场比赛抽走并标记为已使用的题目归还到题库
 	size_t restore_used_problems(problem_list& bank, const problem_list& used_problems);
 
-	// 汇总三类题型的总量与未用数量
-	std::vector<ProblemTypeStat> collect_bank_stats(const problem_list& bank);
+	// 汇总三类题型的总量、未用、草稿与缺媒体数量
+	std::vector<ProblemTypeStat> collect_bank_stats(const problem_list& bank, const std::string& problem_dir = {});
 
 	// 统计题库总题数
 	int total_problem_count(const problem_list& bank);
@@ -244,7 +246,7 @@ namespace bank_ops
 	bool lookup_problem(const problem_list& bank, int type, int id, DrawnProblem& out);
 
 	// 轮答时随机选择可用数量 >= team_count 的难度（1-3）；无满足条件者返回 0
-	int choose_round_complexity(const problem_list& bank, int type, size_t team_count);
+	int choose_round_complexity(const problem_list& bank, int type, size_t team_count, const std::string& problem_dir = {});
 
 	// 从未使用题池抽取一道指定类型与难度的题目，并同步标记 live_bank 与 comp_problems
 	DrawStatus draw_problem(
@@ -254,7 +256,8 @@ namespace bank_ops
 		int type,
 		int requested_complexity,
 		DrawnProblem& out,
-		std::ostream& log = std::cout);
+		std::ostream& log = std::cout,
+		const std::string& problem_dir = {});
 }
 
 class ProblemBankService

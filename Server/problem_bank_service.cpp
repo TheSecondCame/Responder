@@ -249,11 +249,11 @@ namespace
 	}
 
 	template <typename T>
-	int choose_round_complexity_group(const std::vector<std::pair<T, int>>& list, size_t team_count)
+	int choose_round_complexity_group(const std::vector<std::pair<T, int>>& list, size_t team_count, const std::string& problem_dir)
 	{
 		int spare_count[4] = { 0, 0, 0, 0 };
 		for (int level = 1; level <= 3; ++level)
-			spare_count[level] = problem_list::count_unused(list, level);
+			spare_count[level] = problem_list::count_unused(list, level, problem_dir);
 
 		if (spare_count[1] < static_cast<int>(team_count)
 			&& spare_count[2] < static_cast<int>(team_count)
@@ -279,7 +279,8 @@ namespace
 		int requested_complexity,
 		const char* type_label,
 		DrawnProblem& out,
-		std::ostream& log)
+		std::ostream& log,
+		const std::string& problem_dir)
 	{
 		if (unused_group.empty())
 		{
@@ -288,14 +289,27 @@ namespace
 		}
 
 		std::vector<size_t> valid_indices;
+		size_t skipped_missing_media = 0;
 		valid_indices.reserve(unused_group.size());
 		for (size_t i = 0; i < unused_group.size(); ++i)
 		{
-			if (unused_group[i].first.id > 0
-				&& unused_group[i].first.status != "draft"
-				&& unused_group[i].first.meta.drawable()
-				&& !unused_group[i].second)
-				valid_indices.push_back(i);
+			if (unused_group[i].first.id <= 0
+				|| !problem_list::is_drawable(unused_group[i])
+				|| !unused_group[i].first.meta.drawable())
+			{
+				continue;
+			}
+			if (has_missing_media(unused_group[i].first, problem_dir))
+			{
+				++skipped_missing_media;
+				continue;
+			}
+			valid_indices.push_back(i);
+		}
+		if (skipped_missing_media > 0)
+		{
+			log << "[WARN] Skipped " << skipped_missing_media << " unused " << type_label
+				<< " problem(s) due to missing media file(s) in " << problem_dir << std::endl;
 		}
 		if (valid_indices.empty())
 		{
@@ -1232,12 +1246,13 @@ namespace bank_ops
 		return restored;
 	}
 
-	std::vector<ProblemTypeStat> collect_bank_stats(const problem_list& bank)
+	std::vector<ProblemTypeStat> collect_bank_stats(const problem_list& bank, const std::string& problem_dir)
 	{
+		const std::string eff_dir = problem_dir.empty() ? bank.problem_dir : problem_dir;
 		return {
-			{ "选择题", static_cast<int>(bank.choice_problems.size()),     problem_list::count_unused(bank.choice_problems),     problem_list::count_draft(bank.choice_problems) },
-			{ "填空题", static_cast<int>(bank.completion_problems.size()), problem_list::count_unused(bank.completion_problems), problem_list::count_draft(bank.completion_problems) },
-			{ "信息题", static_cast<int>(bank.info_problems.size()),       problem_list::count_unused(bank.info_problems),       problem_list::count_draft(bank.info_problems) }
+			{ "选择题", static_cast<int>(bank.choice_problems.size()),     problem_list::count_unused(bank.choice_problems, eff_dir),     problem_list::count_draft(bank.choice_problems),     problem_list::count_missing_media(bank.choice_problems, eff_dir),     problem_list::count_unused_missing_media(bank.choice_problems, eff_dir) },
+			{ "填空题", static_cast<int>(bank.completion_problems.size()), problem_list::count_unused(bank.completion_problems, eff_dir), problem_list::count_draft(bank.completion_problems), problem_list::count_missing_media(bank.completion_problems, eff_dir), problem_list::count_unused_missing_media(bank.completion_problems, eff_dir) },
+			{ "信息题", static_cast<int>(bank.info_problems.size()),       problem_list::count_unused(bank.info_problems, eff_dir),       problem_list::count_draft(bank.info_problems),       problem_list::count_missing_media(bank.info_problems, eff_dir),       problem_list::count_unused_missing_media(bank.info_problems, eff_dir) }
 		};
 	}
 
@@ -1306,13 +1321,14 @@ namespace bank_ops
 		return false;
 	}
 
-	int choose_round_complexity(const problem_list& bank, int type, size_t team_count)
+	int choose_round_complexity(const problem_list& bank, int type, size_t team_count, const std::string& problem_dir)
 	{
+		const std::string eff_dir = problem_dir.empty() ? bank.problem_dir : problem_dir;
 		switch (type)
 		{
-		case 0: return choose_round_complexity_group(bank.choice_problems, team_count);
-		case 1: return choose_round_complexity_group(bank.completion_problems, team_count);
-		case 2: return choose_round_complexity_group(bank.info_problems, team_count);
+		case 0: return choose_round_complexity_group(bank.choice_problems, team_count, eff_dir);
+		case 1: return choose_round_complexity_group(bank.completion_problems, team_count, eff_dir);
+		case 2: return choose_round_complexity_group(bank.info_problems, team_count, eff_dir);
 		default: return 0;
 		}
 	}
@@ -1324,19 +1340,23 @@ namespace bank_ops
 		int type,
 		int requested_complexity,
 		DrawnProblem& out,
-		std::ostream& log)
+		std::ostream& log,
+		const std::string& problem_dir)
 	{
+		const std::string eff_dir = !problem_dir.empty()
+			? problem_dir
+			: (!live_bank.problem_dir.empty() ? live_bank.problem_dir : unused_bank.problem_dir);
 		switch (type)
 		{
 		case 0:
 			return draw_problem_group(live_bank.choice_problems, unused_bank.choice_problems,
-				comp_problems.choice_problems, 0, requested_complexity, "choice", out, log);
+				comp_problems.choice_problems, 0, requested_complexity, "choice", out, log, eff_dir);
 		case 1:
 			return draw_problem_group(live_bank.completion_problems, unused_bank.completion_problems,
-				comp_problems.completion_problems, 1, requested_complexity, "completion", out, log);
+				comp_problems.completion_problems, 1, requested_complexity, "completion", out, log, eff_dir);
 		case 2:
 			return draw_problem_group(live_bank.info_problems, unused_bank.info_problems,
-				comp_problems.info_problems, 2, requested_complexity, "info", out, log);
+				comp_problems.info_problems, 2, requested_complexity, "info", out, log, eff_dir);
 		default:
 			return DrawStatus::InvalidType;
 		}
@@ -1734,38 +1754,78 @@ ProblemBankService::OperationResult ProblemBankService::run_restore_unlocked(
 		log << "恢复前已将当前有效题库备份到 " << paths_.backup_dir << std::endl;
 		return true;
 	};
-	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true))
+	auto stage_backup_media = [&](const std::string& staged_dir) -> bool {
+		std::error_code m_ec;
+		const fs::path backup_media = chosen_backup / L"media";
+		const bool bm_exists = fs::exists(backup_media, m_ec);
+		if (m_ec)
+		{
+			log << "恢复失败：无法访问备份媒体目录：" << m_ec.message() << std::endl;
+			return false;
+		}
+		if (!bm_exists)
+			return true;
+		if (!fs::is_directory(backup_media, m_ec) || m_ec)
+		{
+			log << "恢复失败：备份媒体路径不是有效目录。" << std::endl;
+			return false;
+		}
+
+		const fs::path staged_media = utf8_to_wide_path(staged_dir) / L"media";
+		fs::create_directories(staged_media, m_ec);
+		if (m_ec)
+		{
+			log << "恢复失败：无法创建临时媒体目录：" << m_ec.message() << std::endl;
+			return false;
+		}
+
+		for (fs::directory_iterator it(backup_media, m_ec), end; !m_ec && it != end; it.increment(m_ec))
+		{
+			std::error_code f_ec;
+			if (!it->is_regular_file(f_ec))
+			{
+				if (f_ec)
+				{
+					log << "恢复失败：无法检查备份媒体文件 " << wide_to_utf8(it->path().filename().wstring()) << ": " << f_ec.message() << std::endl;
+					return false;
+				}
+				continue;
+			}
+			const fs::path src_file = it->path();
+			const auto expected_size = fs::file_size(src_file, f_ec);
+			if (f_ec)
+			{
+				log << "恢复失败：无法读取备份媒体文件大小 " << wide_to_utf8(src_file.filename().wstring()) << ": " << f_ec.message() << std::endl;
+				return false;
+			}
+			const fs::path dst_file = staged_media / src_file.filename();
+			std::string link_err;
+			if (!media::hardlink_or_copy_file(src_file, dst_file, link_err, nullptr))
+			{
+				log << "恢复失败：复制或硬链接备份媒体文件失败 " << wide_to_utf8(src_file.filename().wstring()) << ": " << link_err << std::endl;
+				return false;
+			}
+			const bool dst_ok = fs::is_regular_file(dst_file, f_ec) && !f_ec;
+			const auto actual_size = dst_ok ? fs::file_size(dst_file, f_ec) : 0;
+			if (!dst_ok || f_ec || actual_size != expected_size)
+			{
+				log << "恢复失败：校验已暂存备份媒体文件失败 " << wide_to_utf8(src_file.filename().wstring()) << std::endl;
+				return false;
+			}
+		}
+		if (m_ec)
+		{
+			log << "恢复失败：遍历备份媒体目录失败：" << m_ec.message() << std::endl;
+			return false;
+		}
+		return true;
+	};
+	if (!publish_problem_bank(loaded_backup, paths_.problem_dir, log, pre_swap_backup, true, true, stage_backup_media))
 	{
 		res.ok = false;
 		res.title = "恢复失败";
-		res.summary = "将备份写入当前题库目录失败，原有目录未改变。请查看执行日志。";
+		res.summary = "将备份写入当前题库或恢复备份媒体失败，原有题库与媒体未改变。请查看执行日志。";
 		return res;
-	}
-
-	// Ensure any media files present in the chosen backup exist in the restored problem bank.
-	{
-		std::error_code m_ec;
-		const fs::path backup_media = chosen_backup / L"media";
-		const fs::path live_media = media::media_dir_for_bank(paths_.problem_dir);
-		if (fs::is_directory(backup_media, m_ec) && !m_ec)
-		{
-			fs::create_directories(live_media, m_ec);
-			if (!m_ec)
-			{
-				for (fs::directory_iterator it(backup_media, m_ec), end; !m_ec && it != end; it.increment(m_ec))
-				{
-					std::error_code f_ec;
-					if (!it->is_regular_file(f_ec) || f_ec)
-						continue;
-					const fs::path dst_file = live_media / it->path().filename();
-					if (fs::exists(dst_file, f_ec))
-						continue;
-					std::string link_err;
-					if (!media::hardlink_or_copy_file(it->path(), dst_file, link_err, nullptr))
-						log << "[WARN] Failed to restore media file " << wide_to_utf8(it->path().filename().wstring()) << ": " << link_err << std::endl;
-				}
-			}
-		}
 	}
 
 	if (reload_unlocked(live, unused, log))
@@ -2410,7 +2470,7 @@ DrawStatus ProblemBankService::draw_for_competition_unlocked(
 	DrawnProblem candidate;
 
 	const DrawStatus status = bank_ops::draw_problem(
-		next_pl, next_unused, next_comp_problems, type, requested_complexity, candidate, log);
+		next_pl, next_unused, next_comp_problems, type, requested_complexity, candidate, log, paths_.problem_dir);
 	if (status != DrawStatus::Ok)
 		return status;
 

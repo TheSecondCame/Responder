@@ -234,13 +234,15 @@ namespace
 		int used = 0;
 		int draftCount = 0;
 		int mediaCount = 0;
+		int missingMediaCount = 0;
+		int readyUnusedMissingCount = 0;
 		bool bankHealthy = true;
 		bool redraw = IsWindowVisible(list) != FALSE;
 		if (redraw) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
 		ListView_DeleteAllItems(list);
 		visibleQuestions.clear();
 
-		auto append = [&](int type, const auto& items) {
+		auto append = [&](int type, const auto& items, const std::string& bankDir) {
 			if (filter >= 0 && type != filter) return;
 			for (const auto& [p, flag] : items)
 			{
@@ -253,9 +255,11 @@ namespace
 						if (!oi.empty()) { hasImg = true; break; }
 				}
 				bool hasAud = !question.audio.empty();
+				const bool mediaMissing = has_missing_media(p, bankDir);
 				std::wstring mediaPrefix;
 				if (hasImg) mediaPrefix += L"[图]";
 				if (hasAud) mediaPrefix += L"[音]";
+				if (mediaMissing) mediaPrefix += L"[缺媒体]";
 				if (!mediaPrefix.empty()) mediaPrefix += L" ";
 				std::wstring rawStem = ToWide(p.content);
 				std::wstring stem = mediaPrefix + (rawStem.empty() && (hasImg || hasAud) ? L"（纯媒体题干）" : rawStem);
@@ -273,7 +277,7 @@ namespace
 				auto level = std::to_wstring(p.complexity);
 				const bool isDraft = (effective_problem_status(p.status) == "draft");
 				const bool pendingMedia = !p.meta.pending_media.empty();
-				const wchar_t* statusText = flag ? L"已用" : (pendingMedia ? L"待配媒体" : (isDraft ? L"草稿" : L"未用"));
+				const wchar_t* statusText = flag ? L"已用" : (mediaMissing ? L"缺媒体" : (pendingMedia ? L"待配媒体" : (isDraft ? L"草稿" : L"未用")));
 				ListView_SetItemText(list, row, 1, const_cast<wchar_t*>(typeNames[type]));
 				ListView_SetItemText(list, row, 2, stem.data());
 				ListView_SetItemText(list, row, 3, level.data());
@@ -283,6 +287,12 @@ namespace
 				if (flag) ++used;
 				if (isDraft) ++draftCount;
 				if (hasImg || hasAud) ++mediaCount;
+				if (mediaMissing)
+				{
+					++missingMediaCount;
+					if (!flag && !isDraft && !pendingMedia)
+						++readyUnusedMissingCount;
+				}
 				if (type == selectType && p.id == selectId)
 				{
 					ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -293,9 +303,10 @@ namespace
 		{
 			std::lock_guard lock(problem_bank_mutex);
 			bankHealthy = pl.integrity_ok;
-			append(0, pl.choice_problems);
-			append(1, pl.completion_problems);
-			append(2, pl.info_problems);
+			const std::string bankDir = pl.problem_dir.empty() ? g_bank_service.paths().problem_dir : pl.problem_dir;
+			append(0, pl.choice_problems, bankDir);
+			append(1, pl.completion_problems, bankDir);
+			append(2, pl.info_problems, bankDir);
 		}
 		if (redraw)
 		{
@@ -313,12 +324,16 @@ namespace
 			SetText(g_stats, L"没有匹配的题目，请更换关键词或题型。");
 			return;
 		}
-		const size_t readyUnused = (visibleQuestions.size() >= static_cast<size_t>(used + draftCount))
-			? (visibleQuestions.size() - static_cast<size_t>(used + draftCount)) : 0;
-		SetText(g_stats, (query.empty() ? L"共 " : L"找到 ") + std::to_wstring(visibleQuestions.size()) + L" 题    ·    未用 "
+		const size_t excludedCount = static_cast<size_t>(used + draftCount + readyUnusedMissingCount);
+		const size_t readyUnused = (visibleQuestions.size() >= excludedCount)
+			? (visibleQuestions.size() - excludedCount) : 0;
+		std::wstring statsText = (query.empty() ? L"共 " : L"找到 ") + std::to_wstring(visibleQuestions.size()) + L" 题    ·    未用 "
 			+ std::to_wstring(readyUnused) + L"    ·    已用 " + std::to_wstring(used)
 			+ L"    ·    草稿 " + std::to_wstring(draftCount)
-			+ L"    ·    含媒体 " + std::to_wstring(mediaCount));
+			+ L"    ·    含媒体 " + std::to_wstring(mediaCount);
+		if (missingMediaCount > 0)
+			statsText += L"    ·    缺媒体 " + std::to_wstring(missingMediaCount);
+		SetText(g_stats, statsText);
 	}
 
 	void OpenQuestion(HWND hwnd, bool adding)

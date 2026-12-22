@@ -214,10 +214,13 @@
                 var total = Number(r.total || 0);
                 var unused = Number(r.unused || 0);
                 var draft = Number(r.draft || 0);
-                var used = Math.max(0, total - unused - draft);
+                var missingMedia = Number(r.missing_media || 0);
+                var unusedMissingMedia = Number(r.unused_missing_media || 0);
+                var used = Math.max(0, total - unused - draft - unusedMissingMedia);
                 var pct = total > 0 ? Math.floor((100 * unused) / total) : 0;
                 return "<tr><td>" + esc(r.name) + "</td><td>" + unused + " / " + total +
                     (draft > 0 ? (' <span class="badge bg-secondary-subtle text-secondary ms-1">草稿 ' + draft + '</span>') : '') +
+                    (missingMedia > 0 ? (' <span class="badge bg-danger-subtle text-danger ms-1">缺媒体 ' + missingMedia + '</span>') : '') +
                     "</td><td>" + used + '</td><td><div class="progress" role="progressbar" style="height:8px;"><div class="progress-bar" style="width:' + pct + '%"></div></div></td></tr>';
             }).join("");
         }
@@ -487,6 +490,7 @@
                     '<span class="ed-badge">L' + (q.level == null ? 1 : q.level) + '</span>';
                 if ((q.status || "ready") === "draft") badges += '<span class="ed-badge is-draft">草稿</span>';
                 if (mode === "server" && Number(q.used || 0) > 0) badges += '<span class="ed-badge is-used">已用</span>';
+                if (mode === "server" && Array.isArray(q.missing_media) && q.missing_media.length > 0) badges += '<span class="ed-badge is-missing">缺媒体</span>';
                 if (hasImg) badges += '<span class="ed-badge is-media">图</span>';
                 if (hasAud) badges += '<span class="ed-badge is-media">音</span>';
                 return '<button type="button" class="ed-q-item' + (selected ? ' is-selected' : '') + '" data-select-key="' + esc(key) + '">' +
@@ -618,6 +622,9 @@
             var parts = [];
             if (locked) {
                 parts.push('<div class="ed-banner is-danger">该题目已在比赛中使用（used ≠ 0），已锁定为只读。如需复用请点击“复制为新题”。</div>');
+            }
+            if (mode === "server" && Array.isArray(q.missing_media) && q.missing_media.length > 0) {
+                parts.push('<div class="ed-banner is-danger">缺少媒体文件（' + esc(q.missing_media.join("、")) + '），该题已从可用题量与比赛抽题池中排除。请重新上传/替换对应媒体或恢复备份。</div>');
             }
             parts.push('<div class="ed-uid-line" style="margin-bottom:10px;">UID：' + esc(q.uid || "（保存时自动分配）") + '</div>');
 

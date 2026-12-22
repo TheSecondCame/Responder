@@ -79,8 +79,26 @@ struct ProblemMetadata
 	ProblemMedia media;
 	bool operator==(const ProblemMetadata&) const = default;
 
-	// Competition renderer now supports media (#58); drafts and unattached pending_media
-	// placeholders remain blocked from entering the draw pool.
+	// Competition renderer now supports media (#58); drafts, unattached pending_media
+	// placeholders, and questions with missing referenced media files remain blocked
+	// from entering the draw pool.
+	template <typename MediaExistsFn>
+	bool drawable(const MediaExistsFn& media_exists) const
+	{
+		if (status != "ready" || !pending_media.empty())
+			return false;
+		if (!media.image.empty() && !media_exists(media.image))
+			return false;
+		if (!media.audio.empty() && !media_exists(media.audio))
+			return false;
+		for (const auto& img : media.images)
+		{
+			if (!img.empty() && !media_exists(img))
+				return false;
+		}
+		return true;
+	}
+
 	bool drawable() const
 	{
 		return status == "ready" && pending_media.empty();

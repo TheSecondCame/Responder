@@ -5589,7 +5589,7 @@ static void TestMultimediaModelDraftFilteringAndHashes(const fs::path& temp_dir)
     REQUIRE(bank_ops::compute_problem_revision_hash(r_base) != bank_ops::compute_problem_revision_hash(r_meta));
 
     // draft is excluded from count_unused, choose_round_complexity, and draw_problem
-    REQUIRE(problem_list::count_unused(loaded.choice_problems) == 2);
+    REQUIRE(problem_list::count_unused(loaded.choice_problems, loaded.problem_dir) == 2);
     REQUIRE(problem_list::count_draft(loaded.choice_problems) == 1);
     REQUIRE(bank_ops::choose_round_complexity(loaded, 0, 3) == 0); // only 2 ready, not 3!
     problem_list unused = loaded;
@@ -6511,6 +6511,342 @@ static void TestAiReviewMediaAwarenessAndPromptV3(const fs::path& temp_root)
     REQUIRE(run_rep.ok && run_rep.skipped_cached == 0);
 }
 
+class FileTransferDenyGuard
+{
+public:
+    explicit FileTransferDenyGuard(const fs::path& file_path)
+        : path_buf_(file_path.wstring())
+    {
+        SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+        const BOOL sid_ok = AllocateAndInitializeSid(&world_auth, 1, SECURITY_WORLD_RID,
+            0, 0, 0, 0, 0, 0, 0, &everyone_sid_);
+        REQUIRE(sid_ok);
+
+        DWORD rc = GetNamedSecurityInfoW(
+            path_buf_.data(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &orig_dacl_, nullptr, &orig_sd_);
+        REQUIRE(rc == ERROR_SUCCESS);
+
+        EXPLICIT_ACCESS_W ea{};
+        ea.grfAccessPermissions = FILE_READ_DATA | FILE_WRITE_ATTRIBUTES;
+        ea.grfAccessMode = DENY_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea.Trustee.ptstrName = static_cast<LPWSTR>(everyone_sid_);
+
+        rc = SetEntriesInAclW(1, &ea, orig_dacl_, &new_dacl_);
+        REQUIRE(rc == ERROR_SUCCESS);
+
+        rc = SetNamedSecurityInfoW(
+            path_buf_.data(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, new_dacl_, nullptr);
+        REQUIRE(rc == ERROR_SUCCESS);
+        applied_ = true;
+    }
+
+    ~FileTransferDenyGuard()
+    {
+        restore();
+    }
+
+    FileTransferDenyGuard(const FileTransferDenyGuard&) = delete;
+    FileTransferDenyGuard& operator=(const FileTransferDenyGuard&) = delete;
+
+    void restore()
+    {
+        if (applied_)
+        {
+            SetNamedSecurityInfoW(
+                path_buf_.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, orig_dacl_, nullptr);
+            applied_ = false;
+        }
+        if (new_dacl_)
+        {
+            LocalFree(new_dacl_);
+            new_dacl_ = nullptr;
+        }
+        if (orig_sd_)
+        {
+            LocalFree(orig_sd_);
+            orig_sd_ = nullptr;
+        }
+        if (everyone_sid_)
+        {
+            FreeSid(everyone_sid_);
+            everyone_sid_ = nullptr;
+        }
+    }
+
+private:
+    std::wstring path_buf_;
+    PSID everyone_sid_ = nullptr;
+    PACL orig_dacl_ = nullptr;
+    PACL new_dacl_ = nullptr;
+    PSECURITY_DESCRIPTOR orig_sd_ = nullptr;
+    bool applied_ = false;
+};
+
+static void TestRestoreFailsWhenBackupOnlyMediaCopyFails(const fs::path& temp_root)
+{
+    const fs::path root = temp_root / "restore_media_fail";
+    fs::remove_all(root);
+
+    ProblemBankPaths paths;
+    paths.problem_dir = (root / "data" / "problems").string() + "/";
+    paths.problem_list_file = (root / "data" / "problems" / "problem_list.json").string();
+    paths.backup_dir = (root / "data" / "problems_backup").string() + "/";
+    paths.backup_history_dir = (root / "data" / "problems_backups").string() + "/";
+    paths.competitions_dir = (root / "data" / "competitions").string() + "/";
+    fs::create_directories(root / "data" / "problems" / "media");
+    fs::create_directories(root / "data" / "problems_backup" / "media");
+    fs::create_directories(root / "data" / "problems_backups");
+    fs::create_directories(root / "data" / "competitions");
+
+    const auto live_png = MakeMinimalPng();
+    const auto live_img = media::store_media_bytes(paths.problem_dir, live_png.data(), live_png.size(), "live.png", "image/png");
+    REQUIRE(live_img.ok);
+
+    // Distinct valid PNG bytes that exist ONLY inside backup/media/
+    std::vector<uint8_t> bak_png = MakeMinimalPng();
+    bak_png.push_back(0x42);
+    const auto bak_img = media::store_media_bytes(paths.backup_dir, bak_png.data(), bak_png.size(), "backup_only.png", "image/png");
+    REQUIRE(bak_img.ok);
+    REQUIRE(bak_img.filename != live_img.filename);
+    REQUIRE(!media::media_file_exists(paths.problem_dir, bak_img.filename));
+
+    // Seed live bank with LIVE_Q1 referencing live_img
+    {
+        problem_choice c_live;
+        c_live.id = 1;
+        c_live.complexity = 1;
+        c_live.content = "LIVE_Q1";
+        c_live.options = { "A", "B", "C", "D" };
+        c_live.answer = "A";
+        c_live.image = live_img.filename;
+        responder_problem_output_handler live_seed;
+        live_seed.choice_problems.emplace_back(c_live, 0);
+        std::ostringstream seed_log;
+        REQUIRE(publish_problem_bank(live_seed, paths.problem_dir, seed_log, {}, true, true));
+    }
+
+    // Seed backup bank with BACKUP_Q1 referencing backup-only image
+    {
+        problem_choice c_bak;
+        c_bak.id = 1;
+        c_bak.complexity = 2;
+        c_bak.content = "BACKUP_Q1";
+        c_bak.options = { "1", "2", "3", "4" };
+        c_bak.answer = "B";
+        c_bak.image = bak_img.filename;
+        responder_problem_output_handler bak_seed;
+        bak_seed.choice_problems.emplace_back(c_bak, 0);
+        std::ostringstream seed_log;
+        REQUIRE(publish_problem_bank(bak_seed, paths.backup_dir, seed_log, {}, true, true));
+    }
+
+    ProblemBankService svc(paths);
+    problem_list live, unused;
+    std::ostringstream log;
+    REQUIRE(svc.reload_unlocked(live, unused, log));
+    REQUIRE(live.choice_problems.size() == 1 && live.choice_problems[0].first.content == "LIVE_Q1");
+
+    const fs::path backup_only_file = root / "data" / "problems_backup" / "media" / bak_img.filename;
+    const fs::path probe_dst = root / "probe_copy.png";
+    REQUIRE(fs::is_regular_file(backup_only_file));
+
+    // 1. Fail when both hardlink and copy of backup-only media fail
+    {
+        FileTransferDenyGuard deny_guard(backup_only_file);
+        std::string probe_err;
+        const bool probe_ok = media::hardlink_or_copy_file(backup_only_file, probe_dst, probe_err, nullptr);
+        fs::remove(probe_dst);
+        REQUIRE(!probe_ok);
+
+        const auto fail_res = svc.run_restore_unlocked(live, unused, log);
+        REQUIRE(!fail_res.ok);
+
+        // Live bank, live media, and backup must remain completely untouched
+        REQUIRE(ReadAllText(root / "data" / "problems" / "choice_1.json").find("LIVE_Q1") != std::string::npos);
+        REQUIRE(media::media_file_exists(paths.problem_dir, live_img.filename));
+        REQUIRE(!media::media_file_exists(paths.problem_dir, bak_img.filename));
+        REQUIRE(ReadAllText(root / "data" / "problems_backup" / "choice_1.json").find("BACKUP_Q1") != std::string::npos);
+        REQUIRE(!fs::exists(root / "data" / "problems_tmp"));
+        REQUIRE(!fs::exists(root / "data" / "problems_old"));
+        REQUIRE(live.choice_problems.size() == 1 && live.choice_problems[0].first.content == "LIVE_Q1");
+    }
+
+    // 2. Fail cleanly when backup/media directory cannot be enumerated
+    {
+        DirectoryListDenyGuard dir_deny(root / "data" / "problems_backup" / "media");
+        const auto fail_res = svc.run_restore_unlocked(live, unused, log);
+        REQUIRE(!fail_res.ok);
+        REQUIRE(ReadAllText(root / "data" / "problems" / "choice_1.json").find("LIVE_Q1") != std::string::npos);
+        REQUIRE(media::media_file_exists(paths.problem_dir, live_img.filename));
+        REQUIRE(!media::media_file_exists(paths.problem_dir, bak_img.filename));
+        REQUIRE(ReadAllText(root / "data" / "problems_backup" / "choice_1.json").find("BACKUP_Q1") != std::string::npos);
+    }
+
+    // 3. Retry after restoring permissions succeeds and brings over backup-only media while preserving live media
+    const auto ok_res = svc.run_restore_unlocked(live, unused, log);
+    REQUIRE(ok_res.ok);
+    REQUIRE(live.integrity_ok);
+    REQUIRE(live.choice_problems.size() == 1 && live.choice_problems[0].first.content == "BACKUP_Q1");
+    REQUIRE(ReadAllText(root / "data" / "problems" / "choice_1.json").find("BACKUP_Q1") != std::string::npos);
+    REQUIRE(media::media_file_exists(paths.problem_dir, bak_img.filename));
+    REQUIRE(media::media_file_exists(paths.problem_dir, live_img.filename));
+}
+
+static void TestMissingMediaExcludedFromCountsAndDraw(const fs::path& temp_root)
+{
+    const fs::path root = temp_root / "missing_media_draw";
+    fs::remove_all(root);
+
+    ProblemBankPaths paths;
+    paths.problem_dir = (root / "data" / "problems").string() + "/";
+    paths.problem_list_file = (root / "data" / "problems" / "problem_list.json").string();
+    paths.backup_dir = (root / "data" / "problems_backup").string() + "/";
+    paths.backup_history_dir = (root / "data" / "problems_backups").string() + "/";
+    paths.competitions_dir = (root / "data" / "competitions").string() + "/";
+    fs::create_directories(root / "data" / "problems" / "media");
+    fs::create_directories(root / "data" / "competitions" / "comp1");
+
+    const std::string missing_img = std::string(64, '1') + ".png";
+    const std::string missing_opt = std::string(64, '2') + ".png";
+    const std::string missing_aud = std::string(64, '3') + ".wav";
+
+    const auto present_png = MakeMinimalPng();
+    const auto present_img = media::store_media_bytes(paths.problem_dir, present_png.data(), present_png.size(), "present.png", "image/png");
+    REQUIRE(present_img.ok);
+
+    // Direct ProblemMetadata::drawable(media_exists) predicate checks
+    {
+        ProblemMetadata m;
+        m.status = "ready";
+        m.media.image = missing_img;
+        REQUIRE(m.drawable());
+        REQUIRE(!m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+        m.media.image = present_img.filename;
+        REQUIRE(m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+        m.media.audio = missing_aud;
+        REQUIRE(!m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+        m.media.audio.clear();
+        m.media.images[1] = missing_opt;
+        REQUIRE(!m.drawable([&](const std::string& f) { return f == present_img.filename; }));
+    }
+
+    // Build bank with:
+    // - choice #1: pure-image stem referencing missing_img
+    // - choice #2: text stem + missing option image missing_opt
+    // - choice #3: valid ready image referencing present_img
+    // - completion #1: pure-audio stem referencing missing_aud
+    {
+        responder_problem_output_handler seed;
+        problem_choice c1;
+        c1.id = 1; c1.complexity = 1; c1.content = ""; c1.image = missing_img;
+        c1.options = { "A", "B", "C", "D" }; c1.answer = "A"; c1.status = "ready";
+
+        problem_choice c2;
+        c2.id = 2; c2.complexity = 1; c2.content = "Option img missing";
+        c2.options = { "A", "B", "C", "D" }; c2.option_images[1] = missing_opt;
+        c2.answer = "B"; c2.status = "ready";
+
+        problem_choice c3;
+        c3.id = 3; c3.complexity = 1; c3.content = ""; c3.image = present_img.filename;
+        c3.options = { "A", "B", "C", "D" }; c3.answer = "C"; c3.status = "ready";
+
+        problem_completion q1;
+        q1.id = 1; q1.complexity = 1; q1.content = ""; q1.audio = missing_aud;
+        q1.answer = "Mozart"; q1.status = "ready";
+
+        seed.choice_problems.emplace_back(c1, 0);
+        seed.choice_problems.emplace_back(c2, 0);
+        seed.choice_problems.emplace_back(c3, 0);
+        seed.completion_problems.emplace_back(q1, 0);
+
+        std::ostringstream seed_log;
+        REQUIRE(publish_problem_bank(seed, paths.problem_dir, seed_log, {}, true, true));
+    }
+
+    problem_list loaded;
+    std::ostringstream load_log;
+    REQUIRE(loaded.load(paths.problem_list_file, load_log, paths.problem_dir));
+    REQUIRE(loaded.integrity_ok);
+    REQUIRE(load_log.str().find("[WARN] Missing media file(s)") != std::string::npos);
+    REQUIRE(loaded.choice_problems.size() == 3);
+    REQUIRE(loaded.completion_problems.size() == 1);
+
+    // Counts, stats, and round complexity must all exclude missing-media items
+    REQUIRE(problem_list::count_unused(loaded.choice_problems, loaded.problem_dir) == 1);
+    REQUIRE(problem_list::count_unused(loaded.choice_problems, 1, loaded.problem_dir) == 1);
+    REQUIRE(problem_list::count_unused(loaded.completion_problems, loaded.problem_dir) == 0);
+    REQUIRE(problem_list::count_missing_media(loaded.choice_problems, loaded.problem_dir) == 2);
+    REQUIRE(problem_list::count_unused_missing_media(loaded.choice_problems, loaded.problem_dir) == 2);
+    REQUIRE(problem_list::count_missing_media(loaded.completion_problems, loaded.problem_dir) == 1);
+    REQUIRE(problem_list::count_unused_missing_media(loaded.completion_problems, loaded.problem_dir) == 1);
+
+    const auto stats = bank_ops::collect_bank_stats(loaded);
+    REQUIRE(stats.size() == 3);
+    REQUIRE(stats[0].total == 3 && stats[0].unused == 1 && stats[0].draft == 0 && stats[0].missing_media == 2 && stats[0].unused_missing_media == 2);
+    REQUIRE(stats[1].total == 1 && stats[1].unused == 0 && stats[1].draft == 0 && stats[1].missing_media == 1 && stats[1].unused_missing_media == 1);
+    REQUIRE(bank_ops::choose_round_complexity(loaded, 0, 2) == 0);
+    REQUIRE(bank_ops::choose_round_complexity(loaded, 0, 1) == 1);
+    REQUIRE(bank_ops::choose_round_complexity(loaded, 1, 1) == 0);
+
+    // Even with an unfiltered unused pool, draw_problem and draw_for_competition_unlocked skip missing media
+    ProblemBankService svc(paths);
+    problem_list unused = loaded;
+    problem_list comp_probs;
+    const std::string comp_file = (root / "data" / "competitions" / "comp1" / "problems.json").string();
+    DrawnProblem drawn;
+    std::ostringstream draw_log;
+
+    // Pure-audio completion with missing file must NOT consume a draw slot
+    REQUIRE(svc.draw_for_competition_unlocked(loaded, unused, comp_probs, comp_file, 1, 1, drawn, draw_log) == DrawStatus::NoUnused);
+    REQUIRE(comp_probs.completion_problems.empty());
+    REQUIRE(draw_log.str().find("missing media") != std::string::npos);
+
+    // Choice draw skips choice #1 and choice #2, returning only choice #3
+    REQUIRE(svc.draw_for_competition_unlocked(loaded, unused, comp_probs, comp_file, 0, 1, drawn, draw_log) == DrawStatus::Ok);
+    REQUIRE(drawn.id == 3);
+    REQUIRE(comp_probs.choice_problems.size() == 1);
+    REQUIRE(svc.draw_for_competition_unlocked(loaded, unused, comp_probs, comp_file, 0, 1, drawn, draw_log) == DrawStatus::NoUnused);
+
+    // External deletion AFTER load is blocked at draw time; restoring the file makes it drawable again
+    {
+        problem_list live2, unused2, comp2;
+        std::ostringstream log2;
+        REQUIRE(svc.reload_unlocked(live2, unused2, log2));
+        // Release choice #3 for this check
+        live2.choice_problems[2].second = 0;
+        live2.save(paths.problem_list_file);
+        REQUIRE(svc.reload_unlocked(live2, unused2, log2));
+        REQUIRE(problem_list::count_unused(live2.choice_problems, live2.problem_dir) == 1);
+
+        const fs::path present_path = media::resolve_media_path(paths.problem_dir, present_img.filename);
+        const std::string saved_bytes = ReadAllText(present_path);
+        fs::remove(present_path);
+
+        REQUIRE(problem_list::count_unused(live2.choice_problems, live2.problem_dir) == 0);
+        REQUIRE(bank_ops::collect_bank_stats(live2)[0].missing_media == 3);
+        REQUIRE(svc.draw_for_competition_unlocked(live2, unused2, comp2, comp_file, 0, 1, drawn, log2) == DrawStatus::NoUnused);
+        REQUIRE(comp2.choice_problems.empty());
+
+        // Restore the missing media file on disk: immediately becomes drawable again without reload
+        WriteText(present_path, saved_bytes);
+        REQUIRE(problem_list::count_unused(live2.choice_problems, live2.problem_dir) == 1);
+        REQUIRE(svc.draw_for_competition_unlocked(live2, unused2, comp2, comp_file, 0, 1, drawn, log2) == DrawStatus::Ok);
+        REQUIRE(drawn.id == 3);
+    }
+}
+
 int main()
 {
     SetConsoleOutputCP(CP_UTF8);
@@ -6576,6 +6912,8 @@ int main()
     TestOrphanMediaGcSafety(temp_dir);
     TestIssue54To59AuditFixes(temp_dir);
     TestAiReviewMediaAwarenessAndPromptV3(temp_dir);
+    TestRestoreFailsWhenBackupOnlyMediaCopyFails(temp_dir);
+    TestMissingMediaExcludedFromCountsAndDraw(temp_dir);
 
     std::cout << "All regression tests passed." << std::endl;
     return 0;

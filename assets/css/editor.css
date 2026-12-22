@@ -401,6 +401,7 @@ body.ed-standalone-body {
 .ed-badge.is-draft { background: var(--ed-warn-soft); color: var(--ed-warn); border-color: var(--ed-warn-border); }
 .ed-badge.is-used { background: var(--ed-danger-soft); color: var(--ed-danger); border-color: var(--ed-danger-border); }
 .ed-badge.is-media { background: var(--ed-success-soft); color: var(--ed-success); border-color: var(--ed-success-border); }
+.ed-badge.is-missing { background: var(--ed-danger-soft); color: var(--ed-danger); border-color: var(--ed-danger-border); }
 
 .ed-q-item-stem {
   font-size: 13px;
